@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "android")]
 mod backup;
+#[cfg(any(target_os = "android", test))]
+mod boot_font;
 #[cfg(target_os = "android")]
 mod decrypt;
 #[cfg(target_os = "android")]
@@ -35,6 +37,8 @@ mod secure;
 mod services;
 #[cfg(target_os = "android")]
 mod settings;
+#[cfg(any(target_os = "android", test))]
+mod standalone;
 #[cfg(target_os = "android")]
 mod systems;
 #[cfg(target_os = "android")]
@@ -588,7 +592,7 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     if found.as_deref().is_ok_and(keys::serves_elements) {
         registering.push(skyward_omapi::SERVICE.to_string());
     }
-    registering.extend(cfg.wlan.iter().map(|w| w.service.clone()));
+    registering.extend(cfg.wlan.iter().filter_map(|w| w.service.clone()));
     // A program may register more than the recovery waits for, as the
     // WLAN's supplicant registers its maker's own service beside
     // Android's, and ends where the directory turns one of them away. So
@@ -824,11 +828,24 @@ fn recovery() -> Result<()> {
             // erasing them, which may take super with them, and undoing
             // shared blocks, which writes to the slot's own.
             let mut programs = cfg.services.clone();
-            if !matches!(request.work, bcb::Work::Fastboot | bcb::Work::WipeAb { .. } | bcb::Work::UnshareBlocks) {
+            if cfg.device.ab && !matches!(request.work, bcb::Work::Fastboot | bcb::Work::WipeAb { .. } | bcb::Work::UnshareBlocks) {
                 programs.extend(prepare(&cfg, booted_slot()?)?);
+            } else if !cfg.device.ab && cfg.standalone_vendor {
+                if let Err(e) = prepare_standalone_vendor(&cfg) {
+                    skyward_sys::kmsg(&format!("standalone vendor not prepared: {e:#}"))?;
+                }
             }
             let root = Path::new("/");
-            ui::run(&cfg, &programs, &root.join(ramdisk::FONT), &root.join(ramdisk::MONO), request, Screen::Home, None)
+            let mut font = root.join(ramdisk::FONT);
+            if let Some(spec) = &cfg.display.boot_font {
+                match boot_font::load(spec, Path::new(skyward_sys::RUN)) {
+                    Ok(path) => font = path,
+                    Err(e) => {
+                        let _ = skyward_sys::kmsg(&format!("boot font unavailable, using the recovery font: {e:#}"));
+                    }
+                }
+            }
+            ui::run(&cfg, &programs, &font, &root.join(ramdisk::MONO), request, Screen::Home, None)
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -838,6 +855,27 @@ fn recovery() -> Result<()> {
     run().inspect_err(|e| {
         let _ = skyward_sys::kmsg(&format!("recovery failed: {e:#}"));
     })
+}
+
+/// Expose the stock fstab and radio firmware without mapping super.
+#[cfg(target_os = "android")]
+fn prepare_standalone_vendor(cfg: &DeviceConfig) -> Result<()> {
+    use skyward_block::mount;
+    let at = Path::new("/vendor");
+    if !mount::is_mount_point(at)? {
+        std::fs::create_dir_all(at)?;
+        let by_name = Path::new(skyward_block::BY_NAME).join("vendor");
+        let fallback = Path::new("/dev/block/bootdevice/by-name/vendor");
+        let vendor = if by_name.exists() { &by_name } else { fallback };
+        mount::mount(vendor, at, "ext4", &["ro".into(), "noload".into()])?;
+    }
+    if let Some(firmware) = &cfg.firmware {
+        mount_firmware(&firmware.partition)?;
+        if let Err(e) = std::fs::write(FIRMWARE_FALLBACK, "1") {
+            skyward_sys::kmsg(&format!("firmware fallback switch unavailable: {e}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// Map and mount the slot's partitions from super, then bring up what runs

@@ -330,7 +330,10 @@ pub mod kms {
     /// Commit without blocking and wait for the flip event, so a commit the
     /// display never completes surfaces as an error instead of an endless
     /// wait.
-    fn commit(card: &Card, req: atomic::AtomicModeReq, flags: AtomicCommitFlags) -> Result<()> {
+    fn commit(card: &Card, req: atomic::AtomicModeReq, flags: AtomicCommitFlags, synchronous: bool) -> Result<()> {
+        if synchronous {
+            return card.atomic_commit(flags, req).context("blocking atomic commit");
+        }
         card.atomic_commit(flags | AtomicCommitFlags::NONBLOCK | AtomicCommitFlags::PAGE_FLIP_EVENT, req).context("atomic commit")?;
         flipped(card)
     }
@@ -484,6 +487,7 @@ pub mod kms {
         back: usize,
         /// A frame was committed whose flip has not come yet.
         flipping: bool,
+        synchronous: bool,
         /// The planes showing the buffer, one per layer mixer, with their
         /// FB_ID properties.
         planes: Vec<(plane::Handle, property::Handle)>,
@@ -515,7 +519,7 @@ pub mod kms {
     }
 
     impl KmsSurface {
-        pub fn open(path: &str) -> Result<Self> {
+        pub fn open(path: &str, synchronous: bool) -> Result<Self> {
             let card = open_card(path)?;
             let res = card.resource_handles().context("read KMS resources")?;
 
@@ -536,13 +540,16 @@ pub mod kms {
             // The fastest refresh at the preferred size, the first listed among
             // equals: Android scrolls at it, and the 13 Ultra's touch reports
             // come at the same 120 Hz.
-            let mode = *conn
-                .modes()
-                .iter()
-                .filter(|m| m.size() == preferred.size())
-                .rev()
-                .max_by_key(|m| m.vrefresh())
-                .expect("the preferred mode itself has the preferred size");
+            let mode = if synchronous {
+                *preferred
+            } else {
+                *conn.modes()
+                    .iter()
+                    .filter(|m| m.size() == preferred.size())
+                    .rev()
+                    .max_by_key(|m| m.vrefresh())
+                    .expect("the preferred mode itself has the preferred size")
+            };
             let (w, h) = (mode.size().0 as u32, mode.size().1 as u32);
 
             // The CRTC already driving the panel, or the first one an
@@ -708,7 +715,7 @@ pub mod kms {
             }
             // The panel comes up in its preferred mode, then switches to the
             // fastest, as `to_fastest` says why.
-            commit(&card, req, AtomicCommitFlags::ALLOW_MODESET).context("set the panel mode")?;
+            commit(&card, req, AtomicCommitFlags::ALLOW_MODESET, synchronous).context("set the panel mode")?;
             let fastest = (mode.vrefresh() != preferred.vrefresh()).then_some(blob);
 
             let ids: Vec<u32> = planes.iter().map(|p| u32::from(p.0)).collect();
@@ -733,6 +740,7 @@ pub mod kms {
                 bufs,
                 back: 1,
                 flipping: false,
+                synchronous,
                 planes,
                 crtc,
                 active,
@@ -829,7 +837,7 @@ pub mod kms {
             if let Some((id, setup)) = self.spr {
                 req.add_property(self.crtc, id, setup);
             }
-            commit(&self.card, req, AtomicCommitFlags::ALLOW_MODESET).context("switch the panel to its fastest refresh")
+            commit(&self.card, req, AtomicCommitFlags::ALLOW_MODESET, self.synchronous).context("switch the panel to its fastest refresh")
         }
     }
 
@@ -880,7 +888,11 @@ pub mod kms {
             for &(plane, fb_prop) in &self.planes {
                 req.add_property(plane, fb_prop, property::Value::Framebuffer(Some(buf.fb)));
             }
-            let mut flags = AtomicCommitFlags::NONBLOCK | AtomicCommitFlags::PAGE_FLIP_EVENT;
+            let mut flags = if self.synchronous {
+                AtomicCommitFlags::empty()
+            } else {
+                AtomicCommitFlags::NONBLOCK | AtomicCommitFlags::PAGE_FLIP_EVENT
+            };
             if self.power != Power::On {
                 // The panel runs again, and coming on from off it would
                 // otherwise rest again as it last did.
@@ -902,7 +914,7 @@ pub mod kms {
                 self.slow = self.fastest.is_some();
             }
             self.power = Power::On;
-            self.flipping = true;
+            self.flipping = !self.synchronous;
             self.back = (self.back + 1) % self.bufs.len();
             Ok(())
         }

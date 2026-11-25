@@ -352,12 +352,17 @@ impl Station {
 
     fn join(&self, joined: &Joined, password: &str) -> Result<()> {
         let r = self.running.as_ref().context("the WLAN is off")?;
+        let security = match (self.cfg.wpa3, joined.security) {
+            (false, Security::PskSae) => Security::Psk,
+            (false, Security::Sae | Security::Owe) => bail!("this recovery supports WPA2-Personal and open networks"),
+            (_, security) => security,
+        };
         r.control.order("REMOVE_NETWORK all")?;
         let id: u32 = r.control.ask("ADD_NETWORK")?.trim().parse().context("wpa_supplicant numbered the network with no number")?;
         // One the last scan did not see may hide its name, as one added by
         // hand may.
         let hidden = !r.found.iter().any(|b| b.ssid == joined.ssid);
-        for c in supplicant::network_commands(id, &joined.ssid, joined.security, password, hidden)? {
+        for c in supplicant::network_commands(id, &joined.ssid, security, password, hidden)? {
             r.control.order(&c)?;
         }
         r.control.order(&format!("SELECT_NETWORK {id}"))
@@ -660,7 +665,12 @@ fn place(file: &Firmware) -> Result<()> {
         Some(partition) => {
             let at = Path::new(PARTITIONS).join(partition);
             fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
-            skyward_block::mount::mount_ro(&Path::new(skyward_block::BY_NAME).join(partition), &at)?;
+            use skyward_block::{fstab, mount};
+            if let Some(entry) = fstab::partition(partition)?.filter(|entry| entry.filesystem == "ext4") {
+                mount::mount(Path::new(&fstab::device(&entry)?), &at, "ext4", &["ro".into(), "noload".into()])?;
+            } else {
+                mount::mount_ro(&Path::new(skyward_block::BY_NAME).join(partition), &at)?;
+            }
             let read = held(&at.join(&file.path)).with_context(|| format!("read {} on {partition}", file.path));
             skyward_block::mount::umount(&at)?;
             read?
@@ -681,7 +691,9 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
     std::os::unix::fs::chown(&sockets, Some(WIFI), Some(WIFI)).with_context(|| format!("give {} to the supplicant", sockets.display()))?;
     fs::set_permissions(&sockets, fs::Permissions::from_mode(0o770)).with_context(|| format!("keep {} to the supplicant", sockets.display()))?;
     let settings = home.join("wpa_supplicant.conf");
-    fs::write(&settings, format!("ctrl_interface={}\nupdate_config=0\np2p_disabled=1\npmf=1\nsae_pwe=2\n", sockets.display()))
+    // The standalone build leaves out P2P and SAE entirely.
+    let vendor_options = if cfg.service.is_some() { "p2p_disabled=1\nsae_pwe=2\n" } else { "" };
+    fs::write(&settings, format!("ctrl_interface={}\nupdate_config=0\npmf=1\n{vendor_options}", sockets.display()))
         .with_context(|| format!("write {}", settings.display()))?;
     fs::set_permissions(&settings, fs::Permissions::from_mode(0o644)).with_context(|| format!("open {} to the supplicant", settings.display()))?;
     let socket = sockets.join(&cfg.interface);
@@ -693,14 +705,17 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
     if let Some(dir) = libraries {
         path.push(dir.to_string_lossy().into_owned());
     }
+    let log = home.join("wpa_supplicant.log");
+    let output = fs::File::create(&log).with_context(|| format!("open {}", log.display()))?;
+    let errors = output.try_clone()?;
     let mut child = Process::new(&cfg.supplicant)
         .args(["-i", &cfg.interface, "-D", "nl80211", "-c"])
         .arg(&settings)
         .env("LD_LIBRARY_PATH", path.join(":"))
         .current_dir("/")
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::from(output))
+        .stderr(Stdio::from(errors))
         .spawn()
         .with_context(|| format!("start {}", cfg.supplicant))?;
     let until = Instant::now() + SOCKET_WAIT;

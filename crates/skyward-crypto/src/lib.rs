@@ -2,6 +2,8 @@ pub mod encryption;
 pub mod fscrypt;
 pub mod gatekeeper;
 pub mod keystore;
+#[cfg(any(target_os = "android", test))]
+mod legacy_keystore;
 pub mod locksettings;
 pub mod sharedsecret;
 pub mod token;

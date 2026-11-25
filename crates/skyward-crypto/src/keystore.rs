@@ -25,6 +25,28 @@ const FN_KEY_BLOB: &str = "keymaster_key_blob";
 const FN_SECDISCARDABLE: &str = "secdiscardable";
 const FN_STRETCHING: &str = "stretching";
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stretching {
+    Modern,
+    NoPassword,
+    None,
+}
+
+impl Stretching {
+    fn read(dir: &Path) -> Result<Self> {
+        let path = dir.join(FN_STRETCHING);
+        match fs::read_to_string(&path) {
+            Ok(mode) => match mode.as_str() {
+                "nopassword" => Ok(Self::NoPassword),
+                "none" => Ok(Self::None),
+                _ => bail!("{} specifies an unsupported wrapping mode", path.display()),
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::Modern),
+            Err(error) => Err(error).with_context(|| format!("read {}", path.display())),
+        }
+    }
+}
+
 /// SHA-512 of `data` behind a fixed prefix.
 pub fn hash_with_prefix(prefix: &[u8], data: &[u8]) -> Vec<u8> {
     let mut padded = prefix.to_vec();
@@ -57,6 +79,7 @@ pub trait Decryptor {
 pub struct StoredKey {
     encrypted: Vec<u8>,
     key_blob: Option<Vec<u8>>,
+    stretching: Stretching,
     /// The hash of the blob whose erasure makes the key unrecoverable.
     /// Directories written without one hash nothing.
     secdiscardable_hash: Vec<u8>,
@@ -69,18 +92,19 @@ impl StoredKey {
         if version.trim() != VERSION {
             bail!("{} is written in layout {}, Skyward reads layout {VERSION}", dir.display(), version.trim());
         }
-        if dir.join(FN_STRETCHING).exists() {
-            bail!("{} was written by an Android too old for Skyward to read", dir.display());
-        }
-        let secdiscardable_hash = match dir.join(FN_SECDISCARDABLE).exists() {
+        let stretching = Stretching::read(dir)?;
+        let secdiscardable_hash = match stretching != Stretching::Modern || dir.join(FN_SECDISCARDABLE).try_exists()? {
             true => hash_with_prefix(SECDISCARDABLE_PREFIX, &read(FN_SECDISCARDABLE)?),
             false => Vec::new(),
         };
-        let key_blob = match dir.join(FN_KEY_BLOB).exists() {
+        let key_blob = match dir.join(FN_KEY_BLOB).try_exists()? {
             true => Some(read(FN_KEY_BLOB)?),
             false => None,
         };
-        Ok(StoredKey { encrypted: read(FN_ENCRYPTED_KEY)?, key_blob, secdiscardable_hash })
+        if (stretching == Stretching::NoPassword && key_blob.is_none()) || (stretching == Stretching::None && key_blob.is_some()) {
+            bail!("inconsistent Keymaster wrapping files in {}", dir.display());
+        }
+        Ok(StoredKey { encrypted: read(FN_ENCRYPTED_KEY)?, key_blob, stretching, secdiscardable_hash })
     }
 
     /// What the wrapping is bound to: the directory's own hash and whatever
@@ -113,7 +137,12 @@ impl StoredKey {
                     .context("this key is wrapped by a secret, and none was given")?;
                 service.gcm_decrypt(blob, &self.app_id(&[]), nonce, body)
             }
-            Unwrap::Secret(secret) => decrypt_with_secret(&self.app_id(secret), nonce, body),
+            Unwrap::Secret(secret) => {
+                if self.stretching == Stretching::NoPassword {
+                    bail!("this legacy key requires Keymaster, not software unwrapping");
+                }
+                decrypt_with_secret(&self.app_id(secret), nonce, body)
+            }
         }
     }
 }
@@ -173,6 +202,7 @@ mod tests {
         StoredKey {
             encrypted,
             key_blob: None,
+            stretching: Stretching::Modern,
             secdiscardable_hash: hash_with_prefix(SECDISCARDABLE_PREFIX, secdiscardable),
         }
     }
@@ -186,6 +216,45 @@ mod tests {
         pre_key.extend_from_slice(b"the user's secret");
         let s = stored(&blob, wrap(&pre_key, &[1; NONCE_BYTES], &key));
         assert_eq!(s.unwrap(Unwrap::<NoService>::Secret(b"the user's secret")).unwrap(), key.to_vec());
+    }
+
+    #[test]
+    fn android_11_key_directories_use_two_distinct_wrapping_modes() {
+        struct Hardware;
+        impl Decryptor for Hardware {
+            fn gcm_decrypt(&self, blob: &[u8], app_id: &[u8], _: &[u8], _: &[u8]) -> Result<Vec<u8>> {
+                assert_eq!(blob, b"opaque Keymaster blob");
+                assert_eq!(app_id, hash_with_prefix(SECDISCARDABLE_PREFIX, b"directory binding"));
+                Ok(b"fixture plaintext".to_vec())
+            }
+        }
+
+        let at = std::env::temp_dir().join(format!("skyward-vold-legacy-{}", std::process::id()));
+        std::fs::create_dir(&at).unwrap();
+        let write = |name, bytes: &[u8]| std::fs::write(at.join(name), bytes).unwrap();
+        write(FN_VERSION, b"1");
+        write(FN_SECDISCARDABLE, b"directory binding");
+        write(FN_STRETCHING, b"nopassword");
+        write(FN_KEY_BLOB, b"opaque Keymaster blob");
+        write(FN_ENCRYPTED_KEY, &[1; NONCE_BYTES + TAG_BYTES + 1]);
+        let key = StoredKey::load(&at).unwrap();
+        assert_eq!(key.unwrap(Unwrap::Hardware(&Hardware)).unwrap(), b"fixture plaintext");
+        assert!(key.unwrap(Unwrap::<Hardware>::Secret(b"secret")).is_err());
+
+        write(FN_STRETCHING, b"none");
+        assert!(StoredKey::load(&at).is_err(), "inconsistent software mode with a Keymaster blob");
+        std::fs::remove_file(at.join(FN_KEY_BLOB)).unwrap();
+        let mut pre_key = hash_with_prefix(SECDISCARDABLE_PREFIX, b"directory binding");
+        pre_key.extend_from_slice(b"secret");
+        write(FN_ENCRYPTED_KEY, &wrap(&pre_key, &[1; NONCE_BYTES], b"fixture plaintext"));
+        let key = StoredKey::load(&at).unwrap();
+        assert_eq!(key.unwrap(Unwrap::<Hardware>::Secret(b"secret")).unwrap(), b"fixture plaintext");
+        write(FN_STRETCHING, b"scrypt 15:3:1");
+        assert!(StoredKey::load(&at).is_err());
+        for name in [FN_STRETCHING, FN_ENCRYPTED_KEY, FN_SECDISCARDABLE, FN_VERSION] {
+            std::fs::remove_file(at.join(name)).unwrap();
+        }
+        std::fs::remove_dir(at).unwrap();
     }
 
     #[test]
@@ -222,12 +291,12 @@ mod tests {
     }
 
     #[test]
-    fn a_directory_in_an_older_layout_is_refused() {
+    fn a_directory_with_an_unknown_stretching_mode_is_refused() {
         let dir = tempdir("older-layout");
         fs::write(dir.join(FN_VERSION), "1").unwrap();
         fs::write(dir.join(FN_ENCRYPTED_KEY), [0u8; 64]).unwrap();
         fs::write(dir.join(FN_STRETCHING), "scrypt 15 8 1").unwrap();
-        assert!(refusal(&dir).contains("too old"), "{}", refusal(&dir));
+        assert!(refusal(&dir).contains("unsupported wrapping mode"), "{}", refusal(&dir));
         fs::remove_file(dir.join(FN_STRETCHING)).unwrap();
         fs::write(dir.join(FN_VERSION), "2").unwrap();
         assert!(refusal(&dir).contains("layout 2"), "{}", refusal(&dir));

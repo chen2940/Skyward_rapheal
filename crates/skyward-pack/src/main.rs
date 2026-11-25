@@ -55,19 +55,28 @@ enum Cmd {
         /// one, skyward-system-init built for the device and linked
         /// statically.
         #[arg(long)]
-        system_init: PathBuf,
+        system_init: Option<PathBuf>,
         /// The device configuration, devices/<codename>.toml.
         #[arg(long)]
         config: PathBuf,
         /// The UI typeface.
         #[arg(long)]
         font: PathBuf,
+        /// Licence for an alternate UI typeface.
+        #[arg(long)]
+        font_license: Option<PathBuf>,
         /// The terminal's monospaced typeface.
         #[arg(long)]
         mono: PathBuf,
         /// The monospaced typeface's licence, which goes with it.
         #[arg(long)]
         mono_license: PathBuf,
+        /// Use LZMA-alone framing on devices with CONFIG_RD_LZMA in the stock kernel.
+        #[arg(long)]
+        ramdisk_lzma: bool,
+        /// Bundle the standalone WLAN supplicant and its license notices.
+        #[arg(long, num_args = 2, value_names = ["BINARY", "LICENSES"])]
+        wlan_supplicant: Option<Vec<PathBuf>>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -104,20 +113,29 @@ enum Cmd {
         #[arg(long)]
         out: PathBuf,
     },
+    /// Check legacy Qualcomm encryption service declarations in unpacked stock partitions without starting them.
+    LegacyQtiKeys {
+        /// The directory containing the stock system's bin/ and etc/ (system/ in a system-as-root dump).
+        #[arg(long)]
+        system: PathBuf,
+        /// The root directory of the unpacked stock vendor partition.
+        #[arg(long)]
+        vendor: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::List { image } => list(&image),
         Cmd::Cat { image, path } => {
-            let rd = Ramdisk::decode(&BootImage::read(&image)?.ramdisk)?;
+            let rd = Ramdisk::decode(&BootImage::read_recovery(&image)?.ramdisk)?;
             let e = rd.find(&path).with_context(|| format!("{path} is not in the ramdisk"))?;
             std::io::stdout().write_all(&e.data)?;
             Ok(())
         }
         Cmd::Repack { image, out } => {
-            let mut img = BootImage::read(&image)?;
-            img.ramdisk = Ramdisk::decode(&img.ramdisk)?.encode()?;
+            let mut img = BootImage::read_recovery(&image)?;
+            img.ramdisk = Ramdisk::decode(&img.ramdisk)?.encode_like(&img.ramdisk)?;
             write(&out, &img, &img.to_bytes()?)
         }
         Cmd::Boot { kernel, ramdisk, out } => {
@@ -125,9 +143,9 @@ fn main() -> Result<()> {
             img.kernel = BootImage::read(&kernel)?.kernel;
             write(&out, &img, &img.to_bytes()?)
         }
-        Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, out } => {
+        Cmd::Recovery { stock, binary, system_init, config, font, font_license, mono, mono_license, ramdisk_lzma, wlan_supplicant, out } => {
             let size = partition_size(&stock)?;
-            let mut img = BootImage::read(&stock)?;
+            let mut img = BootImage::read_recovery(&stock)?;
             let mut rd = Ramdisk::decode(&img.ramdisk)?;
             // A stock recovery ramdisk has no third-party tree; refuse to build
             // on top of another custom recovery.
@@ -135,7 +153,14 @@ fn main() -> Result<()> {
                 anyhow::bail!("{} holds {}, which is not a stock recovery", stock.display(), e.name);
             }
             let read = |p: &PathBuf| std::fs::read(p).with_context(|| format!("read {}", p.display()));
-            skyward_config::DeviceConfig::load(&config)?;
+            let device = skyward_config::DeviceConfig::load(&config)?.device;
+            ensure!(!device.ab || system_init.is_some(), "--system-init is required for an A/B recovery");
+            if img.header_version() == 1 {
+                ensure!(!device.ab, "v1 recovery packing requires a non-A/B device profile");
+                // The stock recovery UI is replaced by Skyward. Reclaim its
+                // artwork in the small partition, keeping other resources.
+                rd.entries.retain(|e| e.name != "res/images" && !e.name.starts_with("res/images/"));
+            }
             rd.replace(paths::RECOVERY, read(&binary)?)?;
             // Install scripts look for the commands a stock recovery lacks
             // among its programs, and its unzip there too, a link to ziptool
@@ -144,9 +169,18 @@ fn main() -> Result<()> {
             for command in paths::COMMANDS {
                 rd.link(command, recovery)?;
             }
-            rd.add(paths::SYSTEM_INIT, 0o755, read(&system_init)?)?;
+            if let Some(system_init) = system_init {
+                rd.add(paths::SYSTEM_INIT, 0o755, read(&system_init)?)?;
+            }
+            if let Some(files) = wlan_supplicant {
+                rd.add("system/bin/skyward-wpa_supplicant", 0o755, read(&files[0])?)?;
+                rd.add("skyward/wlan-licenses.txt", 0o644, read(&files[1])?)?;
+            }
             rd.add(paths::CONFIG, 0o644, read(&config)?)?;
             rd.add(paths::FONT, 0o644, read(&font)?)?;
+            if let Some(font_license) = font_license {
+                rd.add(paths::FONT_LICENSE, 0o644, read(&font_license)?)?;
+            }
             rd.add(paths::MONO, 0o644, read(&mono)?)?;
             rd.add(paths::MONO_LICENSE, 0o644, read(&mono_license)?)?;
             // A stock ramdisk may run logd without any scheduling profiles,
@@ -168,7 +202,7 @@ fn main() -> Result<()> {
             let mut props = without(stock_props, &BUILD_VERSION);
             props.extend_from_slice(b"\nro.secure=0\nro.adb.secure=0\nro.debuggable=1\nro.ota.allow_downgrade=true\n");
             rd.replace(paths::PROP_DEFAULT, props)?;
-            img.ramdisk = rd.encode()?;
+            img.ramdisk = if ramdisk_lzma { rd.encode_lzma()? } else { rd.encode_like(&img.ramdisk)? };
             let bytes = img.to_bytes()?;
             write(&out, &img, &avb::footed(&bytes, "recovery", size, &Sha256::digest(&bytes))?)
         }
@@ -185,7 +219,34 @@ fn main() -> Result<()> {
             let partitions = if partitions.is_empty() { skyward_programs::phone::PARTITIONS.map(str::to_string).to_vec() } else { partitions };
             described::take(&stock.package, &partitions, &out)
         }
+        Cmd::LegacyQtiKeys { system, vendor } => legacy_qti_keys(system, vendor),
     }
+}
+
+fn legacy_qti_keys(system: PathBuf, vendor: PathBuf) -> Result<()> {
+    use skyward_programs::loaded;
+    use skyward_programs::phone::{Partition, Phone};
+    use skyward_programs::secure;
+
+    let partitions = vec![
+        Partition { name: "system".into(), mounted: "/system_root/system".into(), at: system },
+        Partition { name: "vendor".into(), mounted: "/vendor".into(), at: vendor },
+    ];
+    let properties = [("ro.boot.hardware".into(), "qcom".into())].into();
+    let phone = Phone::read(partitions, properties, None)?;
+    let steps = secure::legacy_qti_steps(&phone)?;
+    for program in secure::programs(&steps) {
+        let service = &program.service;
+        let path = phone.partitions.iter().find_map(|partition| {
+            Path::new(&service.path).strip_prefix(&partition.mounted).ok().map(|relative| partition.at.join(relative))
+        }).with_context(|| format!("locate {} in the unpacked images", service.path))?;
+        let requirements = loaded::arm64_entry(&path)?;
+        let ready = service.ready_property.as_deref().or(service.ready_hardware_service.as_deref()).unwrap_or("(none)");
+        println!("{}: user={}, groups={}, ready={ready}", service.path, service.user.as_deref().unwrap_or("root"), service.groups.join(","));
+        println!("  interpreter: {}", requirements.interpreter);
+        println!("  DT_NEEDED: {}", requirements.libraries.join(", "));
+    }
+    Ok(())
 }
 
 /// The partition a recovery is made on, as a full update package names it.
@@ -281,14 +342,13 @@ fn write(out: &Path, img: &BootImage, bytes: &[u8]) -> Result<()> {
 }
 
 fn list(image: &Path) -> Result<()> {
-    let img = BootImage::read(image)?;
-    let h = &img.header;
+    let img = BootImage::read_recovery(image)?;
     println!(
         "header v{}  kernel {} bytes  ramdisk {} bytes  {:?}",
-        h.header_version(),
+        img.header_version(),
         img.kernel.len(),
         img.ramdisk.len(),
-        h.osversionpatch
+        img.os_version_patch()
     );
     if img.ramdisk.is_empty() {
         return Ok(());

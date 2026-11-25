@@ -6,7 +6,7 @@
 
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
@@ -34,10 +34,11 @@ const STRETCHED_BYTES: usize = 32;
 const NONCE_BYTES: usize = 12;
 const KEY_BYTES: usize = 32;
 
-/// The layout the blob is written in. Only the newest is read here: the
-/// two before it derive their subkeys another way, and a phone that still
-/// has one has not been through an update in years.
-const LATEST: u8 = 3;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordVersion {
+    V2,
+    V3,
+}
 
 /// The blob belongs to what the user knows, rather than to a token some
 /// other part of the phone holds.
@@ -59,6 +60,10 @@ pub struct Protector {
 }
 
 impl Protector {
+    pub fn credential_lock(&self) -> Option<&Lock> {
+        self.lock.as_ref().filter(|lock| lock.kind != Lock::NONE)
+    }
+
     pub fn key_alias(&self) -> String {
         format!("synthetic_password_{}", self.id.trim_start_matches('0'))
     }
@@ -132,7 +137,10 @@ impl Lock {
     /// from. The work is deliberately slow, and the phone chose how slow.
     pub fn stretched(&self, credential: &[u8]) -> Result<Vec<u8>> {
         let [log_n, log_r, log_p] = self.cost;
-        let cost = scrypt::Params::new(log_n, 1 << log_r, 1 << log_p, STRETCHED_BYTES)
+        let r = 1u32.checked_shl(log_r.into()).context("invalid scrypt r exponent")?;
+        let p = 1u32.checked_shl(log_p.into()).context("invalid scrypt p exponent")?;
+        let credential = if self.kind == Self::NONE { NO_CREDENTIAL } else { credential };
+        let cost = scrypt::Params::new(log_n, r, p, STRETCHED_BYTES)
             .map_err(|e| anyhow::anyhow!("the phone asks for stretching this code cannot do: {e}"))?;
         let mut out = vec![0u8; STRETCHED_BYTES];
         scrypt::scrypt(credential, &self.salt, &cost, &mut out).map_err(|e| anyhow::anyhow!("stretch the credential: {e}"))?;
@@ -244,33 +252,38 @@ pub fn open_inner(secret: &[u8], blob: &[u8]) -> Result<Vec<u8>> {
 
 /// What the phone put in the blob, past the two bytes that say how it is
 /// written.
-pub fn content(blob: &[u8]) -> Result<&[u8]> {
+pub fn content(blob: &[u8]) -> Result<(PasswordVersion, &[u8])> {
     let [version, kind, rest @ ..] = blob else { bail!("the user's blob says nothing about itself") };
-    if *version != LATEST {
-        bail!("the user's blob is written in layout {version}, and Skyward reads layout {LATEST}");
-    }
+    let version = match version {
+        2 => PasswordVersion::V2,
+        3 => PasswordVersion::V3,
+        _ => bail!("the user's blob is written in unsupported layout {version}"),
+    };
     if *kind != BY_CREDENTIAL {
         bail!("the user's blob is kept behind something other than what the user knows");
     }
-    Ok(rest)
+    Ok((version, rest))
 }
 
 /// The secret a user's own files are wrapped with, from the synthetic
 /// password the blob held.
-pub fn file_secret(synthetic_password: &[u8]) -> Vec<u8> {
-    derived(synthetic_password, FILE_KEY)
+pub fn file_secret(version: PasswordVersion, synthetic_password: &[u8]) -> Vec<u8> {
+    derived(version, synthetic_password, FILE_KEY)
 }
 
 /// What the secure world checks the user's own secret against. The keys
 /// the phone keeps for a user are guarded by this rather than by what the
 /// user types, so this is what a note for those keys follows from.
-pub fn secret_gatekeeper_password(synthetic_password: &[u8]) -> Vec<u8> {
-    derived(synthetic_password, SECRET_GATEKEEPER)
+pub fn secret_gatekeeper_password(version: PasswordVersion, synthetic_password: &[u8]) -> Vec<u8> {
+    derived(version, synthetic_password, SECRET_GATEKEEPER)
 }
 
 /// One of the keys that follow from the user's secret, under a fixed name
 /// for what it is for.
-fn derived(synthetic_password: &[u8], purpose: &[u8]) -> Vec<u8> {
+fn derived(version: PasswordVersion, synthetic_password: &[u8], purpose: &[u8]) -> Vec<u8> {
+    if version == PasswordVersion::V2 {
+        return personalized_hash(purpose, &[synthetic_password]);
+    }
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(synthetic_password).expect("HMAC takes a key of any length");
     mac.update(&1u32.to_be_bytes());
     mac.update(purpose);
@@ -313,10 +326,29 @@ mod tests {
 
     #[test]
     fn the_blob_says_how_it_is_written_before_anything_else() {
-        assert_eq!(content(&[3, 0, 9, 9]).unwrap(), &[9, 9]);
-        assert!(content(&[2, 0, 9]).is_err(), "an older layout");
+        assert_eq!(content(&[3, 0, 9, 9]).unwrap(), (PasswordVersion::V3, &[9, 9][..]));
+        assert_eq!(content(&[2, 0, 9]).unwrap(), (PasswordVersion::V2, &[9][..]));
+        assert!(content(&[1, 0, 9]).is_err(), "a layout with a different wrapping order");
         assert!(content(&[3, 1, 9]).is_err(), "kept behind something else");
         assert!(content(&[3]).is_err());
+    }
+
+    #[test]
+    fn android_11_scrypts_the_default_password_when_there_is_a_none_record() {
+        let raw = recorded(Lock::NONE, &[0xCD; 16], &[]);
+        let lock = Lock::of(&raw[..raw.len() - 4]).unwrap();
+        assert_eq!(hex::encode(lock.stretched(&[]).unwrap()), "cf8b040fa463a150629b66dfd6d283ca0d8eb6a96206078b9129ed09f31cc388");
+        let protector = Protector { id: "1".into(), blob: vec![], bound: Bound::Weaver(0), lock: Some(lock) };
+        assert!(protector.credential_lock().is_none());
+    }
+
+    #[test]
+    fn a_v2_synthetic_password_derives_the_legacy_fbe_secret() {
+        assert_eq!(
+            hex::encode(file_secret(PasswordVersion::V2, b"password")),
+            "49b150863294c5afd2a030a059fb31a0e16ecdf376f353e6a95dd0fe809d4838fb0141276ec41906444df31757d965a86412911e7923684e8cd3aed5e36c37db"
+        );
+        assert_eq!(file_secret(PasswordVersion::V3, b"password").len(), 32);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use anyhow::{bail, Context, Result};
 use cpio::{NewcBuilder, NewcReader};
+use flate2::{read::MultiGzDecoder, write::GzEncoder, Compression};
 use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io::{Cursor, Read, Write};
@@ -36,6 +37,9 @@ const S_IFSOCK: u32 = 0o140000;
 /// in system/bin that stand for toybox.
 const LINK_MODE: u32 = 0o755;
 
+/// The LZMA-alone prefix recognized by the Linux initramfs unpacker.
+const LZMA_MAGIC: [u8; 2] = [0x5d, 0x00];
+
 impl Entry {
     pub fn is_dir(&self) -> bool {
         self.mode & S_IFMT == S_IFDIR
@@ -49,11 +53,18 @@ pub struct Ramdisk {
 }
 
 impl Ramdisk {
-    /// Unpack an LZ4 (legacy framing) compressed newc archive, as Android
-    /// boot images carry.
+    /// Unpack a gzip, LZMA-alone or LZ4 compressed newc archive.
     pub fn decode(compressed: &[u8]) -> Result<Self> {
         let mut cpio = Vec::new();
-        lz4_flex::frame::FrameDecoder::new(compressed).read_to_end(&mut cpio).context("lz4 decode")?;
+        if compressed.starts_with(&[0x1f, 0x8b]) {
+            MultiGzDecoder::new(compressed).read_to_end(&mut cpio).context("gzip decode")?;
+        } else if compressed.starts_with(&LZMA_MAGIC) {
+            let options = lzma_rs::decompress::Options { memlimit: Some(64 << 20), ..Default::default() };
+            lzma_rs::lzma_decompress_with_options(&mut Cursor::new(compressed), &mut cpio, &options)
+                .context("LZMA decode")?;
+        } else {
+            lz4_flex::frame::FrameDecoder::new(compressed).read_to_end(&mut cpio).context("lz4 decode")?;
+        }
         let mut entries = Vec::new();
         let mut rest = Cursor::new(cpio.as_slice());
         loop {
@@ -84,7 +95,25 @@ impl Ramdisk {
     /// with the reference `lz4` tool in legacy framing (the kernel's initramfs
     /// unpacker reads no other LZ4 framing) at its highest compression.
     pub fn encode(&self) -> Result<Vec<u8>> {
-        lz4_tool(&self.archive()?)
+        compress_tool("lz4", &["-l", "-12", "--favor-decSpeed", "-c"], self.archive()?)
+    }
+
+    /// Pack in LZMA-alone framing for kernels with CONFIG_RD_LZMA.
+    pub fn encode_lzma(&self) -> Result<Vec<u8>> {
+        compress_tool("xz", &["--format=lzma", "-6", "-c"], self.archive()?)
+    }
+
+    /// Keep the image's ramdisk compression when rebuilding it.
+    pub fn encode_like(&self, stock: &[u8]) -> Result<Vec<u8>> {
+        if stock.starts_with(&LZMA_MAGIC) {
+            return self.encode_lzma();
+        }
+        if !stock.starts_with(&[0x1f, 0x8b]) {
+            return self.encode();
+        }
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+        encoder.write_all(&self.archive()?).context("gzip encode")?;
+        encoder.finish().context("finish gzip stream")
     }
 
     /// Pack as a newc archive, uncompressed.
@@ -275,27 +304,46 @@ pub fn lz4_legacy(input: &[u8]) -> Vec<u8> {
     out
 }
 
-fn lz4_tool(input: &[u8]) -> Result<Vec<u8>> {
-    let mut child = Command::new("lz4")
-        .args(["-l", "-12", "--favor-decSpeed", "-c"])
+fn compress_tool(tool: &str, args: &[&str], input: Vec<u8>) -> Result<Vec<u8>> {
+    let mut child = Command::new(tool)
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .context("run lz4 (install it, e.g. `brew install lz4`)")?;
+        .with_context(|| format!("run {tool}"))?;
     let mut stdin = child.stdin.take().expect("stdin is piped");
-    let input = input.to_vec();
     let writer = std::thread::spawn(move || stdin.write_all(&input));
-    let out = child.wait_with_output().context("lz4")?;
-    writer.join().expect("lz4 writer thread").context("feed lz4")?;
+    let out = child.wait_with_output();
+    let written = writer.join().expect("compression writer thread");
+    let out = out.with_context(|| format!("wait for {tool}"))?;
     if !out.status.success() {
-        bail!("lz4 exited with {}", out.status);
+        bail!("{tool} exited with {}", out.status);
     }
+    written.with_context(|| format!("feed {tool}"))?;
     Ok(out.stdout)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gzip_ramdisk_keeps_its_codec_and_payload() {
+        let rd = Ramdisk { entries: vec![mine("init", S_IFREG | 0o750, b"program")] };
+        let bytes = rd.encode_like(&[0x1f, 0x8b]).unwrap();
+        assert!(bytes.starts_with(&[0x1f, 0x8b]));
+        assert_eq!(Ramdisk::decode(&bytes).unwrap().find("init").unwrap().data, b"program");
+    }
+
+    #[test]
+    fn an_lzma_ramdisk_keeps_its_codec_and_payload() {
+        let rd = Ramdisk { entries: vec![mine("init", S_IFREG | 0o750, b"program")] };
+        let bytes = rd.encode_lzma().unwrap();
+        assert!(bytes.starts_with(&LZMA_MAGIC));
+        let decoded = Ramdisk::decode(&bytes).unwrap();
+        assert_eq!(decoded.find("init").unwrap().data, b"program");
+        assert_eq!(decoded.encode_like(&bytes).unwrap(), bytes);
+    }
 
     #[test]
     fn round_trip_keeps_metadata() {

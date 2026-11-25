@@ -58,6 +58,10 @@ fn hardware_key(service: &KeyMint, dir: &Path, wrapped: bool) -> Result<Vec<u8>>
 fn table() -> Result<Vec<Entry>> {
     let entries = skyward_block::fstab::read(MOUNT)?;
     anyhow::ensure!(!entries.is_empty(), "the phone's own table says nothing about {MOUNT}");
+    anyhow::ensure!(
+        !entries.iter().any(|entry| entry.extra("fileencryption") == Some("ice") && entry.extras.iter().any(|flag| flag == "wrappedkey")),
+        "legacy Qualcomm ICE file encryption with wrapped keys is not supported by Skyward"
+    );
     Ok(entries)
 }
 
@@ -234,7 +238,7 @@ pub fn open_without_credential(keys: Option<&KeyMint>) -> Result<Opening> {
     let mut owner = Note::default();
     for user in open_users(service)? {
         let protector = protector(user)?;
-        match protector.lock {
+        match protector.credential_lock() {
             None => {
                 let note = open_user_files(service, user, None, None)?;
                 if user == OWNER {
@@ -488,7 +492,10 @@ const TAG_BYTES: usize = 16;
 /// shows at /sdcard.
 fn open_user_files(service: &KeyMint, user: u32, credential: Option<&[u8]>, owner: Option<&Token>) -> Result<Note> {
     let protector = protector(user)?;
-    let stretched = match &protector.lock {
+    let (version, content) = crate::user::content(&protector.blob)?;
+    anyhow::ensure!(content.len() >= NONCE_BYTES + TAG_BYTES, "the user's blob is too short to hold anything");
+    let held = crate::keystore2::protector_key(&protector.key_alias())?;
+    let stretched = match protector.credential_lock() {
         Some(lock) => {
             let typed = match made_up_credential(service, user, &protector.id, owner)? {
                 Some(made_up) => made_up,
@@ -498,9 +505,12 @@ fn open_user_files(service: &KeyMint, user: u32, credential: Option<&[u8]>, owne
             };
             lock.stretched(&typed).context("stretch the credential")?
         }
-        None => crate::user::stretched_without_credential(),
+        None => match &protector.lock {
+            Some(record) => record.stretched(&[]).context("stretch the default credential")?,
+            None => crate::user::stretched_without_credential(),
+        },
     };
-    let (secret, note) = match (&protector.bound, &protector.lock) {
+    let (secret, note) = match (&protector.bound, protector.credential_lock()) {
         // The weaver checks the credential itself, and gives back the value
         // the secret is bound to only for the right one. The key holding
         // the secret is then guarded by nothing else.
@@ -525,17 +535,12 @@ fn open_user_files(service: &KeyMint, user: u32, credential: Option<&[u8]>, owne
         }
         (Bound::Secdiscardable(secdiscardable), None) => (crate::user::protector_secret(&stretched, secdiscardable), None),
     };
-    let held = crate::keystore2::key_blob(Path::new(crate::keystore2::DATABASE), &protector.key_alias())?;
-    let content = crate::user::content(&protector.blob)?;
-    if content.len() < NONCE_BYTES + TAG_BYTES {
-        anyhow::bail!("the user's blob is too short to hold anything");
-    }
     let (nonce, body) = content.split_at(NONCE_BYTES);
     let inner = service
         .gcm_decrypt(&held, &[], nonce, body, note.as_ref())
         .context("open what the secure world holds the user's blob closed with")?;
     let synthetic_password = crate::user::open_inner(&secret, &inner)?;
-    let file_secret = crate::user::file_secret(&synthetic_password);
+    let file_secret = crate::user::file_secret(version, &synthetic_password);
 
     let mode = std::fs::read_to_string(FILE_MODE).with_context(|| format!("read {FILE_MODE}"))?;
     let wrapped = crate::fscrypt::hardware_wrapped(mode.trim());
@@ -550,7 +555,7 @@ fn open_user_files(service: &KeyMint, user: u32, credential: Option<&[u8]>, owne
     if user == OWNER {
         show_owner_storage()?;
     }
-    secret_note(user, &synthetic_password)
+    secret_note(user, version, &synthetic_password)
 }
 
 /// What the secure world wrote for a user's own secret, which is what the
@@ -567,14 +572,14 @@ struct Note {
 
 /// Have the secure world check the user's own secret, so the keys the
 /// phone keeps for that user can be used.
-fn secret_note(user: u32, synthetic_password: &[u8]) -> Result<Note> {
+fn secret_note(user: u32, version: crate::user::PasswordVersion, synthetic_password: &[u8]) -> Result<Note> {
     let handle = blobs(user).join(SECRET_HANDLE);
     if !handle.is_file() {
         return Ok(Note::default());
     }
     let enrolled = std::fs::read(&handle).with_context(|| format!("read {}", handle.display()))?;
     let (binder, hardware) = (Binder::open()?, Binder::hardware()?);
-    let password = crate::user::secret_gatekeeper_password(synthetic_password);
+    let password = crate::user::secret_gatekeeper_password(version, synthetic_password);
     let asked = Gatekeeper::open(&binder, &hardware)
         .and_then(|gatekeeper| gatekeeper.verify(user, &enrolled, &password))
         .with_context(|| format!("have the secure world check the secret behind user {user}'s credential"));

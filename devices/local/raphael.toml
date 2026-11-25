@@ -1,0 +1,44 @@
+# MIUI V12.5.6.0.RFKCNXM (Android 11), first recovery bring-up.
+standalone_vendor = true
+
+[device]
+codename = "raphael"
+brand = "Redmi"
+model = "Redmi K20 Pro"
+ab = false
+soc = { hans = "高通骁龙 855", hant = "高通驍龍 855", en = "Qualcomm Snapdragon 855" }
+os_version_prop = "ro.build.version.incremental"
+
+[display]
+width = 1080
+height = 2340
+density = 440
+diagonal = 6.39
+# The stock panel DTBO lacks the later Xiaomi normal-maximum properties.
+stock_backlight_range = true
+synchronous_kms = true
+
+[haptics]
+qti_waveform = 0
+strength = { lightest = 0.5, strongest = 1.0 }
+
+[modules]
+# Display and Goodix touch are built into the stock kernel.
+sources = ["vendor"]
+
+[firmware]
+partition = "modem"
+
+[wlan]
+modules = ["qca_cld3_wlan"]
+firmware = [
+    { name = "wlan/qca_cld/WCNSS_qcom_cfg.ini", path = "/vendor/etc/wifi/WCNSS_qcom_cfg.ini" },
+    { name = "wlan/qca_cld/wlan_mac.bin", partition = "persist", path = "wlan/wlan_mac.bin", optional = true },
+]
+interface = "wlan0"
+supplicant = "/system/bin/skyward-wpa_supplicant"
+wpa3 = false
+probe = "http://connect.rom.miui.com/generate_204"
+
+[backup]
+efs = ["modemst1", "modemst2", "fsg", "fsc", "persist"]

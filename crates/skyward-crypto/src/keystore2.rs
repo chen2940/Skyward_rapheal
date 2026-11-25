@@ -8,6 +8,16 @@ use std::path::Path;
 /// Where the key service keeps what it was asked to keep.
 pub const DATABASE: &str = "/data/misc/keystore/persistent.sqlite";
 
+/// The synthetic password protector is owned by system_server (UID
+/// 1000, Android user 0), even for another user's synthetic password.
+pub fn protector_key(alias: &str) -> Result<Vec<u8>> {
+    let database = Path::new(DATABASE);
+    if database.try_exists().with_context(|| format!("locate {}", database.display()))? {
+        return key_blob(database, alias);
+    }
+    crate::legacy_keystore::protector_key(Path::new("/data/misc/keystore/user_0"), alias)
+}
+
 /// The kind of thing a row holds: the key itself rather than a certificate.
 const KEY_BLOB: i64 = 0;
 

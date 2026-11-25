@@ -24,6 +24,8 @@ skyward-sys = { path = "../skyward-sys" }
 skyward-lp = { path = "../skyward-lp" }
 
 [dev-dependencies]
+hex = { workspace = true }
+sha2 = "0.10.9"
 tempfile = "3.27.0"
 zip = { version = "8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 zstd = { version = "0.14.3", default-features = false }
@@ -38,6 +40,7 @@ skyward-files = { path = "../skyward-files" }
 zip = { version = "8.6.0", default-features = false }
 libc = { workspace = true }
 procfs = { version = "0.18.0", default-features = false }
+sha2 = "0.10.9"
 skyward-ui = { path = "../skyward-ui" }
 skyward-mtp = { path = "../skyward-mtp" }
 skyward-omapi = { path = "../skyward-omapi" }

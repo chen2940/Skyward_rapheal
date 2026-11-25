@@ -58,6 +58,60 @@ fn strings(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| w.to_string()).collect()
 }
 
+#[test]
+fn raphael_key_services_are_discovered_without_aidl_or_boot_control() {
+    let fixture = tempfile::tempdir().unwrap();
+    let files = [
+        "system/bin/hwservicemanager",
+        "vendor/bin/qseecomd",
+        "vendor/bin/hw/vendor.qti.hardware.qseecom@1.0-service",
+        "vendor/bin/hw/android.hardware.keymaster@4.0-service-qti",
+        "vendor/bin/hw/android.hardware.gatekeeper@1.0-service-qti",
+    ];
+    for file in files {
+        let path = fixture.path().join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, []).unwrap();
+    }
+    let partitions = ["system", "vendor"].into_iter().map(|name| Partition {
+        name: name.into(),
+        mounted: mounted(name).into(),
+        at: fixture.path().join(name),
+    }).collect();
+    let write = |path: &str, text: &str| {
+        let file = fixture.path().join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    };
+    write("system/etc/init/hwservicemanager.rc", "service hwservicemanager /system/bin/hwservicemanager\n    disabled\n    user system\n    group system readproc\n");
+    write("vendor/etc/init/secure.rc", concat!(
+        "service vendor.qseecomd /vendor/bin/qseecomd\n    user root\n    group root\n",
+        "service qseecom-service /vendor/bin/hw/vendor.qti.hardware.qseecom@1.0-service\n    user system\n    group system drmrpc\n",
+        "service keymaster-4-0 /vendor/bin/hw/android.hardware.keymaster@4.0-service-qti\n    user system\n    group system drmrpc\n",
+        "service gatekeeper-1-0 /vendor/bin/hw/android.hardware.gatekeeper@1.0-service-qti\n    user system\n    group system\n",
+    ));
+    let hardware = [
+        "vendor.qti.hardware.qseecom@1.0::IQSEECom/default",
+        "android.hardware.keymaster@4.0::IKeymasterDevice/default",
+        "android.hardware.gatekeeper@1.0::IGatekeeper/default",
+    ];
+    write("vendor/etc/vintf/manifest.xml", r#"<manifest version="1.0" type="device">
+        <hal format="hidl"><name>vendor.qti.hardware.qseecom</name><fqname>@1.0::IQSEECom/default</fqname></hal>
+        <hal format="hidl"><name>android.hardware.keymaster</name><fqname>@4.0::IKeymasterDevice/default</fqname></hal>
+        <hal format="hidl"><name>android.hardware.gatekeeper</name><fqname>@1.0::IGatekeeper/default</fqname></hal>
+    </manifest>"#);
+    let mut phone = Phone::read(partitions, HashMap::new(), None).unwrap();
+    let steps = secure::legacy_qti_steps(&phone).unwrap();
+    assert_eq!(names(&steps), files.map(|name| name.rsplit('/').next().unwrap()));
+    let programs = secure::programs(&steps);
+    assert_eq!(programs[0].service.ready_property.as_deref(), Some("hwservicemanager.ready"));
+    assert_eq!(programs[1].service.ready_property, None);
+    assert_eq!(programs[3].service.groups, ["system", "drmrpc"]);
+    assert_eq!(programs.iter().filter_map(|p| p.service.ready_hardware_service.as_deref()).collect::<Vec<_>>(), hardware);
+    phone.services.pop();
+    assert!(secure::legacy_qti_steps(&phone).is_err());
+}
+
 /// The folders a program finds its libraries in, by the partition it is
 /// on.
 const ON_VENDOR: [&str; 5] = ["/system/lib64", "/vendor/lib64", "/vendor/lib64/hw", "/mnt/system/system/lib64", "/mnt/system/system/lib64/bootstrap"];

@@ -14,6 +14,9 @@ use std::path::Path;
 /// is one program behind them all.
 const KEYS: &str = "android.hardware.security.keymint.IKeyMintDevice/default";
 const KEY_PACKAGES: [&str; 3] = ["android.hardware.security.keymint", "android.hardware.security.secureclock", "android.hardware.security.sharedsecret"];
+const QTI_KEYMASTER: &str = "android.hardware.keymaster@4.0::IKeymasterDevice/default";
+const QTI_GATEKEEPER: &str = "android.hardware.gatekeeper@1.0::IGatekeeper/default";
+const QTI_QSEECOM: &str = "vendor.qti.hardware.qseecom@1.0::IQSEECom/default";
 
 /// The credential service and the boot control, each by its package and
 /// its interface; a phone has either as a service of the newer kind or of
@@ -211,6 +214,27 @@ pub fn steps(phone: &Phone) -> Result<Vec<Step>> {
     let registers = besides(phone, program, &boot, alone);
     start(&mut out, started(phone, program, ready(boot, boot_kind), registers));
     Ok(out)
+}
+
+pub fn legacy_qti_steps(phone: &Phone) -> Result<Vec<Step>> {
+    let directory = phone.programs.iter().find(|program| {
+        program.name == HARDWARE_DIRECTORY && program.path == "/system/bin/hwservicemanager" && phone.carries(program)
+    }).context("the phone has no hwservicemanager")?;
+    let listeners = named(phone, LISTENERS)?.context("the phone has no qseecomd")?;
+    let mut steps = vec![
+        Step::Start(Box::new(started(phone, directory, Ready::Property(HARDWARE_DIRECTORY_READY), Vec::new()))),
+        Step::Start(Box::new(started(phone, listeners, Ready::Nothing, Vec::new()))),
+    ];
+    for (name, executable) in [
+        (QTI_QSEECOM, "vendor.qti.hardware.qseecom@1.0-service"),
+        (QTI_KEYMASTER, "android.hardware.keymaster@4.0-service-qti"),
+        (QTI_GATEKEEPER, "android.hardware.gatekeeper@1.0-service-qti"),
+    ] {
+        ensure!(described(phone, Kind::Hidl, name).is_some(), "the phone describes no {name}");
+        let program = named(phone, executable)?.with_context(|| format!("no script of the phone's runs {executable}"))?;
+        steps.push(Step::Start(Box::new(started(phone, program, Ready::HardwareService(name.into()), Vec::new()))));
+    }
+    Ok(steps)
 }
 
 /// The description that tells of the service `name`, where it is the one

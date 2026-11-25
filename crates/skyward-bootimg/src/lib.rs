@@ -1,4 +1,4 @@
-//! Android boot images with header version 3 or 4, and the newc archives
+//! Android boot images with header version 1, 3 or 4, and the newc archives
 //! their ramdisks are: read, changed and written again, by the image packer
 //! on a computer and by the recovery on the phone.
 

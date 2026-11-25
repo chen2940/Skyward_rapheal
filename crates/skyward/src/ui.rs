@@ -91,7 +91,7 @@ struct Backlight {
 }
 
 impl Backlight {
-    fn open() -> Result<Self> {
+    fn open(stock_range: bool) -> Result<Self> {
         let mut dirs: Vec<PathBuf> = fs::read_dir("/sys/class/backlight")
             .context("read /sys/class/backlight")?
             .map(|e| e.map(|e| e.path()))
@@ -111,7 +111,8 @@ impl Backlight {
                 .parse()
                 .with_context(|| format!("parse {name}"))
         };
-        let top = normal_max(read("max_brightness")?)?;
+        let max = read("max_brightness")?;
+        let top = if stock_range { max } else { normal_max(max)? };
         let level = read("brightness")?;
         Ok(Backlight { path: dir.join("brightness"), top, level })
     }
@@ -955,8 +956,31 @@ fn read_folder(path: &Path) -> Result<Vec<FileRow>> {
 /// A mounted partition is in use when a program holds it, or when one of
 /// `services` this phone's build of the hardware runs is run from it: those
 /// are started again from there whenever they end.
-fn read_mounts(services: &[Service]) -> Result<Vec<skyward_ui::app::MountRow>> {
+fn read_mounts(cfg: &DeviceConfig, services: &[Service]) -> Result<Vec<skyward_ui::app::MountRow>> {
     use skyward_ui::app::MountRow;
+    if crate::standalone::enabled(cfg) {
+        let partitions = crate::standalone::partitions()?;
+        let holders = skyward_block::mount::holders()?;
+        return partitions.iter().map(|part| {
+            let number = skyward_block::devnum(crate::standalone::device(part.name)?)?;
+            let points = skyward_block::mount::points_of(number)?;
+            let point = points.iter().find(|point| point.as_path() == Path::new(part.point)).or_else(|| points.first());
+            let mut using = holders.get(&number).cloned().unwrap_or_default();
+            if let Some(point) = point {
+                let managed = point.as_path() == Path::new(part.point) && skyward_block::mount::visible(point)?
+                    .is_some_and(|mount| mount.device == number && mount.read_only && mount.root == Path::new("/"));
+                if part.pinned || !managed {
+                    using.insert("recovery".into());
+                }
+            }
+            Ok(MountRow {
+                base: part.name.into(),
+                point: point.map_or_else(|| part.point.into(), |point| point.display().to_string()),
+                mounted: point.is_some(),
+                holders: using.into_iter().collect(),
+            })
+        }).collect();
+    }
     let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
     let shown = skyward_vab::mounted_partitions(slot)?;
     let holders = skyward_block::mount::holders()?;
@@ -983,6 +1007,14 @@ fn read_mounts(services: &[Service]) -> Result<Vec<skyward_ui::app::MountRow>> {
         });
     }
     Ok(rows)
+}
+
+fn change_mount(cfg: &DeviceConfig, name: &str, mounting: bool) -> Result<()> {
+    if crate::standalone::enabled(cfg) {
+        return crate::standalone::change(name, mounting);
+    }
+    let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
+    if mounting { skyward_vab::mount_one(slot, name).map(|_| ()) } else { skyward_vab::unmount_one(slot, name) }
 }
 
 /// What the phone's boot control holds of the slots, or why it cannot be
@@ -1259,7 +1291,7 @@ impl<'a> Pages<'a> {
         untaken(&mut unread.battery, "the battery", battery.as_ref().err())?;
         let info = skyward_info::collect_with(cfg, battery.unwrap_or_default())?;
         let fonts = Fonts::load(font, 0, mono)?;
-        let mut surface = KmsSurface::open("/dev/dri/card0")?;
+        let mut surface = KmsSurface::open("/dev/dri/card0", cfg.display.synchronous_kms)?;
         let (w, h) = surface.size();
         // A touch controller that follows the panel wakes as the panel goes
         // from rest to running, and at no other time. The recovery service
@@ -1276,8 +1308,14 @@ impl<'a> Pages<'a> {
         let inputs = Inputs::open(w, h, cfg.touch.writes.clone())?;
         let started = Instant::now();
         let control = Control::open()?;
-        let haptics = cfg.haptics.as_ref().map(Haptics::open).transpose()?;
-        let backlight = Backlight::open()?;
+        let haptics = cfg.haptics.as_ref().and_then(|cfg| match Haptics::open(cfg) {
+            Ok(haptics) => Some(haptics),
+            Err(error) => {
+                eprintln!("haptics unavailable: {error:#}");
+                None
+            }
+        });
+        let backlight = Backlight::open(cfg.display.stock_backlight_range)?;
         let first = match &request.work {
             Work::Fastboot => Screen::Fastboot,
             Work::PromptWipeData => Screen::CantStart,
@@ -1567,9 +1605,11 @@ impl<'a> Pages<'a> {
         if let Some(w) = &cfg.wlan {
             self.app.state.wlan = Some(Wlan::default());
             let modules = cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<Vec<_>>>()?;
-            let libraries = secure::libraries().unwrap_or_else(|e| {
-                let _ = skyward_sys::kmsg(&format!("the vendor interface's libraries are not open: {e:#}"));
-                None
+            let libraries = w.service.as_ref().and_then(|_| {
+                secure::libraries().unwrap_or_else(|e| {
+                    let _ = skyward_sys::kmsg(&format!("the vendor interface's libraries are not open: {e:#}"));
+                    None
+                })
             });
             self.wlan = Some(wlan::Worker::start(w.clone(), modules, libraries, self.servers.clone())?);
         }
@@ -1645,10 +1685,10 @@ impl<'a> Pages<'a> {
     fn tick(&mut self, now: u64) -> Result<()> {
         for fx in self.app.tick(now) {
             match fx {
-                Effect::Haptic => self.click()?,
+                Effect::Haptic => self.haptic(false),
                 // The power key held past its wait for volume down turns
                 // the screen off.
-                Effect::Ticks => self.ticks()?,
+                Effect::Ticks => self.haptic(true),
                 other => unreachable!("time passing asks for nothing but the motor, not {other:?}"),
             }
         }
@@ -1662,20 +1702,15 @@ impl<'a> Pages<'a> {
         Ok(())
     }
 
-    /// One click of the motor, as strong as the settings say.
-    fn click(&mut self) -> Result<()> {
-        if let Some(h) = &mut self.haptics {
-            h.click(self.app.state.vibration)?;
+    /// Vibrate if the motor works; keep the screen usable if it doesn't.
+    fn haptic(&mut self, ticks: bool) {
+        if let Some(motor) = &mut self.haptics {
+            let result = if ticks { motor.ticks() } else { motor.click(self.app.state.vibration) };
+            if let Err(error) = result {
+                eprintln!("haptics disabled: {error:#}");
+                self.haptics = None;
+            }
         }
-        Ok(())
-    }
-
-    /// The motor's ticks of the screen going off.
-    fn ticks(&mut self) -> Result<()> {
-        if let Some(h) = &mut self.haptics {
-            h.ticks()?;
-        }
-        Ok(())
     }
 
     /// Take in the readings taken since the last turn.
@@ -1886,7 +1921,7 @@ impl<'a> Pages<'a> {
     /// The mount page shows the partitions as they are when it opens and
     /// after each change; why they cannot be read is the page's to say.
     fn mounts(&self) -> Result<Vec<skyward_ui::app::MountRow>, String> {
-        read_mounts(self.programs).map_err(|e| format!("{e:#}"))
+        read_mounts(self.cfg, self.programs).map_err(|e| format!("{e:#}"))
     }
 }
 
@@ -2529,8 +2564,8 @@ impl Pages<'_> {
                 }
             }
             Effect::ShellTo(folder) => self.shell_to(&folder, now)?,
-            Effect::Haptic => self.click()?,
-            Effect::Ticks => self.ticks()?,
+            Effect::Haptic => self.haptic(false),
+            Effect::Ticks => self.haptic(true),
             // The panel shows the last frame drawn, which is what is
             // saved; one that cannot be is the page's to report.
             Effect::Screenshot { storage } => {
@@ -2704,15 +2739,13 @@ impl Pages<'_> {
             // A partition that will not mount, or is in use, is the
             // page's to report; the recovery carries on.
             Effect::Mount(base) => {
-                let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
-                if let Err(e) = skyward_vab::mount_one(slot, &base) {
+                if let Err(e) = change_mount(self.cfg, &base, true) {
                     self.app.mount_failed(MountFailure { mounting: true, base, detail: format!("{e:#}") });
                 }
                 self.app.set_mounts(self.mounts());
             }
             Effect::Unmount(base) => {
-                let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
-                if let Err(e) = skyward_vab::unmount_one(slot, &base) {
+                if let Err(e) = change_mount(self.cfg, &base, false) {
                     self.app.mount_failed(MountFailure { mounting: false, base, detail: format!("{e:#}") });
                 }
                 self.app.set_mounts(self.mounts());

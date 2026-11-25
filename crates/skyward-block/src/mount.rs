@@ -103,6 +103,8 @@ pub struct Visible {
     /// (major, minor) of the mounted device.
     pub device: (u32, u32),
     pub filesystem: String,
+    pub read_only: bool,
+    pub root: std::path::PathBuf,
 }
 
 /// The room in a filesystem, in bytes: all of it, what no file takes, and
@@ -343,7 +345,12 @@ mod sys {
             return Ok(None);
         };
         let (major, minor) = m.majmin.split_once(':').with_context(|| format!("device number {:?}", m.majmin))?;
-        Ok(Some(Visible { device: (major.parse()?, minor.parse()?), filesystem: m.fs_type }))
+        Ok(Some(Visible {
+            device: (major.parse()?, minor.parse()?),
+            filesystem: m.fs_type,
+            read_only: m.mount_options.contains_key("ro"),
+            root: PathBuf::from(m.root),
+        }))
     }
 
     fn remount(target: &Path, flags: libc::c_ulong, what: &str) -> Result<()> {

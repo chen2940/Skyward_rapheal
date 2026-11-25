@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 const EV_FF: u16 = 0x15;
 const FF_PERIODIC: u16 = 0x51;
 const FF_CUSTOM: u16 = 0x5d;
+const QTI_MOTOR: &str = "qti-haptics";
 
 /// The ticks play at this share of the drive the driver gives samples at in
 /// full, whatever the slider says: the 17 Ultra's own system plays them at
@@ -57,19 +58,24 @@ impl Haptics {
     /// fills the driver's queue with what it plays, so the click is loaded
     /// only as it is played.
     pub fn open(cfg: &skyward_config::Haptics) -> Result<Haptics> {
-        let (path, dev) = motor()?;
-        let hz = resonance(&cfg.resonance)?;
-        let click = match cfg.click {
-            Some(id) => {
-                eprintln!("haptics {}: clicks with waveform {id}, ticks made for a motor swinging at {hz} Hz", path.display());
-                Click::Kept(id)
-            }
-            None => {
-                eprintln!("haptics {}: clicks and ticks made for a motor swinging at {hz} Hz", path.display());
-                Click::Samples { data: made(hz), rate: RATE }
-            }
+        let (path, dev) = motor(cfg.qti_waveform.map(|_| QTI_MOTOR))?;
+        let (click, ticks) = if let Some(id) = cfg.qti_waveform {
+            eprintln!("haptics {}: {QTI_MOTOR} clicks and ticks with waveform {id}", path.display());
+            (Click::Kept(id), Click::Kept(id))
+        } else {
+            let hz = resonance(cfg.resonance.as_deref().context("haptics resonance is not configured")?)?;
+            let click = match cfg.click {
+                Some(id) => {
+                    eprintln!("haptics {}: clicks with waveform {id}, ticks made for a motor swinging at {hz} Hz", path.display());
+                    Click::Kept(id)
+                }
+                None => {
+                    eprintln!("haptics {}: clicks and ticks made for a motor swinging at {hz} Hz", path.display());
+                    Click::Samples { data: made(hz), rate: RATE }
+                }
+            };
+            (click, Click::Samples { data: ticks(hz), rate: TICKS_RATE })
         };
-        let ticks = Click::Samples { data: ticks(hz), rate: TICKS_RATE };
         Ok(Haptics { dev, click, ticks, strength: cfg.strength, scale_samples: cfg.scale_samples, playing: Arc::new(Mutex::new(None)), clicks: 0 })
     }
 
@@ -100,7 +106,7 @@ impl Haptics {
         *playing = Some(this);
         drop(playing);
         let dev = self.dev.try_clone().context("share the motor")?;
-        let length = loaded.length + if ticks { TICKS_REST } else { Duration::ZERO };
+        let length = loaded.length + if ticks && matches!(effect, Click::Samples { .. }) { TICKS_REST } else { Duration::ZERO };
         // Timed from now: a thread may wait a while before it first runs.
         let until = Instant::now() + length;
         let playing = self.playing.clone();
@@ -136,13 +142,19 @@ pub fn probe(cfg: &skyward_config::Haptics, position: f32, ticks: bool) -> Resul
 }
 
 /// The first input device under /dev/input that takes periodic
-/// force-feedback effects, opened for writing.
-fn motor() -> Result<(PathBuf, File)> {
+/// force-feedback effects, opened for writing. A named device must also
+/// advertise custom effects, as the legacy driver does when it has waveforms.
+fn motor(name: Option<&str>) -> Result<(PathBuf, File)> {
     for (path, dev) in evdev::raw_stream::enumerate() {
-        if takes_periodic(&dev) {
+        if takes_periodic(&dev) && name.is_none_or(|name| {
+            dev.name() == Some(name) && dev.supported_ff().is_some_and(|ff| ff.contains(evdev::FFEffectCode::FF_CUSTOM))
+        }) {
             let file = OpenOptions::new().read(true).write(true).open(&path).with_context(|| format!("open {}", path.display()))?;
             return Ok((path, file));
         }
+    }
+    if let Some(name) = name {
+        return Err(anyhow!("no {name} input device supports custom force-feedback effects"));
     }
     Err(anyhow!("no input device takes force-feedback effects"))
 }

@@ -10,6 +10,8 @@ pub mod ramdisk {
     pub const CONFIG: &str = "skyward/device.toml";
     /// The UI typeface.
     pub const FONT: &str = "skyward/MiSansVF.ttf";
+    /// Licence for a replacement UI font, where one is packed.
+    pub const FONT_LICENSE: &str = "skyward/font-license.txt";
     /// The terminal's monospaced typeface.
     pub const MONO: &str = "skyward/KirkMono-Regular.ttf";
     /// The monospaced typeface's licence, which travels with every copy of
@@ -56,6 +58,9 @@ pub struct DeviceConfig {
     /// recovery leaves it out of their reach.
     #[serde(default)]
     pub firmware: Option<FirmwarePartition>,
+    /// Discover stock files on the physical vendor partition of a single-slot device.
+    #[serde(default)]
+    pub standalone_vendor: bool,
     #[serde(default, rename = "service")]
     pub services: Vec<Service>,
     /// The vibration motor's click, on phones that have one.
@@ -125,7 +130,11 @@ pub struct Wlan {
     /// The service it registers with the service directory as it starts,
     /// which the directory takes only from a program the running system
     /// describes.
-    pub service: String,
+    #[serde(default)]
+    pub service: Option<String>,
+    /// Whether this build of the supplicant supports SAE and Enhanced Open.
+    #[serde(default = "default_true")]
+    pub wpa3: bool,
     /// The page the stock system asks over plain HTTP to tell whether a
     /// network reaches the internet, which answers 204 with nothing.
     pub probe: String,
@@ -208,10 +217,7 @@ pub struct Wipe {
 /// The data partition, which the folders erasing takes in are in.
 const DATA: &str = "/data";
 
-/// The vibration motor, played through the kernel's force-feedback events:
-/// its click, a waveform its driver keeps or one made from samples at the
-/// motor's resonant frequency, which the driver plays as they are given,
-/// and the ticks of the screen going off by the power key, made too.
+/// The vibration motor, played through the kernel's force-feedback events.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct Haptics {
     /// The driver's number for a click waveform it keeps, on phones whose
@@ -220,7 +226,9 @@ pub struct Haptics {
     pub click: Option<i16>,
     /// The file the driver says the motor's resonant frequency in, in
     /// tenths of a hertz whatever its label.
-    pub resonance: String,
+    pub resonance: Option<String>,
+    /// The predefined waveform older qti-haptics drivers use for both click and ticks.
+    pub qti_waveform: Option<i16>,
     pub strength: Strength,
     /// Whether the strength goes into the samples made, each made that
     /// share of itself and played at the driver's full magnitude, on
@@ -297,10 +305,27 @@ pub struct Display {
     /// Marketed screen diagonal in inches.
     #[serde(default)]
     pub diagonal: Option<f32>,
+    /// Use the stock backlight driver's sysfs range for the slider.
+    #[serde(default)]
+    pub stock_backlight_range: bool,
+    /// Use blocking DRM commits and the preferred panel mode.
+    #[serde(default)]
+    pub synchronous_kms: bool,
+    /// Optional variable UI font stored in a standalone boot partition.
+    #[serde(default)]
+    pub boot_font: Option<BootFont>,
     /// How round the screen's corners are, as a radius in pixels; a page
     /// sliding over another rounds its leading corners to it.
     #[serde(default)]
     pub corner_radius: u32,
+}
+
+/// The raw byte range and digest of the font paired with this recovery.
+#[derive(Debug, Clone, Deserialize)]
+pub struct BootFont {
+    pub offset: u64,
+    pub size: usize,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -511,6 +536,13 @@ impl DeviceConfig {
 
     pub fn parse(text: &str) -> Result<Self> {
         let cfg: DeviceConfig = toml::from_str(text).context("parse device config")?;
+        if let Some(font) = &cfg.display.boot_font {
+            ensure!(!cfg.device.ab, "[display.boot_font] requires a non-A/B device");
+            ensure!(font.offset > 0 && font.offset.is_multiple_of(4096), "[display.boot_font] invalid offset");
+            ensure!((1..=32 * 1024 * 1024).contains(&font.size), "[display.boot_font] invalid size");
+            ensure!(font.offset.checked_add(font.size as u64).is_some(), "[display.boot_font] range overflows");
+            ensure!(font.sha256.len() == 64 && font.sha256.bytes().all(|c| c.is_ascii_hexdigit()), "[display.boot_font] invalid SHA-256");
+        }
         for log in &cfg.wipe.logs {
             let path = Path::new(log);
             let plain = path.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)));
@@ -552,8 +584,14 @@ impl DeviceConfig {
             ensure!(plain && !folder.is_empty(), "[backup] data_skipped: {folder} is not a path from the top of {DATA}");
         }
         if let Some(haptics) = &cfg.haptics {
-            let file = &haptics.resonance;
-            ensure!(Path::new(file).is_absolute(), "[haptics] resonance: {file} is not an absolute path");
+            if let Some(id) = haptics.qti_waveform {
+                ensure!(id >= 0, "[haptics] qti_waveform: {id} is not a valid waveform ID");
+                ensure!(haptics.resonance.is_none() && haptics.click.is_none() && !haptics.scale_samples,
+                    "[haptics] qti_waveform cannot be combined with resonance, click or scale_samples");
+            } else {
+                let file = haptics.resonance.as_deref().context("[haptics] resonance or qti_waveform is required")?;
+                ensure!(Path::new(file).is_absolute(), "[haptics] resonance: {file} is not an absolute path");
+            }
             let Strength { lightest, strongest } = haptics.strength;
             ensure!(
                 0.0 < lightest && lightest < strongest && strongest <= 1.0,
@@ -654,7 +692,7 @@ mod tests {
     fn ishtar_clicks_with_a_waveform_its_driver_keeps() {
         let cfg = DeviceConfig::parse(include_str!("../../../devices/ishtar.toml")).unwrap();
         let haptics = cfg.haptics.expect("the 13 Ultra has a motor");
-        assert_eq!((haptics.click, haptics.resonance.as_str()), (Some(0), "/sys/class/qcom-haptics/lra_frequency_hz"));
+        assert_eq!((haptics.click, haptics.resonance.as_deref()), (Some(0), Some("/sys/class/qcom-haptics/lra_frequency_hz")));
         assert_eq!(haptics.strength, Strength { lightest: 0.5, strongest: 1.0 });
         assert!(!haptics.scale_samples, "its strength is the magnitude its driver is given");
     }
@@ -663,7 +701,7 @@ mod tests {
     fn socrates_clicks_with_samples_made_as_strong_as_the_slider_says() {
         let cfg = DeviceConfig::parse(include_str!("../../../devices/socrates.toml")).unwrap();
         let haptics = cfg.haptics.expect("the K60 Pro has a motor");
-        assert_eq!((haptics.click, haptics.resonance.as_str()), (None, "/sys/class/qcom-haptics/lra_frequency_hz"));
+        assert_eq!((haptics.click, haptics.resonance.as_deref()), (None, Some("/sys/class/qcom-haptics/lra_frequency_hz")));
         assert_eq!(haptics.strength, Strength { lightest: 0.15, strongest: 1.0 });
         assert!(haptics.scale_samples, "its driver plays samples at two strengths alone");
     }
@@ -680,6 +718,17 @@ mod tests {
         for (lightest, strongest) in [(0.0, 0.5), (0.5, 0.5), (0.5, 0.25), (0.25, 1.5)] {
             let s = format!("{resonance}\nstrength = {{ lightest = {lightest:?}, strongest = {strongest:?} }}");
             assert!(with(&s).is_err(), "{lightest} to {strongest} is refused");
+        }
+    }
+
+    #[test]
+    fn qti_haptics_uses_a_predefined_waveform_without_resonance() {
+        let with = |body: &str| DeviceConfig::parse(&format!("[device]\ncodename = \"raphael\"\n[haptics]\nstrength = {{ lightest = 0.5, strongest = 1.0 }}\n{body}\n"));
+        let haptics = with("qti_waveform = 0").unwrap().haptics.unwrap();
+        assert_eq!(haptics.qti_waveform, Some(0));
+        assert_eq!(haptics.resonance, None);
+        for bad in ["qti_waveform = -1", "qti_waveform = 0\nresonance = \"/sys/f\"", "qti_waveform = 0\nclick = 1", "qti_waveform = 0\nscale_samples = true"] {
+            assert!(with(bad).is_err(), "{bad} is refused");
         }
     }
 
@@ -730,7 +779,7 @@ mod tests {
         assert_eq!(post_boot.args, ["/vendor/bin/init.kernel.post_boot.sh"]);
         assert_eq!(post_boot.libraries, ["/system/lib64", "/vendor/lib64"], "it loads the recovery's own libraries first");
         let haptics = cfg.haptics.expect("the 17 Ultra has a motor");
-        assert_eq!((haptics.click, haptics.resonance.as_str()), (None, "/sys/class/qcom-haptics/lra_frequency_hz"), "its click is made");
+        assert_eq!((haptics.click, haptics.resonance.as_deref()), (None, Some("/sys/class/qcom-haptics/lra_frequency_hz")), "its click is made");
         assert_eq!(haptics.strength, Strength { lightest: 0.25, strongest: 0.75 }, "past three quarters the motor rattles");
         assert_eq!(cfg.backup.efs, ["modemst1", "modemst2", "fsg", "fsc", "persist"]);
         assert!(cfg.backup.data_skipped.contains(&"vendor/goodix".to_string()));
@@ -921,7 +970,8 @@ mod tests {
         assert_eq!(wlan.firmware[1].partition.as_deref(), Some("persist"));
         assert_eq!(wlan.firmware[1].path, "kiwi_v2/wlan_mac.bin");
         assert_eq!(wlan.interface, "wlan0");
-        assert_eq!(wlan.service, "android.hardware.wifi.supplicant.ISupplicant/default");
+        assert_eq!(wlan.service.as_deref(), Some("android.hardware.wifi.supplicant.ISupplicant/default"));
+        assert!(wlan.wpa3);
         assert_eq!(wlan.probe, "http://connect.rom.miui.com/generate_204");
         assert_eq!(cfg.update.expect("its update server is known").server, "https://update.miui.com/updates/miotaV3.php");
     }

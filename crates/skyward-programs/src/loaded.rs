@@ -4,10 +4,10 @@
 //! starts with more than they have: one whose file carries capabilities of
 //! its own, run as another account than root.
 
-use anyhow::{Context, Result};
-use object::elf::{DT_NEEDED, DT_RUNPATH};
-use object::read::elf::ElfFile64;
-use object::Endianness;
+use anyhow::{Context, Result, ensure};
+use object::elf::{DT_NEEDED, DT_RUNPATH, PT_INTERP};
+use object::read::elf::{ElfFile64, ProgramHeader};
+use object::{Architecture, Endianness, Object};
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
@@ -48,6 +48,32 @@ fn asks(file: &Path) -> Result<Asks> {
         Ok(asks)
     };
     read().with_context(|| format!("read what {} asks its loader for", file.display()))
+}
+
+pub struct EntryRequirements {
+    pub interpreter: String,
+    pub libraries: Vec<String>,
+}
+
+pub fn arm64_entry(file: &Path) -> Result<EntryRequirements> {
+    let data = std::fs::read(file).with_context(|| format!("read {}", file.display()))?;
+    entry_requirements(&data).with_context(|| format!("inspect arm64 ELF {}", file.display()))
+}
+
+fn entry_requirements(data: &[u8]) -> Result<EntryRequirements> {
+    let elf = ElfFile64::<Endianness>::parse(data)?;
+    ensure!(elf.architecture() == Architecture::Aarch64 && elf.endian() == Endianness::Little, "not a little-endian AArch64 executable");
+    let mut segments = elf.elf_program_headers().iter().filter(|header| header.p_type(elf.endian()) == PT_INTERP);
+    let header = segments.next().context("the ELF has no interpreter")?;
+    ensure!(segments.next().is_none(), "the ELF has multiple interpreters");
+    let bytes = header.data(elf.endian(), data).map_err(|()| anyhow::anyhow!("interpreter extends outside the ELF"))?;
+    let interpreter = std::ffi::CStr::from_bytes_with_nul(bytes)?.to_str()?;
+    ensure!(Path::new(interpreter).is_absolute(), "the ELF interpreter path is not absolute");
+    let table = elf.elf_dynamic_table()?;
+    let libraries = table.iter().filter(|entry| entry.tag == DT_NEEDED)
+        .map(|entry| -> Result<String> { Ok(std::str::from_utf8(table.string(entry)?)?.to_owned()) })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(EntryRequirements { interpreter: interpreter.into(), libraries })
 }
 
 /// `folder` as a file in `origin` names it: with the folder the file is in
