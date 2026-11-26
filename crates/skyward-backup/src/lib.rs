@@ -17,6 +17,9 @@ pub const MANIFEST: &str = "backup.toml";
 /// Where backups go, from the top of the place they are kept in.
 pub const FOLDER: &str = "Skyward/backups";
 
+/// Slot marker for a read-only rescue backup of physical Only-A partitions.
+pub const STATIC_SLOT: &str = "only-a";
+
 /// The layout of a backup this recovery writes: its data partition's files
 /// take in the apps' folders in internal storage, and the users' own files
 /// there are a part of their own.

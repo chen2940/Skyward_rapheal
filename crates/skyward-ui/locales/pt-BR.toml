@@ -931,6 +931,7 @@ verify_note = "Confere se os arquivos do backup estão íntegros"
 note = "Os backups ficam na pasta Skyward/backups, com o nome do momento em que começaram."
 
 [restore]
+stock_note = "As imagens das partições Only-A são salvas em USB OTG. A restauração no telefone está indisponível."
 backups = "Backups"
 none = "Nenhum backup"
 note = "Os backups são procurados nas pastas Skyward/backups do armazenamento interno e do drive USB. O armazenamento interno exige que a partição data seja descriptografada antes."

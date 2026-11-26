@@ -925,6 +925,7 @@ verify_note = "Kiểm tra các tệp của bản sao lưu còn nguyên vẹn"
 note = "Bản sao lưu nằm trong thư mục Skyward/backups, đặt tên theo thời điểm bắt đầu."
 
 [restore]
+stock_note = "Ảnh phân vùng Only-A được lưu vào USB OTG. Chưa hỗ trợ khôi phục vào điện thoại."
 backups = "Bản sao lưu"
 none = "Không có bản sao lưu"
 note = "Bản sao lưu được tìm trong thư mục Skyward/backups của bộ nhớ trong và ổ USB. Với bộ nhớ trong, phải giải mã phân vùng data trước."

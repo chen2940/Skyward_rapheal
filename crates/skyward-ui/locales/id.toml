@@ -919,6 +919,7 @@ verify_note = "Memeriksa keutuhan file cadangan"
 note = "Cadangan disimpan di folder Skyward/backups, dinamai menurut waktu mulainya."
 
 [restore]
+stock_note = "Citra partisi Only-A disimpan di USB OTG. Pemulihan ke ponsel belum tersedia."
 backups = "Cadangan"
 none = "Tidak ada cadangan"
 note = "Cadangan dicari di folder Skyward/backups pada penyimpanan internal dan drive USB. Penyimpanan internal memerlukan partisi data yang sudah didekripsi."

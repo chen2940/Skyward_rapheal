@@ -1510,22 +1510,18 @@ pub fn backup(cx: &Ctx) -> Frame {
     let mut out = Vec::new();
     let top = t.m.content_top;
     let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::backup::CONTENTS));
-    let system = fmt::snapshot_backup_note(l, &i.snapshot).unwrap_or(l.pick(texts::backup::SYSTEM_HOLDS));
+    let system = if s.stock_backup { "system, vendor" } else { fmt::snapshot_backup_note(l, &i.snapshot).unwrap_or(l.pick(texts::backup::SYSTEM_HOLDS)) };
     let (data, media) = match s.data == Data::Open {
         true => (texts::backup::DATA_HOLDS, texts::backup::MEDIA_HOLDS),
         false => (texts::backup::DATA_HOLDS_LOCKED, texts::backup::MEDIA_HOLDS_LOCKED),
     };
-    let boot = l.pick(texts::backup::BOOT_HOLDS);
+    let boot = if s.stock_backup { "boot, recovery, dtbo, vbmeta" } else { l.pick(texts::backup::BOOT_HOLDS) };
     let modem = l.pick(texts::backup::MODEM_HOLDS);
     let subs = [boot, system, l.pick(data), l.pick(media), modem];
-    let rows: Vec<Row> = BACKUP_PARTS
-        .iter()
-        .zip(subs)
-        .enumerate()
-        .map(|(k, (name, sub))| Row::new(l.pick(*name)).subtitle(sub).trail(Trail::Check(s.backup[k])))
-        .collect();
+    let shown: &[usize] = if s.stock_backup { &[0, 1, 4] } else { &[0, 1, 2, 3, 4] };
+    let rows: Vec<Row> = shown.iter().map(|&k| Row::new(l.pick(BACKUP_PARTS[k])).subtitle(subs[k]).trail(Trail::Check(s.backup[k]))).collect();
     let parts = widgets::list(&mut c, t, f, y, &rows);
-    out.extend(hits(&parts.rows, &[0, 1, 2, 3, 4].map(Action::BackupPart)));
+    out.extend(parts.rows.iter().zip(shown).map(|(&rect, &k)| Hit { rect, action: Action::BackupPart(k) }));
     let y = widgets::section(&mut c, t, f, parts.bottom, l.pick(texts::backup::SAVE_TO));
     let storage = match (s.data.storage_open(), i.storage.free.map(fmt::gb)) {
         (true, Some(free)) => texts::backup::free(l, free),
@@ -1538,18 +1534,29 @@ pub fn backup(cx: &Ctx) -> Frame {
         Some(UsbDrive::Unreadable(_)) => texts::usb_drive::UNREADABLE,
         None => texts::usb_drive::WANTED,
     });
-    let places = widgets::list(&mut c, t, f, y, &[
-        Row::new(place_name(l, Place::Storage)).subtitle(&storage).trail(Trail::Check(s.backup_to == Place::Storage)),
-        Row::new(place_name(l, Place::UsbDrive)).subtitle(usb).trail(Trail::Check(s.backup_to == Place::UsbDrive)),
-    ]);
-    out.extend(hits(&places.rows, &[Action::BackupTo(Place::Storage), Action::BackupTo(Place::UsbDrive)]));
+    let usb_row = Row::new(place_name(l, Place::UsbDrive)).subtitle(usb).trail(Trail::Check(s.backup_to == Place::UsbDrive));
+    let places = if s.stock_backup {
+        widgets::list(&mut c, t, f, y, &[usb_row])
+    } else {
+        let storage_row = Row::new(place_name(l, Place::Storage)).subtitle(&storage).trail(Trail::Check(s.backup_to == Place::Storage));
+        let places = widgets::list(&mut c, t, f, y, &[storage_row, usb_row]);
+        out.extend(hits(&places.rows, &[Action::BackupTo(Place::Storage), Action::BackupTo(Place::UsbDrive)]));
+        places
+    };
     let y = widgets::section(&mut c, t, f, places.bottom, l.pick(texts::common::OPTIONS));
     let options = widgets::list(&mut c, t, f, y, &[
         Row::new(l.pick(texts::backup::COMPRESS)).subtitle(l.pick(texts::backup::COMPRESS_NOTE)).trail(Trail::Switch(s.compress)),
-        Row::new(l.pick(texts::backup::VERIFY)).subtitle(l.pick(texts::backup::VERIFY_NOTE)).trail(Trail::Switch(s.verify)),
+        Row::new(l.pick(texts::backup::VERIFY)).subtitle(l.pick(texts::backup::VERIFY_NOTE))
+            .trail(if s.stock_backup { Trail::Check(true) } else { Trail::Switch(s.verify) }),
     ]);
-    out.extend(hits(&options.rows, &[Action::Toggle(Switch::Compress), Action::Toggle(Switch::Verify)]));
-    let y = widgets::footnote(&mut c, t, f, options.bottom, l.pick(texts::backup::NOTE));
+    out.push(Hit { rect: options.rows[0], action: Action::Toggle(Switch::Compress) });
+    if !s.stock_backup {
+        out.push(Hit { rect: options.rows[1], action: Action::Toggle(Switch::Verify) });
+    }
+    let mut y = widgets::footnote(&mut c, t, f, options.bottom, l.pick(texts::backup::NOTE));
+    if s.stock_backup {
+        y = widgets::footnote(&mut c, t, f, y, l.pick(texts::restore::STOCK_NOTE));
+    }
     let (label, danger) = confirm_label(Confirm::Backup, cx.state);
     let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
     out.push(Hit { rect: track, action: Action::Confirm(Confirm::Backup) });
@@ -1615,6 +1622,8 @@ pub fn restore_backup(cx: &Ctx) -> Frame {
             let y = widgets::info_card(&mut c, t, f, top, &facts);
             if held.device != i.codename {
                 widgets::footnote(&mut c, t, f, y, &texts::backup::refused::other_phone(l, &held.device))
+            } else if held.slot.is_none() || s.stock_backup {
+                widgets::footnote(&mut c, t, f, y, l.pick(texts::restore::STOCK_NOTE))
             } else {
                 let y = widgets::section(&mut c, t, f, y, l.pick(texts::restore::CONTENTS));
                 let kept: Vec<usize> = (0..BACKUP_PARTS.len()).filter(|&k| held.parts[k]).collect();
@@ -3028,7 +3037,7 @@ pub fn time_zones(cx: &Ctx, region: Region) -> Frame {
 /// Saving the logs, as a bug report asks for them.
 pub fn logs(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
-    let mut c = page(cx);
+    let mut c = long_page(cx);
     let mut out = Vec::new();
     let top = t.m.content_top;
     let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::logs::CONTENTS));
@@ -3042,15 +3051,21 @@ pub fn logs(cx: &Ctx) -> Frame {
         true => texts::logs::FOLDER,
         false => texts::decrypt::NEEDED,
     });
+    let usb = l.pick(match s.usb_drive {
+        Some(UsbDrive::Shown) => texts::logs::FOLDER,
+        Some(UsbDrive::Unreadable(_)) => texts::usb_drive::UNREADABLE,
+        None => texts::usb_drive::WANTED,
+    });
     let places = widgets::list(&mut c, t, f, y, &[
         Row::new(l.pick(texts::logs::TEMPORARY)).subtitle(l.pick(texts::logs::TEMPORARY_NOTE)).trail(Trail::Check(s.logs_to == 0)),
         Row::new(place_name(l, Place::Storage)).subtitle(storage).trail(Trail::Check(s.logs_to == 1)),
+        Row::new(place_name(l, Place::UsbDrive)).subtitle(usb).trail(Trail::Check(s.logs_to == 2)),
     ]);
-    out.extend(hits(&places.rows, &[Action::LogsTo(0), Action::LogsTo(1)]));
+    out.extend(hits(&places.rows, &[Action::LogsTo(0), Action::LogsTo(1), Action::LogsTo(2)]));
     let y = widgets::footnote(&mut c, t, f, places.bottom, l.pick(texts::logs::NOTE));
     let export = widgets::button(&mut c, t, f, y + t.m.dp(24.0), l.pick(texts::logs::EXPORT));
     out.push(Hit { rect: export, action: Action::ExportLogs });
-    Frame::new(t, c, out, l.pick(texts::page::LOGS), top)
+    Frame::new(t, fit(c, t, export.y + export.h), out, l.pick(texts::page::LOGS), top)
 }
 
 /// The words the licence gives for a program's notice, which every

@@ -73,6 +73,7 @@ pub struct State {
     pub mount_failure: Option<MountFailure>,
     /// Which of [`BACKUP_PARTS`] a backup takes.
     pub backup: [bool; 5],
+    pub stock_backup: bool,
     /// Where a backup goes.
     pub backup_to: Place,
     pub compress: bool,
@@ -86,8 +87,7 @@ pub struct State {
     pub backup_job: Option<BackupJob>,
     /// Which logs to export: the recovery's, the kernel's.
     pub logs: [bool; 2],
-    /// Where the logs go: 0 for the temporary folder, 1 for internal
-    /// storage.
+    /// Log destination index: temporary, internal storage, or USB OTG.
     pub logs_to: usize,
     /// What the phone's boot control holds of the slots, as the runtime
     /// last read it for the slot or reboot page, or why it could not.
@@ -228,6 +228,7 @@ impl Default for State {
             mounts: Ok(Vec::new()),
             mount_failure: None,
             backup: [true, true, false, false, true],
+            stock_backup: false,
             backup_to: Place::Storage,
             compress: false,
             verify: true,

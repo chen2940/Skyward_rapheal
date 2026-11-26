@@ -919,6 +919,7 @@ verify_note = "バックアップのファイルが完全か確認します"
 note = "バックアップは Skyward/backups フォルダに、開始日時を名前にして保存されます。"
 
 [restore]
+stock_note = "Only-A のパーティションイメージは USB OTG に保存されます。端末への復元はできません。"
 backups = "バックアップ"
 none = "バックアップなし"
 note = "内部ストレージと USB ドライブの Skyward/backups フォルダからバックアップを探します。内部ストレージを探すには、先に data パーティションの復号が必要です。"

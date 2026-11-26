@@ -931,6 +931,7 @@ verify_note = "Comprueba que los archivos de la copia estén íntegros"
 note = "Las copias de seguridad se guardan en la carpeta Skyward/backups, con el nombre del momento en que empezaron."
 
 [restore]
+stock_note = "Las imágenes de particiones Only-A se guardan en USB OTG. No se pueden restaurar en el teléfono."
 backups = "Copias de seguridad"
 none = "Sin copias de seguridad"
 note = "Las copias de seguridad se buscan en las carpetas Skyward/backups del almacenamiento interno y de la unidad USB. Para el almacenamiento interno, antes hay que descifrar la partición data."

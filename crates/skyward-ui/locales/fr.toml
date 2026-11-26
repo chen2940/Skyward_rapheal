@@ -931,6 +931,7 @@ verify_note = "Contrôle l’intégrité des fichiers de la sauvegarde"
 note = "Les sauvegardes vont dans le dossier Skyward/backups, nommées d’après le moment où elles ont commencé."
 
 [restore]
+stock_note = "Les images des partitions Only-A sont enregistrées sur USB OTG. La restauration sur le téléphone est indisponible."
 backups = "Sauvegardes"
 none = "Aucune sauvegarde"
 note = "Les sauvegardes sont recherchées dans les dossiers Skyward/backups du stockage interne et de la clé USB. Le stockage interne nécessite d’abord le déchiffrement de la partition data."

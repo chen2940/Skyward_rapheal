@@ -24,6 +24,7 @@ skyward-sys = { path = "../skyward-sys" }
 skyward-lp = { path = "../skyward-lp" }
 
 [dev-dependencies]
+skyward-backup = { path = "../skyward-backup" }
 hex = { workspace = true }
 sha2 = "0.10.9"
 tempfile = "3.27.0"

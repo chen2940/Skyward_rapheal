@@ -937,6 +937,7 @@ verify_note = "Sprawdza kompletność plików kopii"
 note = "Kopie zapasowe trafiają do folderu Skyward/backups i są nazywane czasem rozpoczęcia."
 
 [restore]
+stock_note = "Obrazy partycji Only-A są zapisywane na USB OTG. Przywracanie do telefonu jest niedostępne."
 backups = "Kopie zapasowe"
 none = "Brak kopii zapasowych"
 note = "Kopie zapasowe są wyszukiwane w folderach Skyward/backups w pamięci wewnętrznej i na dysku USB. Pamięć wewnętrzna wymaga wcześniejszego odszyfrowania partycji data."

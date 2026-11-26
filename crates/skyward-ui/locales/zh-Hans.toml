@@ -919,6 +919,7 @@ verify_note = "确认备份文件完整"
 note = "备份将保存在 Skyward/backups 文件夹中，以开始备份的时间命名。"
 
 [restore]
+stock_note = "Only-A 分区镜像保存在 USB OTG。暂不支持还原到手机。"
 backups = "备份"
 none = "暂无备份"
 note = "将在内部存储和 U 盘中的 Skyward/backups 文件夹查找备份，查找内部存储需先完成「解密」。"

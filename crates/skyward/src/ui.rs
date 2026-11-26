@@ -366,25 +366,35 @@ fn export_logs(recovery: bool, kernel: bool, into: &Path, zone: &TimeZone) -> Re
     let there = into.ancestors().find(|p| p.exists()).context("the root is always there")?;
     let ownership = ownership(there)?;
     let folder = into.join(skyward_ui::fmt::stamp(unix_now()?, zone));
-    skyward_files::make_folders(&folder, ownership)?;
+    skyward_files::make_folders(into, ownership)?;
+    skyward_files::make_new_folder(&folder, ownership)?;
     let save = |name: &str, contents: &[u8]| -> Result<()> {
         let path = folder.join(name);
         let mut file = skyward_files::make_file(&path, ownership)?;
         file.write_all(contents).with_context(|| format!("write {}", path.display()))?;
         file.sync_all().with_context(|| format!("write {}", path.display()))
     };
-    if recovery {
-        save("recovery.log", &fs::read(skyward_sys::LOG).with_context(|| format!("read {}", skyward_sys::LOG))?)?;
-        for (name, path) in [("update_engine.log", skyward_install::ENGINE_LOG), ("install-script.log", skyward_install::SCRIPT_LOG)] {
-            match fs::read(path) {
-                Ok(log) => save(name, &log)?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("read {path}")),
+    let saved = (|| -> Result<()> {
+        if recovery {
+            save("recovery.log", &fs::read(skyward_sys::LOG).with_context(|| format!("read {}", skyward_sys::LOG))?)?;
+            for (name, path) in [("update_engine.log", skyward_install::ENGINE_LOG), ("install-script.log", skyward_install::SCRIPT_LOG)] {
+                match fs::read(path) {
+                    Ok(log) => save(name, &log)?,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e).with_context(|| format!("read {path}")),
+                }
             }
         }
-    }
-    if kernel {
-        save("kernel.log", skyward_sys::kernel_log()?.as_bytes())?;
+        if kernel {
+            save("kernel.log", skyward_sys::kernel_log()?.as_bytes())?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = saved {
+        return match fs::remove_dir_all(&folder) {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(error.context(format!("remove {}: {cleanup}", folder.display()))),
+        };
     }
     Ok(folder)
 }
@@ -1343,6 +1353,9 @@ impl<'a> Pages<'a> {
         let locale = request.locale.as_deref().or(info.locale.as_deref());
         let named = locale.map(Lang::for_locale).transpose()?;
         app.take_settings(kept.settings(), named);
+        if crate::standalone::enabled(cfg) {
+            app.enable_stock_backup();
+        }
         let keeper = Keeper::new(&kept);
         skyward_sys::kmsg(&format!(
             "the pages speak {:?}, {}, and the locale named is {}",
@@ -1658,7 +1671,9 @@ impl<'a> Pages<'a> {
             self.asked = Some(Instant::now());
         }
         let mut drive_told = None;
-        if self.drive_at.elapsed().as_secs() >= 1 {
+        // Keep the mount in place until a backup using paths on it ends.
+        let usb_backup = self.backuper.is_some() && self.app.state.backup_job.as_ref().is_some_and(|job| job.place == Place::UsbDrive);
+        if !usb_backup && self.drive_at.elapsed().as_secs() >= 1 {
             drive_told = look_for_drive(&mut self.plugged, &mut self.seen)?;
             self.drive_at = Instant::now();
         }
@@ -2699,12 +2714,16 @@ impl Pages<'_> {
             Effect::StopSkywardUpdate => self.skyward_updater.as_ref().context("Skyward is not being updated")?.stop(),
             // Logs that cannot be saved are the page's to report;
             // the recovery carries on.
-            Effect::ExportLogs { recovery, kernel, storage } => {
-                let into = match storage {
-                    true => Path::new(skyward_crypto::data::SDCARD).join(STORAGE_LOGS),
-                    false => PathBuf::from(TMP_LOGS),
+            Effect::ExportLogs { recovery, kernel, place } => {
+                let into = place.map_or_else(|| PathBuf::from(TMP_LOGS), |place| in_place(place, STORAGE_LOGS));
+                let save = || export_logs(recovery, kernel, &into, self.app.state.zone());
+                let exported = if place == Some(Place::UsbDrive) {
+                    let drive = Path::new(USB_DRIVE);
+                    crate::usb_output::check(drive, &into).and_then(|()| crate::usb_output::writable(drive, save))
+                } else {
+                    save()
                 };
-                match export_logs(recovery, kernel, &into, self.app.state.zone()) {
+                match exported {
                     Ok(folder) => self.app.report(&skyward_ui::fmt::exported(self.app.state.lang, &folder.display().to_string()), now),
                     Err(e) => self.app.report(&skyward_ui::fmt::export_failed(self.app.state.lang, &format!("{e:#}")), now),
                 }
@@ -2963,8 +2982,11 @@ impl Pages<'_> {
             }
         };
         let made = unix_now()?;
+        let stock_only_a = crate::standalone::enabled(self.cfg);
+        let verify = verify || stock_only_a;
         let task = backup::BackupTask {
             parts,
+            stock_only_a,
             stamp: skyward_ui::fmt::stamp(made, self.app.state.zone()),
             into,
             ownership,
@@ -2989,6 +3011,10 @@ impl Pages<'_> {
         ensure!(self.backuper.is_none(), "a backup or restore is under way already");
         if self.installer.is_some() {
             self.app.report(self.app.state.lang.pick(INSTALL_UNFINISHED), now);
+            return Ok(());
+        }
+        if crate::standalone::enabled(self.cfg) {
+            self.app.stock_restore_unavailable(now);
             return Ok(());
         }
         let task = backup::RestoreTask {

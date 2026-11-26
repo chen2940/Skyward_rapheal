@@ -1047,6 +1047,7 @@ note = "Backups go in the Skyward/backups folder, named by when they began."
 
 # The restore page: the backups found, and one of them.
 [restore]
+stock_note = "Only-A partition images use USB OTG. Restoring to the phone is unavailable."
 backups = "Backups"
 none = "No backups"
 note = "Backups are looked for in the Skyward/backups folders of internal storage and the USB drive. Internal storage needs the data partition decrypted first."

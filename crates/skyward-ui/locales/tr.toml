@@ -925,6 +925,7 @@ verify_note = "Yedek dosyalarının eksiksiz olduğunu denetler"
 note = "Yedekler, başladıkları zamana göre adlandırılarak Skyward/backups klasörüne kaydedilir."
 
 [restore]
+stock_note = "Only-A bölüm görüntüleri USB OTG’ye kaydedilir. Telefona geri yükleme kullanılamaz."
 backups = "Yedekler"
 none = "Yedek yok"
 note = "Yedekler, dahili depolamadaki ve USB bellekteki Skyward/backups klasörlerinde aranır. Dahili depolama için önce data bölümünün şifresi çözülmelidir."

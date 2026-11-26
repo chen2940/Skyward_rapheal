@@ -374,6 +374,20 @@ pub fn make_folders(path: &Path, ownership: Ownership) -> Result<()> {
     given(path, &give, true)
 }
 
+/// Create a new folder in an existing parent, failing if the name is taken.
+pub fn make_new_folder(path: &Path, ownership: Ownership) -> Result<()> {
+    let into = path.parent().filter(|p| !p.as_os_str().is_empty()).with_context(|| format!("{} is in no folder", path.display()))?;
+    let give = give(into, ownership)?;
+    fs::create_dir(path).with_context(|| format!("make {}", path.display()))?;
+    if let Err(error) = given(path, &give, true) {
+        return match fs::remove_dir(path) {
+            Ok(()) => Err(error),
+            Err(cleanup) => Err(error.context(format!("remove {}: {cleanup}", path.display()))),
+        };
+    }
+    Ok(())
+}
+
 /// Make the file `path`, which is not there yet, given what `ownership`
 /// says as a copy into its folder would be, and open it to be written.
 pub fn make_file(path: &Path, ownership: Ownership) -> Result<File> {

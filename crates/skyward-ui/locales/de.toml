@@ -925,6 +925,7 @@ verify_note = "Prüft, ob die Dateien der Sicherung vollständig sind"
 note = "Sicherungen kommen in den Ordner Skyward/backups und sind nach ihrem Startzeitpunkt benannt."
 
 [restore]
+stock_note = "Only-A-Partitionsabbilder werden auf USB-OTG gespeichert. Eine Wiederherstellung auf dem Telefon ist nicht verfügbar."
 backups = "Sicherungen"
 none = "Keine Sicherungen"
 note = "Sicherungen werden in den Ordnern Skyward/backups im internen Speicher und auf dem USB-Stick gesucht. Für den internen Speicher muss die data-Partition zuerst entschlüsselt sein."

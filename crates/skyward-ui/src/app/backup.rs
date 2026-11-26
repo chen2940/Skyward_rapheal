@@ -111,6 +111,19 @@ pub enum BackupRefusal {
 }
 
 impl App {
+    /// Offer verified physical partition backups to USB OTG.
+    pub fn enable_stock_backup(&mut self) {
+        self.state.stock_backup = true;
+        self.state.backup_to = Place::UsbDrive;
+        // The device identity and calibration are included only by opt-in.
+        self.state.backup = [true, true, false, false, false];
+        self.refresh();
+    }
+
+    pub fn stock_restore_unavailable(&mut self, now: u64) {
+        self.report(self.state.lang.pick(texts::restore::STOCK_NOTE), now);
+    }
+
     /// What was found in the places looked in for backups: the newest
     /// first, by when each was made, and those that cannot be read after
     /// them, by their folder's name, which is when each was begun.
@@ -187,6 +200,21 @@ impl App {
 mod tests {
     use super::*;
     use crate::app::testing::*;
+
+    #[test]
+    fn a_stock_backup_uses_usb_and_verifies_while_data_is_locked() {
+        let (f, i) = (fonts(), info());
+        let mut app = opened(Screen::Backup, &f, &i);
+        app.enable_stock_backup();
+        app.state.verify = false;
+        let hits = &app.frame(&f, &i).hits;
+        assert!(hits.iter().all(|h| !matches!(h.action, Action::BackupPart(DATA_PART | MEDIA_PART) | Action::BackupTo(Place::Storage))));
+        assert!(swipe(&mut app, &f, &i, Confirm::Backup).is_empty());
+        app.set_usb_drive(Some(UsbDrive::Shown));
+        assert_eq!(swipe(&mut app, &f, &i, Confirm::Backup), vec![Effect::Backup {
+            parts: [true, true, false, false, false], place: Place::UsbDrive, compress: false, verify: true,
+        }]);
+    }
 
     #[test]
     fn a_backup_takes_what_is_ticked_to_where_it_is_sent() {

@@ -298,13 +298,25 @@ impl App {
                 self.refresh();
             }
             Action::ExportLogs => {
-                let ([recovery, kernel], storage) = (self.state.logs, self.state.logs_to == 1);
-                if !recovery && !kernel {
-                    self.say(l.pick(texts::toast::CHOOSE_LOGS), now);
-                } else if storage && !self.state.data.storage_open() {
-                    self.say(l.pick(DECRYPT_FIRST), now);
+                let [recovery, kernel] = self.state.logs;
+                let place = match self.state.logs_to {
+                    1 => Some(Place::Storage),
+                    2 => Some(Place::UsbDrive),
+                    _ => None,
+                };
+                let refused = match place {
+                    _ if !recovery && !kernel => Some(texts::toast::CHOOSE_LOGS),
+                    Some(Place::Storage) if !self.state.place_open(Place::Storage) => Some(DECRYPT_FIRST),
+                    Some(Place::UsbDrive) if !self.state.place_open(Place::UsbDrive) => Some(match self.state.usb_drive {
+                        Some(UsbDrive::Unreadable(_)) => USB_DRIVE_UNREADABLE,
+                        _ => USB_DRIVE_WANTED,
+                    }),
+                    _ => None,
+                };
+                if let Some(why) = refused {
+                    self.say(l.pick(why), now);
                 } else {
-                    return vec![Effect::ExportLogs { recovery, kernel, storage }];
+                    return vec![Effect::ExportLogs { recovery, kernel, place }];
                 }
             }
             Action::PickSlot(slot) => {
@@ -746,7 +758,7 @@ impl App {
                         (Place::UsbDrive, _) => USB_DRIVE_WANTED,
                     })
                 };
-                let backup = Effect::Backup { parts: s.backup, place: s.backup_to, compress: s.compress, verify: s.verify };
+                let backup = Effect::Backup { parts: s.backup, place: s.backup_to, compress: s.compress, verify: s.verify || s.stock_backup };
                 match refused {
                     Some(why) => self.say(l.pick(why), now),
                     None => fx.push(backup),
@@ -759,7 +771,9 @@ impl App {
                 // back into a data partition that is open: one erased is
                 // made again by the system, as it next starts.
                 let files = parts[DATA_PART] || parts[MEDIA_PART];
-                if !parts.contains(&true) {
+                if self.state.stock_backup || entry.held.as_ref().is_ok_and(|held| held.slot.is_none()) {
+                    self.say(l.pick(texts::restore::STOCK_NOTE), now);
+                } else if !parts.contains(&true) {
                     self.say(l.pick(texts::toast::CHOOSE_RESTORE), now);
                 } else if files && self.state.data == Data::Erased {
                     self.say(l.pick(texts::toast::RESTORE_ONCE_MADE), now);

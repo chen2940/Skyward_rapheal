@@ -145,6 +145,41 @@ fn check_layout() -> Result<()> {
     Ok(())
 }
 
+/// The MIUI static groups offered for whole-partition backup. Cache, userdata
+/// and device security partitions are outside this list.
+#[cfg(any(target_os = "android", test))]
+fn backup_names(boot: bool, system: bool, efs: bool) -> Vec<(skyward_backup::Part, &'static str)> {
+    use skyward_backup::Part;
+    [
+        (boot, Part::Boot, &["boot", "recovery", "dtbo", "vbmeta"][..]),
+        (system, Part::System, &["system", "vendor"][..]),
+        (efs, Part::Efs, &["modemst1", "modemst2", "fsg", "fsc", "persist"][..]),
+    ]
+    .into_iter()
+    .filter(|(selected, _, _)| *selected)
+    .flat_map(|(_, part, names)| names.iter().map(move |&name| (part, name)))
+    .collect()
+}
+
+#[cfg(target_os = "android")]
+pub fn backup_devices(boot: bool, system: bool, efs: bool) -> Result<Vec<(skyward_backup::Part, &'static str, PathBuf)>> {
+    partitions()?;
+    let mut seen = std::collections::BTreeSet::new();
+    backup_names(boot, system, efs)
+        .into_iter()
+        .map(|(part, name)| {
+            let path = device(name)?;
+            let number = devnum(&path)?;
+            ensure!(seen.insert(number), "two backup partitions reach the same block device: {name}");
+            for point in mount::points_of(number)? {
+                ensure!(mount::visible(&point)?.is_some_and(|m| m.device == number && m.read_only),
+                    "{name} has a writable or obscured mount at {}", point.display());
+            }
+            Ok((part, name, path))
+        })
+        .collect()
+}
+
 #[cfg(target_os = "android")]
 pub fn change(name: &str, mounting: bool) -> Result<()> {
     let part = partitions()?.into_iter().find(|part| part.name == name).context("this partition is not managed by the read-only mount page")?;
@@ -175,6 +210,15 @@ pub fn change(name: &str, mounting: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stock_backup_contains_only_the_selected_static_groups() {
+        use skyward_backup::Part;
+        assert_eq!(backup_names(true, false, false), vec![(Part::Boot, "boot"), (Part::Boot, "recovery"), (Part::Boot, "dtbo"), (Part::Boot, "vbmeta")]);
+        assert_eq!(backup_names(false, true, false), vec![(Part::System, "system"), (Part::System, "vendor")]);
+        assert_eq!(backup_names(false, false, true).len(), 5);
+        assert!(backup_names(false, false, false).is_empty());
+    }
 
     const STOCK: &str = "\
         /dev/block/bootdevice/by-name/system / ext4 ro,barrier=1 wait,avb\n\

@@ -123,6 +123,7 @@ fn storage_skipped() -> Skipped {
 pub struct BackupTask {
     /// Which of [`Part::ALL`] to take.
     pub parts: [bool; 5],
+    pub stock_only_a: bool,
     /// The folder of backups at the place chosen; this one goes into a
     /// folder of its own there, called `stamp`.
     pub into: PathBuf,
@@ -365,9 +366,14 @@ fn no_update() -> Result<()> {
 }
 
 fn backup(t: BackupTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<PathBuf> {
-    let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
     let [boot, system, data, media, efs] = t.parts;
-    if system {
+    let slot = if t.stock_only_a {
+        ensure!(t.remount.is_some() && !data && !media, "stock partition backups require USB OTG and block partitions only");
+        None
+    } else {
+        Some(skyward_vab::current_slot()?.context("not an A/B phone")?)
+    };
+    if system && slot.is_some() {
         no_update()?;
     }
     let skipped = data_skipped(&t.skipped, FORMAT);
@@ -376,7 +382,14 @@ fn backup(t: BackupTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<Pa
     // What the parts' files take uncompressed: the bytes each holds, and
     // the data partition's archive headers.
     let mut needed = 0;
-    if boot {
+    if t.stock_only_a {
+        for (part, name, device) in crate::standalone::backup_devices(boot, system, efs)? {
+            let size = skyward_block::size_bytes(&device)?;
+            ensure!(size > 0, "{name} has no readable bytes");
+            plan.push((part, name.into(), Source::Block(device), size));
+        }
+    }
+    if let Some(slot) = slot.filter(|_| boot) {
         // The boot partitions are backed up as the installed system's,
         // whose boot set goes back into them first.
         skyward_systems::install::ensure_installed()?;
@@ -388,7 +401,7 @@ fn backup(t: BackupTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<Pa
             }
         }
     }
-    if system {
+    if let Some(slot) = slot.filter(|_| system) {
         // A partition of the slot that holds nothing has nothing to keep.
         for (base, size) in skyward_vab::slot_sizes(slot)?.into_iter().filter(|(_, size)| *size > 0) {
             plan.push((Part::System, base.clone(), Source::Logical(base), size));
@@ -404,7 +417,7 @@ fn backup(t: BackupTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<Pa
         plan.push((Part::Media, "media".into(), Source::Media, bytes));
         needed += entries * ENTRY_BYTES;
     }
-    if efs {
+    if efs && slot.is_some() {
         for name in &t.efs {
             let device = partition(name);
             ensure!(device.exists(), "the phone has no partition {name}");
@@ -413,87 +426,95 @@ fn backup(t: BackupTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<Pa
         }
     }
     // Compressed, what the files take is not known until they are written.
+    ensure!(!plan.is_empty(), "no partitions or files to back up");
+    if let Some(at) = &t.remount {
+        crate::usb_output::check(at, &t.into)?;
+    }
     needed += plan.iter().map(|p| p.3).sum::<u64>();
     let free = free_bytes(&t.into)?;
     if !t.compress && needed > free {
         return Err(Refusal::Room { needed, free }.into());
     }
     tell(Event::Plan(plan.iter().map(|(_, name, _, size)| (name.clone(), *size)).collect()));
-    if let Some(at) = &t.remount {
-        mount::remount_writable(at, true)?;
-    }
     let folder = t.into.join(&t.stamp);
-    let made = (|| -> Result<()> {
-        skyward_files::make_folders(&folder, t.ownership)?;
-        let mut items = Vec::new();
-        for (k, (part, name, source, size)) in plan.iter().enumerate() {
-            let file = match (part, t.compress) {
-                (Part::Data | Part::Media, false) => format!("{name}.tar"),
-                (Part::Data | Part::Media, true) => format!("{name}.tar.lz4"),
-                (_, false) => format!("{name}.img"),
-                (_, true) => format!("{name}.img.lz4"),
+    let write = || -> Result<()> {
+        let mut created = false;
+        let made = (|| -> Result<()> {
+            skyward_files::make_folders(&t.into, t.ownership)?;
+            skyward_files::make_new_folder(&folder, t.ownership)?;
+            created = true;
+            let mut items = Vec::new();
+            for (k, (part, name, source, size)) in plan.iter().enumerate() {
+                let file = match (part, t.compress) {
+                    (Part::Data | Part::Media, false) => format!("{name}.tar"),
+                    (Part::Data | Part::Media, true) => format!("{name}.tar.lz4"),
+                    (_, false) => format!("{name}.img"),
+                    (_, true) => format!("{name}.img.lz4"),
+                };
+                let mut writer = Writer::create(&folder, &file, t.compress, t.ownership);
+                let mut telling = Telling::new(tell, k, *size, false);
+                match source {
+                    Source::Block(device) => {
+                        let mut from = File::open(device).with_context(|| format!("open {}", device.display()))?;
+                        copy(&mut from, &mut writer, *size, cancel, &mut telling).with_context(|| format!("back up {name}"))?;
+                    }
+                    Source::Logical(base) => {
+                        let whole = {
+                            let slot = slot.context("a logical backup requires a slot")?;
+                            skyward_vab::map_whole(slot, base, &format!("skyward-backup-{base}{}", slot.suffix()), true)?
+                        };
+                        let copied = File::open(&whole.device)
+                            .with_context(|| format!("open {}", whole.device.display()))
+                            .and_then(|mut from| copy(&mut from, &mut writer, whole.size, cancel, &mut telling));
+                        skyward_vab::unmap_whole(&whole)?;
+                        copied.with_context(|| format!("back up {name}"))?;
+                    }
+                    Source::Data => {
+                        archive::pack(Path::new(DATA), &skipped, &mut writer, cancel, &mut |done| telling.done(done))
+                            .context("back up the data partition's files")?;
+                    }
+                    Source::Media => {
+                        archive::pack(Path::new(SHARED_STORAGE), &storage_skipped, &mut writer, cancel, &mut |done| telling.done(done))
+                            .context("back up internal storage's files")?;
+                    }
+                }
+                items.push(Item { part: *part, name: name.clone(), stored: writer.finish()? });
+            }
+            if t.verify || t.stock_only_a {
+                for (k, item) in items.iter().enumerate() {
+                    let mut telling = Telling::new(tell, k, item.stored.size, true);
+                    check(&folder, &item.stored, cancel, &mut telling).with_context(|| format!("check {}", item.name))?;
+                }
+            }
+            let data_key = if data { Some(data_key()?) } else { None };
+            let manifest = Manifest {
+                format: FORMAT,
+                device: t.device.clone(),
+                made: t.made,
+                slot: slot.map_or(skyward_backup::STATIC_SLOT, |slot| slot.suffix()).into(),
+                system: t.system.clone(),
+                android: t.android.clone(),
+                data_key,
+                items,
             };
-            let mut writer = Writer::create(&folder, &file, t.compress, t.ownership);
-            let mut telling = Telling::new(tell, k, *size, false);
-            match source {
-                Source::Block(device) => {
-                    let mut from = File::open(device).with_context(|| format!("open {}", device.display()))?;
-                    copy(&mut from, &mut writer, *size, cancel, &mut telling).with_context(|| format!("back up {name}"))?;
-                }
-                Source::Logical(base) => {
-                    let whole = skyward_vab::map_whole(slot, base, &format!("skyward-backup-{base}{}", slot.suffix()), true)?;
-                    let copied = File::open(&whole.device)
-                        .with_context(|| format!("open {}", whole.device.display()))
-                        .and_then(|mut from| copy(&mut from, &mut writer, whole.size, cancel, &mut telling));
-                    skyward_vab::unmap_whole(&whole)?;
-                    copied.with_context(|| format!("back up {name}"))?;
-                }
-                Source::Data => {
-                    archive::pack(Path::new(DATA), &skipped, &mut writer, cancel, &mut |done| telling.done(done))
-                        .context("back up the data partition's files")?;
-                }
-                Source::Media => {
-                    archive::pack(Path::new(SHARED_STORAGE), &storage_skipped, &mut writer, cancel, &mut |done| telling.done(done))
-                        .context("back up internal storage's files")?;
-                }
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Cancelled.into());
             }
-            items.push(Item { part: *part, name: name.clone(), stored: writer.finish()? });
+            manifest.write(&folder, t.ownership)?;
+            unsafe { libc::sync() };
+            Ok(())
+        })();
+        match made {
+            Err(e) if created => match fs::remove_dir_all(&folder) {
+                Ok(()) => Err(e),
+                Err(r) => Err(e.context(format!("taking away {} afterwards failed too: {r}", folder.display()))),
+            },
+            other => other,
         }
-        if t.verify {
-            for (k, item) in items.iter().enumerate() {
-                let mut telling = Telling::new(tell, k, item.stored.size, true);
-                check(&folder, &item.stored, cancel, &mut telling).with_context(|| format!("check {}", item.name))?;
-            }
-        }
-        let data_key = if data { Some(data_key()?) } else { None };
-        let manifest = Manifest {
-            format: FORMAT,
-            device: t.device.clone(),
-            made: t.made,
-            slot: slot.suffix().into(),
-            system: t.system.clone(),
-            android: t.android.clone(),
-            data_key,
-            items,
-        };
-        manifest.write(&folder, t.ownership)?;
-        unsafe { libc::sync() };
-        Ok(())
-    })();
-    // A backup that did not finish is not left half made.
-    let made = match made {
-        Err(e) if folder.exists() => match fs::remove_dir_all(&folder) {
-            Ok(()) => Err(e),
-            Err(r) => Err(e.context(format!("taking away {} afterwards failed too: {r}", folder.display()))),
-        },
-        other => other,
     };
-    if let Some(at) = &t.remount {
-        let read_only = mount::remount_writable(at, false);
-        made?;
-        read_only?;
-    } else {
-        made?;
+    match &t.remount {
+        Some(at) => crate::usb_output::writable(at, write)?,
+        None => write()?,
     }
     Ok(folder)
 }
@@ -503,9 +524,7 @@ fn backup(t: BackupTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<Pa
 fn check(folder: &Path, stored: &Stored, cancel: &AtomicBool, telling: &mut Telling) -> Result<()> {
     let mut reader = Reader::open(folder, stored);
     copy(&mut reader, &mut io::sink(), stored.size, cancel, telling)?;
-    let mut rest = Vec::new();
-    reader.read_to_end(&mut rest).context("read")?;
-    ensure!(rest.is_empty(), "the backup holds more than was stored");
+    ensure!(reader.read(&mut [0]).context("read")? == 0, "the backup holds more than was stored");
     reader.check(stored)
 }
 
@@ -531,6 +550,7 @@ impl<R: Read> Read for Counted<'_, R> {
 
 fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<Vec<PathBuf>> {
     let manifest = Manifest::read(&t.folder)?;
+    ensure!(Slot::from_suffix(&manifest.slot).is_some(), "this backup has no restorable A/B slot marker");
     if manifest.device != t.device {
         return Err(Refusal::OtherPhone(manifest.device).into());
     }

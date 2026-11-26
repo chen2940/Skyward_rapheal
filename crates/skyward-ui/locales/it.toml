@@ -931,6 +931,7 @@ verify_note = "Controlla che i file del backup siano integri"
 note = "I backup vanno nella cartella Skyward/backups e prendono il nome dal momento in cui sono iniziati."
 
 [restore]
+stock_note = "Le immagini delle partizioni Only-A vengono salvate su USB OTG. Il ripristino sul telefono non è disponibile."
 backups = "Backup"
 none = "Nessun backup"
 note = "I backup vengono cercati nelle cartelle Skyward/backups della memoria interna e dell'unità USB. Per la memoria interna, la partizione data va prima decriptata."
