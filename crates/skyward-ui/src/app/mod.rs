@@ -431,8 +431,6 @@ pub enum Effect {
     /// open, and otherwise held until it is, telling how it went with
     /// [`App::screenshot_saved`].
     Screenshot { storage: bool },
-    /// Offer internal storage to a computer over USB, or stop.
-    FileTransfer(bool),
     /// Start receiving a package over USB.
     Sideload,
     /// Start installing the file at this path from the top of a place,

@@ -28,6 +28,10 @@ mod partwork;
 #[cfg(target_os = "android")]
 mod pty;
 #[cfg(target_os = "android")]
+mod raphael_radio;
+#[cfg(target_os = "android")]
+mod raphael_keys;
+#[cfg(target_os = "android")]
 mod readings;
 #[cfg(target_os = "android")]
 mod relabel;
@@ -135,14 +139,23 @@ enum Cmd {
     /// has no name yet.
     #[cfg(target_os = "android")]
     Keys,
+    /// Report legacy ICE and HIDL readiness without mounting or unlocking /data.
+    #[cfg(target_os = "android")]
+    LegacyKeys,
+    /// Verify the stock Keymaster and install device-encrypted keys on read-only userdata.
+    #[cfg(target_os = "android")]
+    LegacyData {
+        /// A dedicated mount point for the stock userdata partition.
+        #[arg(long)]
+        mount: PathBuf,
+    },
     /// List the display connectors, their modes, CRTCs and planes.
     #[cfg(target_os = "android")]
     Kms {
         #[arg(long, default_value = "/dev/dri/card0")]
         card: String,
     },
-    /// Play the vibration motor's click once, or the ticks of the screen
-    /// going off by the power key, saying how strongly and for how long.
+    /// Test the vibration motor with a click, screen-off ticks, or a pulse.
     #[cfg(target_os = "android")]
     Haptic {
         #[arg(long, default_value = "/skyward/device.toml")]
@@ -154,6 +167,9 @@ enum Cmd {
         /// Play the ticks of the screen going off instead of the click.
         #[arg(long)]
         ticks: bool,
+        /// Play a single constant pulse on a legacy qti-haptics motor.
+        #[arg(long, value_parser = clap::value_parser!(u16).range(20..=500), conflicts_with = "ticks")]
+        pulse_ms: Option<u16>,
     },
     /// Save what the panel shows, as raw RGBA files cap-000.rgba onwards.
     #[cfg(target_os = "android")]
@@ -313,14 +329,21 @@ fn main() -> Result<()> {
             Ok(())
         }
         #[cfg(target_os = "android")]
+        Cmd::LegacyKeys => keys::report_legacy(),
+        #[cfg(target_os = "android")]
+        Cmd::LegacyData { mount } => keys::probe_legacy_data(&mount),
+        #[cfg(target_os = "android")]
         Cmd::Kms { card } => {
             print!("{}", skyward_ui::surface::kms::report(&card)?);
             Ok(())
         }
         #[cfg(target_os = "android")]
-        Cmd::Haptic { config, position, ticks } => {
+        Cmd::Haptic { config, position, ticks, pulse_ms } => {
             let haptics = DeviceConfig::load(&config)?.haptics.context("the configuration describes no vibration motor")?;
-            haptics::probe(&haptics, position, ticks)
+            match pulse_ms {
+                Some(ms) => haptics::probe_pulse(&haptics, position, ms),
+                None => haptics::probe(&haptics, position, ticks),
+            }
         }
         #[cfg(target_os = "android")]
         Cmd::Capture { out, count, interval, card } => {
@@ -837,6 +860,13 @@ fn recovery() -> Result<()> {
                     skyward_sys::kmsg(&format!("standalone vendor not prepared: {e:#}"))?;
                 }
             }
+            let _raphael_keys = if cfg.device.codename == "raphael" && cfg.standalone_vendor {
+                raphael_keys::Services::start().map_err(|err| {
+                    let _ = skyward_sys::kmsg(&format!("Raphael Keymaster setup failed: {err:#}"));
+                }).ok()
+            } else {
+                None
+            };
             let root = Path::new("/");
             let mut font = root.join(ramdisk::FONT);
             if let Some(spec) = &cfg.display.boot_font {

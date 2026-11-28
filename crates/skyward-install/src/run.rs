@@ -911,9 +911,9 @@ fn write_unmounted<R: Read + io::Seek>(ctx: &Context, file: &mut R, layout: &Lay
 /// Run the install script of the zip being served, `size` bytes, once the
 /// user agrees, or at once where the system asked for it, as Android's
 /// recovery runs one, among what the recoveries such scripts are written
-/// for give them: their shell at /sbin, and the slot's partitions mapped
-/// writable and unmounted. Where the screen asked for it, the zip is first
-/// checked to be signed with one of the phone's update keys.
+/// for give them: their shell at /sbin and the phone's block devices.
+/// Where the screen asked for it, the zip is first checked to be signed
+/// with one of the phone's update keys.
 fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
     if let Some(refusal) = short_of_charge(ctx.origin)? {
         return Ok(Done::Decided(Outcome::Refused(refusal)));
@@ -940,9 +940,23 @@ fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
             Ok(other) => bail!("a script waiting to be agreed to was told {other:?}"),
         }
     }
-    let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
+    let slot = skyward_vab::current_slot()?;
+    if slot.is_none() {
+        for dir in [skyward_block::BY_NAME, "/dev/block/bootdevice/by-name"] {
+            ensure!(!Path::new(dir).join("super").try_exists()?, "cannot prepare dynamic partitions without a boot slot");
+        }
+    }
     extract_script()?;
     shell_at_sbin()?;
+    let (code, wipe_cache) = match slot {
+        Some(slot) => run_slotted_script(ctx, slot)?,
+        // The script uses the unsuffixed physical partitions directly.
+        None => run_binary(ctx, true)?,
+    };
+    Ok(Done::Script { code, wipe_cache })
+}
+
+fn run_slotted_script(ctx: &mut Context, slot: Slot) -> Result<(i32, bool)> {
     let kept = hold(ctx, slot)?;
     installed_boot_set()?;
     detach_once(ctx)?;
@@ -956,7 +970,7 @@ fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
         }
     };
     let mounted = skyward_block::mount::mount_ids()?;
-    let ran = run_binary(ctx);
+    let ran = run_binary(ctx, false);
     if let Err(e) = clean_up(&mounted, &mapped) {
         let _ = kmsg(&format!("install: not all the script left behind was taken away: {e:#}"));
     }
@@ -966,8 +980,7 @@ fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
     if let Some(kept) = &kept {
         reflash(ctx, kept, skyward_vab::boot::next_slot().context("ask which slot starts next"));
     }
-    let (code, wipe_cache) = ran?;
-    Ok(Done::Script { code, wipe_cache })
+    ran
 }
 
 /// Check the zip being served, `size` bytes, was signed with one of the
@@ -1040,7 +1053,7 @@ impl Drop for Group {
 /// keep all it asks for and writes in the log, and give how it ended and
 /// whether it asked for the cache partition to be erased after. What it
 /// leaves running is ended with it.
-fn run_binary(ctx: &Context) -> Result<(i32, bool)> {
+fn run_binary(ctx: &Context, private_mounts: bool) -> Result<(i32, bool)> {
     let mut log = File::create(SCRIPT_LOG).with_context(|| format!("create {SCRIPT_LOG}"))?;
     let (requests_read, requests_write) = pipe()?;
     let (output_read, output_write) = pipe()?;
@@ -1066,6 +1079,23 @@ fn run_binary(ctx: &Context) -> Result<(i32, bool)> {
             libc::umask(0o022);
             if libc::setpgid(0, 0) == -1 || libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
                 return Err(io::Error::last_os_error());
+            }
+            // Keep the recovery's /data and vendor mounts when a legacy
+            // installer unmounts them. Inherit the mounts (including the
+            // FUSE package), but stop propagation in both directions.
+            if private_mounts {
+                if libc::unshare(libc::CLONE_NEWNS) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::mount(
+                    std::ptr::null(),
+                    c"/".as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_REC | libc::MS_PRIVATE,
+                    std::ptr::null(),
+                ) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             Ok(())
         });

@@ -356,8 +356,17 @@ pub fn settings(cx: &Ctx) -> Frame {
     ]);
     out.extend(hits(&general.rows, &[Action::Open(Screen::Language), Action::Open(Screen::TimeZone)]));
     y = widgets::section(&mut c, t, f, general.bottom, "USB");
-    let usb = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::settings::FILE_TRANSFER)).icon(BLUE, Icon::Usb).trail(Trail::Switch(s.file_transfer))]);
-    out.extend(hits(&usb.rows, &[Action::Toggle(Switch::FileTransfer)]));
+    let can_transfer = s.data.storage_open();
+    let mut transfer = Row::new(l.pick(texts::settings::FILE_TRANSFER))
+        .icon(if can_transfer { BLUE } else { SLATE }, Icon::Usb)
+        .trail(Trail::Switch(s.file_transfer_on()));
+    if !can_transfer {
+        transfer = transfer.tint(t.pal.subtitle);
+    }
+    let usb = widgets::list(&mut c, t, f, y, &[transfer]);
+    if can_transfer {
+        out.extend(hits(&usb.rows, &[Action::Toggle(Switch::FileTransfer)]));
+    }
     y = widgets::footnote(&mut c, t, f, usb.bottom, l.pick(texts::settings::FILE_TRANSFER_NOTE));
     y = widgets::section(&mut c, t, f, y, l.pick(texts::settings::DEBUGGING));
     let debug = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::page::TERMINAL)).icon(SLATE, Icon::Terminal)]);
@@ -1518,7 +1527,7 @@ pub fn backup(cx: &Ctx) -> Frame {
     let boot = if s.stock_backup { "boot, recovery, dtbo, vbmeta" } else { l.pick(texts::backup::BOOT_HOLDS) };
     let modem = l.pick(texts::backup::MODEM_HOLDS);
     let subs = [boot, system, l.pick(data), l.pick(media), modem];
-    let shown: &[usize] = if s.stock_backup { &[0, 1, 4] } else { &[0, 1, 2, 3, 4] };
+    let shown: &[usize] = if s.stock_backup && s.data != Data::Open { &[0, 1, 4] } else { &[0, 1, 2, 3, 4] };
     let rows: Vec<Row> = shown.iter().map(|&k| Row::new(l.pick(BACKUP_PARTS[k])).subtitle(subs[k]).trail(Trail::Check(s.backup[k]))).collect();
     let parts = widgets::list(&mut c, t, f, y, &rows);
     out.extend(parts.rows.iter().zip(shown).map(|(&rect, &k)| Hit { rect, action: Action::BackupPart(k) }));
@@ -1555,7 +1564,11 @@ pub fn backup(cx: &Ctx) -> Frame {
     }
     let mut y = widgets::footnote(&mut c, t, f, options.bottom, l.pick(texts::backup::NOTE));
     if s.stock_backup {
-        y = widgets::footnote(&mut c, t, f, y, l.pick(texts::restore::STOCK_NOTE));
+        y = widgets::footnote(&mut c, t, f, y, l.among(
+            "\u{89e3}\u{5bc6}\u{540e}\u{53ef}\u{5c06} Data \u{548c}\u{5185}\u{90e8}\u{5b58}\u{50a8}\u{5907}\u{4efd}\u{5230} USB OTG\u{3002}",
+            "\u{89e3}\u{5bc6}\u{5f8c}\u{53ef}\u{5c07} Data \u{548c}\u{5167}\u{90e8}\u{5132}\u{5b58}\u{5099}\u{4efd}\u{5230} USB OTG\u{3002}",
+            "Unlock userdata to back up its files and internal storage to USB OTG.",
+        ));
     }
     let (label, danger) = confirm_label(Confirm::Backup, cx.state);
     let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
@@ -1622,11 +1635,12 @@ pub fn restore_backup(cx: &Ctx) -> Frame {
             let y = widgets::info_card(&mut c, t, f, top, &facts);
             if held.device != i.codename {
                 widgets::footnote(&mut c, t, f, y, &texts::backup::refused::other_phone(l, &held.device))
-            } else if held.slot.is_none() || s.stock_backup {
+            } else if !entry.restorable_parts(s.stock_backup).contains(&true) {
                 widgets::footnote(&mut c, t, f, y, l.pick(texts::restore::STOCK_NOTE))
             } else {
                 let y = widgets::section(&mut c, t, f, y, l.pick(texts::restore::CONTENTS));
-                let kept: Vec<usize> = (0..BACKUP_PARTS.len()).filter(|&k| held.parts[k]).collect();
+                let allowed = entry.restorable_parts(s.stock_backup);
+                let kept: Vec<usize> = (0..BACKUP_PARTS.len()).filter(|&k| allowed[k]).collect();
                 let rows: Vec<Row> = kept.iter().map(|&k| Row::new(l.pick(BACKUP_PARTS[k])).trail(Trail::Check(chosen[k]))).collect();
                 let list = widgets::list(&mut c, t, f, y, &rows);
                 out.extend(list.rows.iter().zip(&kept).map(|(&rect, &k)| Hit { rect, action: Action::RestorePart(k) }));

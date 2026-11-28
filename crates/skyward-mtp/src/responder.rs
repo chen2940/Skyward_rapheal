@@ -126,6 +126,7 @@ pub struct Device {
 pub struct Storage {
     pub top: PathBuf,
     pub description: String,
+    pub read_only: bool,
 }
 
 /// What goes to the computer after a command: data, if the operation has
@@ -371,6 +372,9 @@ impl Responder {
             self.sending = None;
         }
         match cmd.code {
+            op::SEND_OBJECT | op::SEND_PARTIAL_OBJECT if self.session.is_some() && self.storage_read_only() => {
+                Incoming::Refused(Reply::code(response::STORE_READ_ONLY))
+            }
             op::SEND_OBJECT_INFO | op::SET_OBJECT_PROP_VALUE | op::SET_DEVICE_PROP_VALUE => Incoming::Dataset,
             op::SET_OBJECT_REFERENCES => Incoming::Refused(Reply::code(response::OPERATION_NOT_SUPPORTED)),
             op::SEND_OBJECT => self.object_sink(),
@@ -462,6 +466,10 @@ impl Responder {
         }
     }
 
+    fn storage_read_only(&self) -> bool {
+        self.offered.as_ref().is_some_and(|storage| storage.read_only)
+    }
+
     /// Answer `cmd`, with the dataset that came with it.
     pub fn answer(&mut self, cmd: &Command, data: Option<&[u8]>) -> Reply {
         match cmd.code {
@@ -487,6 +495,11 @@ impl Responder {
             op::RESET_DEVICE_PROP_VALUE => self.reset_device_prop(cmd),
             op::GET_OBJECT_PROP_DESC => object_prop_desc(cmd),
             _ if self.session.is_none() => Reply::code(response::SESSION_NOT_OPEN),
+            op::SEND_OBJECT_INFO | op::SEND_OBJECT | op::SEND_PARTIAL_OBJECT | op::SET_OBJECT_PROP_VALUE
+            | op::DELETE_OBJECT | op::MOVE_OBJECT | op::COPY_OBJECT | op::BEGIN_EDIT_OBJECT
+            | op::TRUNCATE_OBJECT | op::END_EDIT_OBJECT if self.storage_read_only() => {
+                Reply::code(response::STORE_READ_ONLY)
+            }
             op::GET_STORAGE_IDS => {
                 let ids: &[u32] = if self.offered.is_some() { &[STORAGE_ID] } else { &[] };
                 let mut w = Writer::new();
@@ -625,7 +638,8 @@ impl Responder {
             Err(e) => return Reply::failed(response::GENERAL_ERROR, format!("look at {}: {e}", s.top.display())),
         };
         let mut w = Writer::new();
-        w.u16(storage::FIXED_RAM).u16(storage::HIERARCHICAL).u16(storage::READ_WRITE);
+        let access = if s.read_only { storage::READ_ONLY } else { storage::READ_WRITE };
+        w.u16(storage::FIXED_RAM).u16(storage::HIERARCHICAL).u16(access);
         w.u64(total).u64(free).u32(FREE_OBJECTS).string(&s.description).string("");
         Reply::dataset(w)
     }

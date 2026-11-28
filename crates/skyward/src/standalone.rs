@@ -58,8 +58,8 @@ fn from_fstab(text: &str) -> Result<Vec<Partition>> {
 }
 
 #[cfg(target_os = "android")]
-pub fn partitions() -> Result<Vec<Partition>> {
-    check_layout()?;
+pub fn partitions(raphael: bool) -> Result<Vec<Partition>> {
+    check_layout(raphael)?;
     let table = fs::read_to_string(RECOVERY_FSTAB).with_context(|| format!("read {RECOVERY_FSTAB}"))?;
     let mut partitions = from_fstab(&table)?;
     if !present("cust")? {
@@ -128,7 +128,7 @@ fn direct_ext4(mut input: impl Read + Seek) -> Result<bool> {
 }
 
 #[cfg(target_os = "android")]
-fn check_layout() -> Result<()> {
+fn check_layout(raphael: bool) -> Result<()> {
     let slot = skyward_block::slot_suffix()?;
     names_are_static(slot.as_deref(), present)?;
     let mut seen = Vec::new();
@@ -139,7 +139,9 @@ fn check_layout() -> Result<()> {
         ensure!(!seen.contains(&number), "two stock partition names reach the same device: {name}");
         seen.push(number);
         if matches!(name, "system" | "vendor") {
-            ensure!(direct_ext4(File::open(&path)?)?, "{name} does not contain a direct ext4 filesystem; retrofit is not supported");
+            let direct = direct_ext4(File::open(&path)?)?;
+            let expanded = name == "system" && raphael && crate::raphael_keys::is_expanded_layout()?;
+            ensure!(direct || expanded, "{name} does not contain a direct ext4 filesystem; retrofit is not supported");
         }
     }
     Ok(())
@@ -162,8 +164,11 @@ fn backup_names(boot: bool, system: bool, efs: bool) -> Vec<(skyward_backup::Par
 }
 
 #[cfg(target_os = "android")]
-pub fn backup_devices(boot: bool, system: bool, efs: bool) -> Result<Vec<(skyward_backup::Part, &'static str, PathBuf)>> {
-    partitions()?;
+pub fn backup_devices(raphael: bool, boot: bool, system: bool, efs: bool) -> Result<Vec<(skyward_backup::Part, &'static str, PathBuf)>> {
+    partitions(raphael)?;
+    if system && raphael && crate::raphael_keys::old_userdata_targets()?.is_some() {
+        anyhow::bail!("the system partition contains the beginning of old userdata and cannot be backed up as a system image");
+    }
     let mut seen = std::collections::BTreeSet::new();
     backup_names(boot, system, efs)
         .into_iter()
@@ -181,8 +186,8 @@ pub fn backup_devices(boot: bool, system: bool, efs: bool) -> Result<Vec<(skywar
 }
 
 #[cfg(target_os = "android")]
-pub fn change(name: &str, mounting: bool) -> Result<()> {
-    let part = partitions()?.into_iter().find(|part| part.name == name).context("this partition is not managed by the read-only mount page")?;
+pub fn change(raphael: bool, name: &str, mounting: bool) -> Result<()> {
+    let part = partitions(raphael)?.into_iter().find(|part| part.name == name).context("this partition is not managed by the read-only mount page")?;
     let device = device(name)?;
     let number = devnum(&device)?;
     let at = Path::new(part.point);
@@ -197,14 +202,108 @@ pub fn change(name: &str, mounting: bool) -> Result<()> {
         ensure!(visible.is_none(), "{} is already mounted", at.display());
         ensure!(mount::points_of(number)?.is_empty(), "{name} is already mounted elsewhere");
         let options = OPTIONS.map(str::to_string);
-        mount::mount(&device, at, "ext4", &options)
+        if raphael && name == "system" && old_system_needed(&device)? {
+            mount_old_system(at, &options)
+        } else {
+            mount::mount(&device, at, "ext4", &options)
+        }
     } else {
         ensure!(!part.pinned, "{name} is reserved for recovery and cannot be unmounted here");
         let visible = visible.context("the partition is not mounted here")?;
-        ensure!(visible.device == number && visible.filesystem == "ext4" && visible.read_only && visible.root == Path::new("/"),
+        let old = if raphael && name == "system" { old_system_loop(&visible)? } else { None };
+        ensure!((visible.device == number || old.is_some()) && visible.filesystem == "ext4" && visible.read_only && visible.root == Path::new("/"),
             "{} is not a read-only mount of the complete ext4 partition", at.display());
-        mount::umount(at)
+        mount::umount(at)?;
+        if let Some(loop_device) = old {
+            detach_old_system(&loop_device)?;
+        }
+        Ok(())
     }
+}
+
+/// The relocated filesystem is only used while there is no mountable system
+/// image at the current GPT location.
+#[cfg(target_os = "android")]
+pub fn old_system_needed(system: &Path) -> Result<bool> {
+    use skyward_block::probe::ext4_size;
+    let capacity = skyward_block::size_bytes(system)?;
+    Ok(!ext4_size(system, 0)?.is_some_and(|bytes| bytes <= capacity)
+        && crate::raphael_keys::resized_system_available()?)
+}
+
+#[cfg(target_os = "android")]
+fn mount_old_system(at: &Path, options: &[String]) -> Result<()> {
+    use crate::raphael_keys::{OLD_SYSTEM_LENGTH, OLD_SYSTEM_OFFSET, OLD_SYSTEM_VENDOR};
+    let output = std::process::Command::new("/system/bin/losetup")
+        .args(["-r", "-s", "-f", "-o", &OLD_SYSTEM_OFFSET.to_string(), "-S", &OLD_SYSTEM_LENGTH.to_string(), OLD_SYSTEM_VENDOR])
+        .output().context("attach the relocated MIUI system")?;
+    ensure!(output.status.success(), "attach the relocated MIUI system: {}", String::from_utf8_lossy(&output.stderr).trim());
+    let loop_device = PathBuf::from(std::str::from_utf8(&output.stdout)?.trim());
+    let mounted = (|| -> Result<()> {
+        mount::mount(&loop_device, at, "ext4", options)?;
+        let validated = (|| -> Result<()> {
+            fn property(file: &Path, name: &str) -> Result<String> {
+                let props = fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
+                props.lines().find_map(|line| line.split_once('=').filter(|(key, _)| *key == name))
+                    .map(|(_, value)| value.to_owned()).with_context(|| format!("{} has no {name}", file.display()))
+            }
+            let vendor = property(Path::new("/vendor/build.prop"), "ro.vendor.build.fingerprint")?;
+            let system = property(&at.join("system/build.prop"), "ro.system.build.fingerprint")?;
+            ensure!(vendor.starts_with("Xiaomi/raphael/raphael:11/") && vendor == system,
+                "the relocated system is not the MIUI Android 11 build matching vendor");
+            Ok(())
+        })();
+        if let Err(error) = validated {
+            mount::umount(at).with_context(|| format!("{error:#}"))?;
+            return Err(error);
+        }
+        Ok(())
+    })();
+    if let Err(error) = mounted {
+        if let Err(cleanup) = detach_old_system(&loop_device) {
+            return Err(error).context(format!("detach the relocated system: {cleanup:#}"));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Recognize only a read-only loop view of the validated slice, so the mount
+/// page can release it without ever detaching an unrelated loop device.
+#[cfg(target_os = "android")]
+pub fn old_system_loop(visible: &mount::Visible) -> Result<Option<PathBuf>> {
+    use crate::raphael_keys::{OLD_SYSTEM_LENGTH, OLD_SYSTEM_OFFSET, OLD_SYSTEM_VENDOR};
+    let (major, minor) = visible.device;
+    if major != 7 || !visible.read_only || visible.filesystem != "ext4" || visible.root != Path::new("/") {
+        return Ok(None);
+    }
+    let sys = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
+    let backing = fs::read_to_string(sys.join("loop/backing_file"))?;
+    let offset = fs::read_to_string(sys.join("loop/offset"))?;
+    let length = fs::read_to_string(sys.join("loop/sizelimit"))?;
+    let read_only = fs::read_to_string(sys.join("ro"))?;
+    if fs::canonicalize(OLD_SYSTEM_VENDOR)? == Path::new(backing.trim())
+        && offset.trim().parse::<u64>()? == OLD_SYSTEM_OFFSET
+        && length.trim().parse::<u64>()? == OLD_SYSTEM_LENGTH
+        && read_only.trim() == "1"
+    {
+        let uevent = fs::read_to_string(sys.join("uevent"))?;
+        let name = uevent.lines().find_map(|line| line.strip_prefix("DEVNAME="))
+            .context("the old-system loop has no device name")?;
+        ensure!(name.strip_prefix("loop").is_some_and(|n| n.parse::<u32>().is_ok()), "unexpected loop device name {name}");
+        let loop_device = Path::new("/dev/block").join(name);
+        ensure!(devnum(&loop_device)? == visible.device, "unexpected loop device number");
+        return Ok(Some(loop_device));
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "android")]
+fn detach_old_system(device: &Path) -> Result<()> {
+    let output = std::process::Command::new("/system/bin/losetup").arg("-d").arg(device)
+        .output().with_context(|| format!("detach {}", device.display()))?;
+    ensure!(output.status.success(), "detach {}: {}", device.display(), String::from_utf8_lossy(&output.stderr).trim());
+    Ok(())
 }
 
 #[cfg(test)]

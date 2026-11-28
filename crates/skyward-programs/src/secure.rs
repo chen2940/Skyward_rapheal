@@ -223,7 +223,7 @@ pub fn legacy_qti_steps(phone: &Phone) -> Result<Vec<Step>> {
     let listeners = named(phone, LISTENERS)?.context("the phone has no qseecomd")?;
     let mut steps = vec![
         Step::Start(Box::new(started(phone, directory, Ready::Property(HARDWARE_DIRECTORY_READY), Vec::new()))),
-        Step::Start(Box::new(started(phone, listeners, Ready::Nothing, Vec::new()))),
+        Step::Start(Box::new(started(phone, listeners, Ready::Property(LISTENERS_READY), Vec::new()))),
     ];
     for (name, executable) in [
         (QTI_QSEECOM, "vendor.qti.hardware.qseecom@1.0-service"),

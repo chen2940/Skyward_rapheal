@@ -61,10 +61,15 @@ impl App {
     /// those of `waiting`, the user and the control their screen lock is
     /// answered with, still closed.
     pub fn data_waiting(&mut self, waiting: Option<(u32, Keys)>) {
+        let was_open = self.state.data.storage_open();
         self.state.data = match waiting {
             Some((user, keys)) => Data::Locked { user, keys, checking: false },
             None => Data::Open,
         };
+        let is_open = self.state.data.storage_open();
+        if was_open != is_open {
+            self.state.file_transfer = is_open;
+        }
         self.state.code.clear();
         self.refresh();
     }

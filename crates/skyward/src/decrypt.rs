@@ -11,7 +11,7 @@ use std::os::fd::RawFd;
 
 pub enum Job {
     /// Open the partition as far as it opens with nothing a user knows.
-    Open,
+    Open { allow_old_userdata: bool },
     /// Open the own files of `user` with what they entered at their screen
     /// lock; `closed` are the users whose own files are still closed.
     Unlock { closed: Vec<Closed>, user: u32, credential: Vec<u8> },
@@ -34,9 +34,9 @@ impl Decryptor {
     pub fn start(job: Job) -> Result<Decryptor> {
         let worker = Worker::start("decrypt", move |tell| {
             tell.tell(match job {
-                Job::Open => Ended::Opened(with_data_keys(data::open_without_credential)),
+                Job::Open { allow_old_userdata } => Ended::Opened(open_data(allow_old_userdata)),
                 Job::Unlock { closed, user, credential } => {
-                    Ended::Unlocked(with_key_service(|service| data::unlock(service, &closed, user, &credential)))
+                    Ended::Unlocked(unlock_data(&closed, user, &credential))
                 }
             });
         })?;
@@ -80,4 +80,33 @@ pub fn with_data_keys<T>(work: impl FnOnce(Option<&KeyMint>) -> Result<T>) -> Re
         work(Some(&service))
     })();
     done.map_err(|e| format!("{e:#}"))
+}
+
+fn legacy_ice() -> Result<bool, String> {
+    skyward_block::fstab::read(data::MOUNT)
+        .map(|table| skyward_crypto::encryption::legacy_qti_ice(&table))
+        .map_err(|err| format!("{err:#}"))
+}
+
+pub fn open_data(allow_old_userdata: bool) -> Result<Opening, String> {
+    if legacy_ice()? {
+        let old_userdata = (|| -> Result<_> {
+            if skyward_crypto::legacy_ice::has_userdata()? {
+                return Ok(None);
+            }
+            if allow_old_userdata && let Some(target) = crate::raphael_keys::old_userdata_targets()? {
+                return Ok(Some(target));
+            }
+            anyhow::bail!("userdata has no ext4 filesystem at its current partition start. Back up or migrate the old data before Android initializes the new partition");
+        })().map_err(|err| format!("{err:#}"))?;
+        return crate::raphael_keys::with_binder(|binder| skyward_crypto::legacy_ice::open_without_credential(binder, old_userdata));
+    }
+    with_data_keys(data::open_without_credential)
+}
+
+pub fn unlock_data(closed: &[Closed], user: u32, credential: &[u8]) -> Result<Vec<Closed>, String> {
+    if legacy_ice()? {
+        return crate::raphael_keys::with_binder(|binder| skyward_crypto::legacy_ice::unlock(binder, closed, user, credential));
+    }
+    with_key_service(|service| data::unlock(service, closed, user, credential))
 }

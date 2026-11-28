@@ -142,13 +142,17 @@ impl<'a> Gatekeeper<'a> {
     /// `binder` where the phone describes one, the older kind through
     /// `hardware` otherwise. Say so where it is not running.
     pub fn open(binder: &'a skyward_binder::driver::Binder, hardware: &'a skyward_binder::driver::Binder) -> Result<Gatekeeper<'a>> {
-        use skyward_binder::{hidl, service};
-        let not_running = |name: &str| format!("{name} is not running; the phone's credential service has to be started first");
+        use skyward_binder::service;
         if service::declared(binder, SERVICE)? {
-            let device = service::find(binder, SERVICE)?.with_context(|| not_running(SERVICE))?;
+            let device = service::find(binder, SERVICE)?.with_context(|| format!("{SERVICE} is not running"))?;
             return Ok(Gatekeeper::Newer(device));
         }
-        let device = hidl::find(hardware, HARDWARE_SERVICE, INSTANCE)?.with_context(|| not_running(HARDWARE_SERVICE))?;
+        Gatekeeper::open_hardware(hardware)
+    }
+
+    pub fn open_hardware(hardware: &'a skyward_binder::driver::Binder) -> Result<Gatekeeper<'a>> {
+        let device = skyward_binder::hidl::find(hardware, HARDWARE_SERVICE, INSTANCE)?
+            .with_context(|| format!("{HARDWARE_SERVICE} is not running"))?;
         Ok(Gatekeeper::Older(device))
     }
 
@@ -189,7 +193,7 @@ impl<'a> Gatekeeper<'a> {
             }
             Gatekeeper::Older(device) => {
                 let reply = device.transact(HARDWARE_VERIFY, &ask_hardware(slot, enrolled, password)).context(what)?;
-                hardware_note(&mut Answer::new(reply.bytes()))
+                hardware_note(&mut Answer::from_reply(&reply))
             }
         }
     }

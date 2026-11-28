@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 // linux/input-event-codes.h
 const EV_FF: u16 = 0x15;
+const FF_CONSTANT: u16 = 0x52;
 const FF_PERIODIC: u16 = 0x51;
 const FF_CUSTOM: u16 = 0x5d;
 const QTI_MOTOR: &str = "qti-haptics";
@@ -141,6 +142,22 @@ pub fn probe(cfg: &skyward_config::Haptics, position: f32, ticks: bool) -> Resul
     Ok(())
 }
 
+pub fn probe_pulse(cfg: &skyward_config::Haptics, position: f32, millis: u16) -> Result<()> {
+    ensure!(cfg.qti_waveform.is_some(), "a constant pulse is only supported on the legacy {QTI_MOTOR} backend");
+    ensure!(position.is_finite(), "the slider position must be finite");
+    let (path, mut dev) = motor(Some(QTI_MOTOR))?;
+    let strength = share(&cfg.strength, position);
+    let level = (strength * f32::from(i16::MAX)).round() as i16;
+    let mut effect = ff_effect(FF_CONSTANT, millis);
+    effect.u[0] = u64::from(level as u16);
+    upload_effect(&dev, &mut effect).with_context(|| format!("upload a constant effect on {}", path.display()))?;
+    play(&mut dev, effect.id).with_context(|| format!("play the test pulse on {}", path.display()))?;
+    std::thread::sleep(Duration::from_millis(u64::from(millis)));
+    erase(&dev, effect.id).context("erase the test pulse")?;
+    println!("{} accepted a {millis} ms pulse at {strength:.3} of full strength", path.display());
+    Ok(())
+}
+
 /// The first input device under /dev/input that takes periodic
 /// force-feedback effects, opened for writing. A named device must also
 /// advertise custom effects, as the legacy driver does when it has waveforms.
@@ -231,23 +248,11 @@ fn upload(dev: &File, click: &Click, share: f32, scale_samples: bool) -> Result<
         custom_len: len as u32,
         custom_data: data,
     };
-    let mut effect = libc::ff_effect {
-        type_: FF_PERIODIC,
-        id: -1,
-        direction: 0,
-        trigger: libc::ff_trigger { button: 0, interval: 0 },
-        replay: libc::ff_replay { length: 0, delay: 0 },
-        u: [0; 4],
-    };
+    let mut effect = ff_effect(FF_PERIODIC, 0);
     // The union holds the periodic effect; it is exactly as large.
     const _: () = assert!(std::mem::size_of::<libc::ff_periodic_effect>() == std::mem::size_of::<[u64; 4]>());
     effect.u = unsafe { std::mem::transmute::<libc::ff_periodic_effect, [u64; 4]>(periodic) };
-    // EVIOCSFF: _IOW('E', 0x80, struct ff_effect)
-    let size = std::mem::size_of::<libc::ff_effect>() as u32;
-    let request = (1u32 << 30) | (size << 16) | (u32::from(b'E') << 8) | 0x80;
-    if unsafe { libc::ioctl(dev.as_raw_fd(), request as _, &mut effect) } < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    upload_effect(dev, &mut effect)?;
     let length = match click {
         Click::Kept(id) => {
             let [_, seconds, millis] = kept;
@@ -259,6 +264,26 @@ fn upload(dev: &File, click: &Click, share: f32, scale_samples: bool) -> Result<
         Click::Samples { data, rate } => Duration::from_secs_f64(data.len() as f64 / f64::from(*rate)),
     };
     Ok(Loaded { slot: effect.id, length })
+}
+
+fn ff_effect(kind: u16, length: u16) -> libc::ff_effect {
+    libc::ff_effect {
+        type_: kind,
+        id: -1,
+        direction: 0,
+        trigger: libc::ff_trigger { button: 0, interval: 0 },
+        replay: libc::ff_replay { length, delay: 0 },
+        u: [0; 4],
+    }
+}
+
+fn upload_effect(dev: &File, effect: &mut libc::ff_effect) -> io::Result<()> {
+    let size = std::mem::size_of::<libc::ff_effect>() as u32;
+    let request = (1u32 << 30) | (size << 16) | (u32::from(b'E') << 8) | 0x80;
+    if unsafe { libc::ioctl(dev.as_raw_fd(), request as _, effect) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Start the loaded effect in slot `id`.

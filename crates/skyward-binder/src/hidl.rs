@@ -30,6 +30,9 @@ const OBJECT_BYTES: usize = 24;
 /// are, how many there are, and whether whoever holds it frees them.
 const FRAME_BYTES: usize = 16;
 
+#[cfg(target_os = "android")]
+const DIRECTORY: &str = "android.hidl.manager@1.0::IServiceManager";
+
 /// What the driver copies for an address is rounded up to a whole word.
 const WORD: u64 = 8;
 
@@ -67,8 +70,40 @@ impl Message {
     /// A run of bytes: the frame that says where they are, then an address
     /// for the bytes themselves.
     pub fn bytes(&mut self, value: &[u8]) {
-        let at = self.keep(value.to_vec());
+        let at = if value.is_empty() { 0 } else { self.keep(value.to_vec()) };
         self.framed(at, value.len(), value.len());
+    }
+
+    /// A fixed-size HIDL struct with any vector frame already in place.
+    /// Each entry names the byte offset of a vector's pointer and its backing bytes.
+    pub fn structure(&mut self, raw: Vec<u8>, fields: &[(usize, &[u8])]) {
+        let length = raw.len();
+        let (at, fields) = self.keep_fields(raw, fields);
+        let parent = self.address(at, length, None);
+        self.embedded(parent, &fields);
+    }
+
+    /// A vector of fixed-size HIDL structs with embedded vector fields.
+    pub fn structures(&mut self, raw: Vec<u8>, count: usize, fields: &[(usize, &[u8])]) {
+        let length = raw.len();
+        let (at, fields) = self.keep_fields(raw, fields);
+        let array = self.framed(at, count, length);
+        self.embedded(array, &fields);
+    }
+
+    fn keep_fields(&mut self, mut raw: Vec<u8>, fields: &[(usize, &[u8])]) -> (u64, Vec<(usize, u64, usize)>) {
+        let fields = fields.iter().map(|&(offset, bytes)| {
+            let at = if bytes.is_empty() { 0 } else { self.keep(bytes.to_vec()) };
+            raw[offset..offset + 8].copy_from_slice(&at.to_le_bytes());
+            (offset, at, bytes.len())
+        }).collect();
+        (if raw.is_empty() { 0 } else { self.keep(raw) }, fields)
+    }
+
+    fn embedded(&mut self, parent: usize, fields: &[(usize, u64, usize)]) {
+        for &(offset, at, length) in fields {
+            self.address_at(at, length, Some(parent), offset);
+        }
     }
 
     /// Text, which is a run of bytes with a terminator the count leaves
@@ -90,7 +125,7 @@ impl Message {
 
     /// The pair of addresses a run of bytes is written as: the frame, and
     /// then the bytes it points at.
-    fn framed(&mut self, at: u64, count: usize, length: usize) {
+    fn framed(&mut self, at: u64, count: usize, length: usize) -> usize {
         let mut frame = Vec::with_capacity(FRAME_BYTES);
         frame.extend_from_slice(&at.to_le_bytes());
         frame.extend_from_slice(&(count as u32).to_le_bytes());
@@ -98,13 +133,17 @@ impl Message {
         frame.extend_from_slice(&[0; 4]);
         let frame_at = self.keep(frame);
         let parent = self.address(frame_at, FRAME_BYTES, None);
-        self.address(at, length, Some(parent));
+        self.address(at, length, Some(parent))
     }
 
     /// Write an address among the values and say where it sits, which is
     /// how the driver finds it. The answer is which address this is, for
     /// the one pointing inside it to name.
     fn address(&mut self, at: u64, length: usize, inside: Option<usize>) -> usize {
+        self.address_at(at, length, inside, 0)
+    }
+
+    fn address_at(&mut self, at: u64, length: usize, inside: Option<usize>, offset: usize) -> usize {
         let which = self.addresses.len();
         self.addresses.push(self.data.len() as u64);
         self.data.extend_from_slice(&ADDRESS.to_le_bytes());
@@ -112,8 +151,7 @@ impl Message {
         self.data.extend_from_slice(&at.to_le_bytes());
         self.data.extend_from_slice(&(length as u64).to_le_bytes());
         self.data.extend_from_slice(&(inside.unwrap_or(0) as u64).to_le_bytes());
-        // The address inside the frame is the frame's first field.
-        self.data.extend_from_slice(&0u64.to_le_bytes());
+        self.data.extend_from_slice(&(offset as u64).to_le_bytes());
         self.pointed += (length as u64).next_multiple_of(WORD);
         which
     }
@@ -136,12 +174,18 @@ impl Payload for Message {
 /// Reads back what a hardware service answered.
 pub struct Answer<'a> {
     data: &'a [u8],
+    offsets: &'a [u64],
     at: usize,
 }
 
 impl<'a> Answer<'a> {
     pub fn new(data: &'a [u8]) -> Answer<'a> {
-        Answer { data, at: 0 }
+        Answer { data, offsets: &[], at: 0 }
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn from_reply(reply: &'a crate::driver::Reply<'_>) -> Self {
+        Self { data: reply.bytes(), offsets: reply.offsets(), at: 0 }
     }
 
     /// Whether the call went through. A service that refused says so first,
@@ -161,6 +205,20 @@ impl<'a> Answer<'a> {
         Ok(i32::from_le_bytes(self.take(4)?.try_into().expect("four bytes")))
     }
 
+    pub fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().expect("eight bytes")))
+    }
+
+    /// A framed vector of bytes.
+    pub fn bytes(&mut self) -> Result<&'a [u8]> {
+        let frame = self.pointed()?;
+        let count = frame.get(8..12).context("missing HIDL vector length")?;
+        let count = u32::from_le_bytes(count.try_into().expect("four bytes")) as usize;
+        let raw = self.pointed()?;
+        anyhow::ensure!(raw.len() == count, "invalid HIDL vector length");
+        Ok(raw)
+    }
+
     /// A truth value: a byte, padded to four as everything is.
     pub fn bool(&mut self) -> Result<bool> {
         Ok(self.take(4)?[0] != 0)
@@ -170,6 +228,8 @@ impl<'a> Answer<'a> {
     /// moved them into this program's own room and rewritten the address,
     /// so they are read where they lie.
     pub fn pointed(&mut self) -> Result<&'a [u8]> {
+        let offset = self.at;
+        let relocated = self.offsets.binary_search(&(offset as u64)).is_ok();
         let raw = self.take(ADDRESS_BYTES)?;
         let kind = u32::from_le_bytes(raw[0..4].try_into().expect("four bytes"));
         if kind != ADDRESS {
@@ -177,6 +237,12 @@ impl<'a> Answer<'a> {
         }
         let at = u64::from_le_bytes(raw[8..16].try_into().expect("eight bytes"));
         let length = u64::from_le_bytes(raw[16..24].try_into().expect("eight bytes"));
+        // libhwbinder emits a null embedded buffer inline for an empty vector,
+        // and only adds non-null buffers to the Binder object table.
+        anyhow::ensure!(relocated || (at == 0 && length == 0), "reply has no Binder buffer at byte {offset}");
+        if length == 0 {
+            return Ok(&[]);
+        }
         if at == 0 {
             bail!("the service left out something the call asked for");
         }
@@ -224,19 +290,49 @@ pub fn find<'a>(binder: &'a crate::driver::Binder, interface: &str, instance: &s
     // The directory the phone's hardware services register with, which is
     // a second one beside the directory the rest of the phone uses, and
     // the call that asks it for a service.
-    const DIRECTORY: &str = "android.hidl.manager@1.0::IServiceManager";
     const GET: u32 = 1;
     let directory = binder.directory()?;
     let mut call = Message::call(DIRECTORY);
     call.text(interface);
     call.text(instance);
     let reply = directory.transact(GET, &call).with_context(|| format!("look up {interface}/{instance}"))?;
-    let mut read = Answer::new(reply.bytes());
+    let mut read = Answer::from_reply(&reply);
     read.status().with_context(|| format!("look up {interface}/{instance}"))?;
     match read.object().with_context(|| format!("read what the directory answered for {interface}"))? {
         Some(handle) => Ok(Some(Handle::hold(reply.binder(), handle)?)),
         None => Ok(None),
     }
+}
+
+/// List registered services without requesting that init start a missing one.
+#[cfg(target_os = "android")]
+pub fn names(binder: &crate::driver::Binder) -> Result<Vec<String>> {
+    const LIST: u32 = 4;
+    let reply = binder.directory()?.transact(LIST, &Message::call(DIRECTORY)).context("list registered HIDL services")?;
+    read_names(&mut Answer::from_reply(&reply))
+}
+
+#[cfg(any(target_os = "android", test))]
+fn read_names(read: &mut Answer) -> Result<Vec<String>> {
+    use anyhow::ensure;
+    fn count(frame: &[u8]) -> Result<usize> {
+        ensure!(frame.len() == FRAME_BYTES, "invalid HIDL frame size: {}", frame.len());
+        Ok(u32::from_le_bytes(frame[8..12].try_into().expect("four bytes")) as usize)
+    }
+
+    read.status()?;
+    let length = count(read.pointed()?)?;
+    if length == 0 {
+        return Ok(Vec::new());
+    }
+    let frames = read.pointed()?;
+    ensure!(frames.len() / FRAME_BYTES == length && frames.len().is_multiple_of(FRAME_BYTES), "invalid HIDL service list length");
+    frames.chunks_exact(FRAME_BYTES).map(|frame| {
+        let length = count(frame)?;
+        let raw = read.pointed()?;
+        ensure!(raw.last() == Some(&0) && raw.len() - 1 == length, "invalid HIDL service name length");
+        Ok(std::str::from_utf8(&raw[..length])?.to_owned())
+    }).collect()
 }
 
 /// The name a hardware service gives for the interface it was reached by,
@@ -248,7 +344,7 @@ pub fn describes(service: &crate::driver::Handle) -> Result<String> {
     const BASE: &str = "android.hidl.base@1.0::IBase";
     const DESCRIBE: u32 = 256_136_003;
     let reply = service.transact(DESCRIBE, &Message::call(BASE)).context("ask the service what it serves")?;
-    let mut read = Answer::new(reply.bytes());
+    let mut read = Answer::from_reply(&reply);
     read.status().context("ask the service what it serves")?;
     let frame = read.pointed().context("read the frame of what the service serves")?;
     if frame.len() < FRAME_BYTES {
@@ -258,9 +354,74 @@ pub fn describes(service: &crate::driver::Handle) -> Result<String> {
     Ok(String::from_utf8_lossy(name.trim_suffix(&[0])).into_owned())
 }
 
+pub fn security_level(reply: &[u8]) -> Result<i32> {
+    let mut read = Answer::new(reply);
+    read.status()?;
+    read.i32().context("read the Keymaster security level")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_struct_vector_relocates_only_its_embedded_pointer_fields() {
+        let mut message = Message::default();
+        let mut raw = vec![0; 48];
+        raw[8..12].copy_from_slice(&3u32.to_le_bytes());
+        message.structures(raw, 2, &[(0, b"abc"), (32, &[])]);
+
+        let header = &message.held[2];
+        let entries = &message.held[1];
+        let blob = &message.held[0];
+        assert_eq!(&header[..8], &(entries.as_ptr() as u64).to_le_bytes());
+        assert_eq!(&header[8..12], &2u32.to_le_bytes());
+        assert_eq!(&entries[..8], &(blob.as_ptr() as u64).to_le_bytes());
+        assert_eq!(&entries[32..40], &[0; 8]);
+
+        let relocations: Vec<_> = message.data.chunks_exact(ADDRESS_BYTES).map(|obj| {
+            let read = |offset| u64::from_le_bytes(obj[offset..offset + 8].try_into().unwrap());
+            (read(24), read(32))
+        }).collect();
+        assert_eq!(relocations, [(0, 0), (0, 0), (1, 0), (1, 32)]);
+    }
+
+    #[test]
+    fn a_null_empty_buffer_needs_no_binder_object_table_entry() {
+        let mut raw = [0; ADDRESS_BYTES];
+        raw[..4].copy_from_slice(&ADDRESS.to_le_bytes());
+        assert!(Answer::new(&raw).pointed().unwrap().is_empty());
+        raw[8] = 1;
+        raw[16] = 1;
+        assert!(Answer::new(&raw).pointed().is_err());
+    }
+
+    #[test]
+    fn hardware_info_checks_transport_before_level() {
+        assert_eq!(security_level(&[0, 0, 0, 0, 1, 0, 0, 0]).unwrap(), 1);
+        assert!(security_level(&[1, 0, 0, 0, 1, 0, 0, 0]).is_err());
+        assert!(security_level(&[0, 0, 0, 0, 1]).is_err());
+    }
+
+    #[test]
+    fn a_service_list_contains_a_vector_of_string_frames() {
+        fn frame(size: u32) -> [u8; FRAME_BYTES] {
+            let mut raw = [0; FRAME_BYTES];
+            raw[8..12].copy_from_slice(&size.to_le_bytes());
+            raw
+        }
+
+        let entries = [frame(3), frame(6)].concat();
+        let header = frame(2);
+        let mut message = Message::default();
+        message.u32(0);
+        message.address(header.as_ptr() as u64, header.len(), None);
+        message.address(entries.as_ptr() as u64, entries.len(), Some(0));
+        message.address(b"a/b\0".as_ptr() as u64, 4, Some(1));
+        assert!(read_names(&mut Answer { data: &message.data, offsets: &message.addresses, at: 0 }).is_err(), "truncated response");
+        message.address(b"cd/efg\0".as_ptr() as u64, 7, Some(1));
+        assert_eq!(read_names(&mut Answer { data: &message.data, offsets: &message.addresses, at: 0 }).unwrap(), ["a/b", "cd/efg"]);
+    }
 
     /// Reads the parts of a written call back out of its own memory, the
     /// way the driver does: the values, and each address among them.

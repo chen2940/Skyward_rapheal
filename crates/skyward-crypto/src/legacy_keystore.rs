@@ -11,7 +11,14 @@ const CRITICAL_TO_DEVICE_ENCRYPTION: u8 = 1 << 3;
 pub fn protector_key(directory: &Path, alias: &str) -> Result<Vec<u8>> {
     let suffix = alias.strip_prefix("synthetic_password_").context("not a synthetic password alias")?;
     ensure!(!suffix.is_empty() && suffix.len() <= 16 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit()), "invalid synthetic password alias");
-    let path = directory.join(format!("1000_USRSKEY_{alias}"));
+    let secret_key = directory.join(format!("1000_USRSKEY_{alias}"));
+    let private_key = directory.join(format!("1000_USRPKEY_{alias}"));
+    let path = match (secret_key.try_exists()?, private_key.try_exists()?) {
+        (true, false) => secret_key,
+        (false, true) => private_key,
+        (false, false) => anyhow::bail!("the legacy Keystore has no key for this protector"),
+        (true, true) => anyhow::bail!("the legacy Keystore has conflicting keys for this protector"),
+    };
     let mut bytes = Vec::new();
     std::fs::File::open(&path)
         .with_context(|| format!("open {}", path.display()))?

@@ -13,6 +13,7 @@ use skyward_net::supplicant::{self, Bss, Control, Event as Told, Security};
 use skyward_net::wlan::{self, Joined, Link, Next, Power, Stage, Traffic, Wlan};
 use skyward_sys::worker::{self, Teller};
 use std::fs;
+use std::io::Write;
 use std::net::Ipv4Addr;
 use std::os::fd::RawFd;
 use std::os::unix::fs::PermissionsExt;
@@ -145,6 +146,7 @@ impl Drop for Worker {
 /// The supplicant running, and the address the network gave.
 struct Running {
     child: Child,
+    radio: Option<crate::raphael_radio::Radio>,
     control: Control,
     monitor: Control,
     mac: [u8; 6],
@@ -227,6 +229,11 @@ impl Station {
                     Inbox::End => return self.off(),
                 }
             }
+            if let Some(radio) = self.running.as_mut().and_then(|r| r.radio.as_mut())
+                && let Err(err) = radio.check()
+            {
+                self.lost(err);
+            }
             self.listen();
             self.timers();
             if self.state != told {
@@ -241,7 +248,8 @@ impl Station {
         let r = self.running.as_ref()?;
         let poll = matches!(self.state.joined, Some(Joined { stage: Stage::Connected(_), .. })).then(|| r.polled_at + POLL);
         let count = r.lease.as_ref().map(|_| r.counted.map_or_else(Instant::now, |c| c.at + TRAFFIC));
-        [r.lease.as_ref().filter(|_| r.asking.is_none()).map(Held::due), r.retry_at, poll, count].into_iter().flatten().min()
+        let radio = r.radio.as_ref().map(|_| Instant::now() + Duration::from_secs(2));
+        [r.lease.as_ref().filter(|_| r.asking.is_none()).map(Held::due), r.retry_at, poll, count, radio].into_iter().flatten().min()
     }
 
     fn command(&mut self, c: Command) {
@@ -298,7 +306,7 @@ impl Station {
     }
 
     fn start(&self) -> Result<Running> {
-        bring_up(&self.cfg, &self.modules)?;
+        let radio = bring_up(&self.cfg, &self.modules)?;
         let mut child = start_supplicant(&self.cfg, self.libraries.as_deref())?;
         let socket = Path::new(HOME).join("sockets").join(&self.cfg.interface);
         let connected = (|| -> Result<(Control, Control)> {
@@ -315,9 +323,16 @@ impl Station {
                 return Err(e);
             }
         };
-        let mac = iface::hardware_address(&self.cfg.interface)?;
+        let mac = match iface::hardware_address(&self.cfg.interface) {
+            Ok(mac) => mac,
+            Err(err) => {
+                end(&mut child, Some(&control));
+                return Err(err);
+            }
+        };
         Ok(Running {
             child,
+            radio,
             control,
             monitor,
             mac,
@@ -334,12 +349,14 @@ impl Station {
 
     fn off(&mut self) {
         self.unaddress();
-        if let Some(mut r) = self.running.take() {
+        let mut running = self.running.take();
+        if let Some(r) = &mut running {
             end(&mut r.child, Some(&r.control));
         }
         if let Err(e) = iface::set_up(&self.cfg.interface, false) {
             let _ = skyward_sys::kmsg(&format!("{e:#}"));
         }
+        drop(running);
         self.state = Wlan::default();
     }
 
@@ -627,8 +644,9 @@ impl Station {
 
 /// Load the driver where its interface is not there yet, and bring the
 /// interface up.
-fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
+fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<Option<crate::raphael_radio::Radio>> {
     let net = Path::new("/sys/class/net").join(&cfg.interface);
+    let owned_module = cfg.raphael_radio && !Path::new("/sys/module/wlan").exists();
     if !net.exists() {
         for file in &cfg.firmware {
             place(file)?;
@@ -636,8 +654,21 @@ fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
         for path in skyward_modules::load(modules, &cfg.modules)? {
             skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
         }
+    }
+    let radio = cfg.raphael_radio.then(|| crate::raphael_radio::Radio::start(owned_module)).transpose()?;
+    if !net.exists() {
         for w in &cfg.writes {
-            fs::write(&w.path, &w.value).with_context(|| format!("write {} to {}", w.value, w.path))?;
+            let path = Path::new(&w.path);
+            if path.starts_with("/dev") {
+                skyward_sys::wait_file(path, INTERFACE_WAIT)?;
+                use std::os::unix::fs::FileTypeExt;
+                ensure!(fs::metadata(path)?.file_type().is_char_device(), "{} is not a character device", path.display());
+            }
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .and_then(|mut control| control.write_all(w.value.as_bytes()))
+                .with_context(|| format!("write {:?} to {}", w.value, path.display()))?;
         }
         let until = Instant::now() + INTERFACE_WAIT;
         while !net.exists() {
@@ -645,7 +676,8 @@ fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
             thread::sleep(Duration::from_millis(100));
         }
     }
-    iface::set_up(&cfg.interface, true)
+    iface::set_up(&cfg.interface, true)?;
+    Ok(radio)
 }
 
 /// Put a file the driver asks for where the firmware loader looks. One the
@@ -666,13 +698,23 @@ fn place(file: &Firmware) -> Result<()> {
             let at = Path::new(PARTITIONS).join(partition);
             fs::create_dir_all(&at).with_context(|| format!("make {}", at.display()))?;
             use skyward_block::{fstab, mount};
-            if let Some(entry) = fstab::partition(partition)?.filter(|entry| entry.filesystem == "ext4") {
-                mount::mount(Path::new(&fstab::device(&entry)?), &at, "ext4", &["ro".into(), "noload".into()])?;
+            let ext4 = fstab::partition(partition)?.filter(|entry| entry.filesystem == "ext4");
+            let device = match &ext4 {
+                Some(entry) => PathBuf::from(fstab::device(entry)?),
+                None => Path::new(skyward_block::BY_NAME).join(partition),
+            };
+            if let Some(shown) = mount::visible(&at)? {
+                ensure!(shown.device == skyward_block::devnum(&device)? && shown.read_only && shown.root == Path::new("/"),
+                    "an unrelated mount covers {}", at.display());
+            } else if ext4.is_some() {
+                mount::mount(&device, &at, "ext4", &["ro".into(), "noload".into()])?;
             } else {
-                mount::mount_ro(&Path::new(skyward_block::BY_NAME).join(partition), &at)?;
+                mount::mount_ro(&device, &at)?;
             }
             let read = held(&at.join(&file.path)).with_context(|| format!("read {} on {partition}", file.path));
-            skyward_block::mount::umount(&at)?;
+            // Other namespaces may still hold this temporary, read-only mount.
+            // Detach our view so a later enable can open the partition again.
+            mount::umount_detach(&at)?;
             read?
         }
     };
@@ -691,9 +733,10 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
     std::os::unix::fs::chown(&sockets, Some(WIFI), Some(WIFI)).with_context(|| format!("give {} to the supplicant", sockets.display()))?;
     fs::set_permissions(&sockets, fs::Permissions::from_mode(0o770)).with_context(|| format!("keep {} to the supplicant", sockets.display()))?;
     let settings = home.join("wpa_supplicant.conf");
-    // The standalone build leaves out P2P and SAE entirely.
-    let vendor_options = if cfg.service.is_some() { "p2p_disabled=1\nsae_pwe=2\n" } else { "" };
-    fs::write(&settings, format!("ctrl_interface={}\nupdate_config=0\npmf=1\n{vendor_options}", sockets.display()))
+    // The standalone build disables config writes at compile time, so its
+    // parser does not accept update_config. Its WPA2 build also omits PMF.
+    let vendor_options = if cfg.service.is_some() { "update_config=0\npmf=1\np2p_disabled=1\nsae_pwe=2\n" } else { "" };
+    fs::write(&settings, format!("ctrl_interface={}\n{vendor_options}", sockets.display()))
         .with_context(|| format!("write {}", settings.display()))?;
     fs::set_permissions(&settings, fs::Permissions::from_mode(0o644)).with_context(|| format!("open {} to the supplicant", settings.display()))?;
     let socket = sockets.join(&cfg.interface);

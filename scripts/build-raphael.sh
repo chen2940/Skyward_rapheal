@@ -61,7 +61,7 @@ cargo build --locked --release -p skyward-pack
 cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward
 "$build_dir/release/skyward-pack" recovery \
     --stock "$stock" --binary "$build_dir/aarch64-linux-android/release/skyward" \
-    --config "$stage/device.toml" --font "$font" --ramdisk-lzma \
+    --config "$stage/device.toml" --font "$font" --ramdisk-lzma --keep-boot-build-properties \
     --wlan-supplicant "$wlan_dir/wpa_supplicant" "$wlan_dir/licenses.txt" \
     --mono resources/fonts/KirkMono-Regular.ttf \
     --mono-license resources/fonts/KirkMono-OFL.txt --out "$stage/recovery.img"

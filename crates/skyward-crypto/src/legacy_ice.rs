@@ -1,0 +1,254 @@
+//! The legacy Qualcomm ICE layout used by Android 11 on Raphael.
+
+use crate::data::{self, Closed, Opened, Opening};
+use crate::gatekeeper::Gatekeeper;
+use crate::keymaster::Keymaster;
+use crate::keystore::{StoredKey, Unwrap};
+use crate::user::{self, Bound, Protector};
+use crate::{encryption, fscrypt, legacy_keystore};
+use anyhow::{ensure, Context, Result};
+use skyward_binder::driver::Binder;
+use skyward_block::{dm, fstab, mount, probe};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Inspect userdata without replaying the journal or writing to it.
+pub fn mount_read_only(at: &Path) -> Result<PathBuf> {
+    mount_userdata(at, false)
+}
+
+fn userdata_device() -> Result<(PathBuf, Vec<String>)> {
+    let entries = fstab::read("/data")?;
+    let entry = entries.iter().find(|entry| encryption::legacy_qti_ice(std::slice::from_ref(entry)) && entry.filesystem == "ext4")
+        .context("legacy ICE userdata is not described as ext4 in the installed fstab")?;
+    let device = PathBuf::from(fstab::device(entry)?);
+    Ok((device, entry.options.clone()))
+}
+
+/// Diagnose a moved or uninitialized userdata partition before waiting for Keymaster.
+pub fn has_userdata() -> Result<bool> {
+    if mount::is_mount_point(Path::new(data::MOUNT))? {
+        return Ok(true);
+    }
+    let (device, _) = userdata_device()?;
+    let bytes = skyward_block::size_bytes(&device)?;
+    let Some(filesystem) = probe::ext4_size(&device, 0)? else { return Ok(false) };
+    ensure!(filesystem <= bytes, "userdata ext4 spans {filesystem} bytes, but its current partition only holds {bytes} bytes");
+    Ok(true)
+}
+
+fn mount_userdata(at: &Path, writable: bool) -> Result<PathBuf> {
+    let (device, stock) = userdata_device()?;
+    ensure!(!mount::is_mount_point(at)?, "{} is already mounted", at.display());
+    fs::create_dir_all(at).with_context(|| format!("create {}", at.display()))?;
+    let options = mount_options(&stock, writable);
+    mount::mount(&device, at, "ext4", &options)?;
+    Ok(device)
+}
+
+fn mount_options(stock: &[String], writable: bool) -> Vec<String> {
+    if !writable {
+        return ["ro", "noload", "nosuid", "nodev", "noexec", "inlinecrypt"].map(str::to_owned).into();
+    }
+
+    // Start a normal journaled ext4 mount. The unlocked /sdcard view inherits
+    // these options from /data, so a read-only mount cannot receive MTP files.
+    stock.iter()
+        .filter(|option| !matches!(option.as_str(), "ro" | "rw" | "noload" | "norecovery" | "noexec" | "inlinecrypt"))
+        .cloned()
+        .chain(["rw", "noexec", "inlinecrypt"].map(str::to_owned))
+        .collect()
+}
+
+fn hardware_storage_key(service: &Keymaster<'_>, path: &Path) -> Result<Vec<u8>> {
+    let long_term = StoredKey::load(path)?.unwrap(Unwrap::Hardware(service)).with_context(|| format!("unwrap {}", path.display()))?;
+    service.export_storage_key(&long_term).with_context(|| format!("prepare the ICE key from {}", path.display()))
+}
+
+fn supported_mode(mode: &str) -> bool {
+    // Older recovery vold can record the second spelling when it opens
+    // userdata. The fstab, wrapped key and recorded descriptor still
+    // determine which fscrypt key is installed.
+    matches!(mode.trim(), "ice:aes-256-cts:v1+wrappedkey_v0" | "ice:aes-256-cts:aes-256-heh")
+}
+
+pub fn open_shared(service: &Keymaster<'_>, at: &Path) -> Result<()> {
+    let unencrypted = at.join("unencrypted");
+    let mode = fs::read_to_string(unencrypted.join("mode")).context("read the legacy vold encryption mode")?;
+    ensure!(supported_mode(&mode), "unsupported legacy vold encryption mode {:?}", mode.trim());
+    let recorded = fs::read(unencrypted.join("ref")).context("read the shared key descriptor")?;
+    let key = hardware_storage_key(service, &unencrypted.join("key"))?;
+    let descriptor = fscrypt::ice_descriptor(&key)?;
+    ensure!(recorded == descriptor, "the shared ICE key does not match its recorded descriptor");
+    fscrypt::add_ice_key(at, &key, &descriptor)
+}
+
+pub fn open_user_de(service: &Keymaster<'_>, at: &Path) -> Result<Vec<u32>> {
+    let root = at.join("misc/vold/user_keys/de");
+    let mut users = Vec::new();
+    for entry in fs::read_dir(&root).with_context(|| format!("read {}", root.display()))? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Ok(user) = entry.file_name().to_string_lossy().parse::<u32>() else { continue };
+        let key = hardware_storage_key(service, &entry.path())?;
+        let descriptor = fscrypt::ice_descriptor(&key)?;
+        fscrypt::add_ice_key(at, &key, &descriptor)?;
+        let directory = at.join("system_de").join(user.to_string());
+        ensure!(directory.is_dir() && fscrypt::unlocked(&directory)?, "the device-encrypted directory for user {user} did not open");
+        users.push(user);
+    }
+    ensure!(users.contains(&0), "the owner has no installed device-encrypted key");
+    users.sort_unstable();
+    Ok(users)
+}
+
+/// Load device keys after mounting normal userdata, or the old extent read-only.
+/// Key upgrades stay in memory. A failed first open releases the mount and its keys.
+pub fn open_without_credential(hardware: &Binder, old_userdata: Option<[dm::Target; 2]>) -> Result<Opening> {
+    let at = Path::new(data::MOUNT);
+    let service = Keymaster::open(hardware)?;
+    service.initialize_hmac(hardware)?;
+    let mounted = if mount::is_mount_point(at)? {
+        None
+    } else {
+        let mapped = match old_userdata {
+            Some(targets) => mount_old_userdata(at, &targets)?,
+            None => mount_userdata(at, true)?,
+        };
+        Some(Opened { mapped, filesystem: "ext4".to_owned(), checked: None })
+    };
+    match inspect_users(&service, at) {
+        Ok(closed) => Ok(Opening { closed, mounted }),
+        Err(error) => {
+            if mounted.is_some() && let Err(cleanup) = data::close() {
+                return Err(error).context(format!("could not clean up legacy userdata: {cleanup:#}"));
+            }
+            Err(error)
+        }
+    }
+}
+
+fn mount_old_userdata(at: &Path, targets: &[dm::Target]) -> Result<PathBuf> {
+    fs::create_dir_all(at)?;
+    let mapped = dm::create(data::OLD_USERDATA, targets, true)?;
+    if let Err(error) = mount::mount(&mapped, at, "ext4", &mount_options(&[], false)) {
+        if let Err(cleanup) = dm::remove(data::OLD_USERDATA) {
+            return Err(error).context(format!("could not remove the old userdata mapping: {cleanup:#}"));
+        }
+        return Err(error);
+    }
+    Ok(mapped)
+}
+
+fn inspect_users(service: &Keymaster<'_>, at: &Path) -> Result<Vec<Closed>> {
+    open_shared(service, at)?;
+    let mut closed = Vec::new();
+    for user in open_user_de(service, at)? {
+        if ce_open(at, user)? {
+            continue;
+        }
+        let protector = data::protector_at(at, user)?;
+        if let Some(lock) = protector.credential_lock() {
+            closed.push(Closed { user, lock: lock.kind, made_up: false, why: None });
+        } else {
+            open_user_ce(service, at, user, &protector, None, None)?;
+        }
+    }
+    if ce_open(at, 0)? {
+        show_owner_storage(at)?;
+    }
+    Ok(closed)
+}
+
+pub fn unlock(hardware: &Binder, closed: &[Closed], user: u32, credential: &[u8]) -> Result<Vec<Closed>> {
+    ensure!(closed.iter().any(|entry| entry.user == user), "user {user}'s files are already open");
+    let at = Path::new(data::MOUNT);
+    ensure!(mount::is_mount_point(at)?, "legacy userdata is not mounted");
+    if !ce_open(at, user)? {
+        let service = Keymaster::open(hardware)?;
+        let gatekeeper = Gatekeeper::open_hardware(hardware)?;
+        let protector = data::protector_at(at, user)?;
+        open_user_ce(&service, at, user, &protector, Some(credential), Some(&gatekeeper))?;
+    }
+    if user == 0 {
+        show_owner_storage(at)?;
+    }
+    Ok(closed.iter().filter(|entry| entry.user != user).cloned().collect())
+}
+
+fn show_owner_storage(at: &Path) -> Result<()> {
+    let shared = at.join("media/0");
+    ensure!(shared.is_dir() && fscrypt::unlocked(&shared)?, "the owner's shared storage did not open");
+    data::show_owner_storage()
+}
+
+fn ce_open(at: &Path, user: u32) -> Result<bool> {
+    let directory = if user == 0 { at.join("data") } else { at.join("user").join(user.to_string()) };
+    Ok(directory.is_dir() && fscrypt::unlocked(&directory)?)
+}
+
+fn open_user_ce(
+    service: &Keymaster<'_>, at: &Path, user: u32, protector: &Protector,
+    credential: Option<&[u8]>, gatekeeper: Option<&Gatekeeper<'_>>,
+) -> Result<()> {
+    let (version, content) = user::content(&protector.blob)?;
+    ensure!(content.len() >= 12 + 16, "truncated encrypted synthetic password");
+    let Bound::Secdiscardable(secdiscardable) = &protector.bound else {
+        anyhow::bail!("legacy ICE recovery currently supports secdiscardable-bound protectors");
+    };
+    let directory = at.join("misc/keystore").join(format!("user_{user}"));
+    let held = legacy_keystore::protector_key(&directory, &protector.key_alias())?;
+    let (stretched, token) = match protector.credential_lock() {
+        Some(lock) => {
+            let credential = credential.context("the user must enter their screen lock")?;
+            let gatekeeper = gatekeeper.context("Gatekeeper is required for this user")?;
+            let stretched = lock.stretched(credential)?;
+            let slot = data::TYPED_SLOT.checked_add(user).context("invalid Gatekeeper user number")?;
+            let token = gatekeeper.verify(slot, &lock.enrolled, &user::gatekeeper_password(&stretched))?;
+            (stretched, Some(token))
+        }
+        None => {
+            let stretched = match &protector.lock {
+                Some(lock) => lock.stretched(&[])?,
+                None => user::stretched_without_credential(),
+            };
+            (stretched, None)
+        }
+    };
+    let (nonce, body) = content.split_at(12);
+    let inner = service.gcm_decrypt_authenticated(&held, &[], nonce, body, token.as_ref())
+        .context("open the Keymaster-protected synthetic password")?;
+    let app_id = user::protector_secret(&stretched, secdiscardable);
+    let synthetic = user::open_inner(&app_id, &inner)?;
+    let secret = user::file_secret(version, &synthetic);
+    let current = at.join("misc/vold/user_keys/ce").join(user.to_string()).join("current");
+    let stored = StoredKey::load(&current)?;
+    let long_term = stored.unwrap(Unwrap::<Keymaster>::Secret(&secret))?;
+    let key = service.export_storage_key(&long_term)?;
+    let descriptor = fscrypt::ice_descriptor(&key)?;
+    fscrypt::add_ice_key(at, &key, &descriptor)?;
+    ensure!(ce_open(at, user)?, "the credential-encrypted directory for user {user} did not open");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{mount_options, supported_mode};
+
+    #[test]
+    fn stock_and_orangefox_mode_records_use_the_legacy_key_path() {
+        assert!(supported_mode("ice:aes-256-cts:v1+wrappedkey_v0"));
+        assert!(supported_mode("ice:aes-256-cts:aes-256-heh\n"));
+        assert!(!supported_mode("ice:aes-256-cts:v2+wrappedkey_v0"));
+        assert!(!supported_mode("aes-256-xts:aes-256-cts:aes-256-heh"));
+    }
+
+    #[test]
+    fn normal_userdata_mount_keeps_the_journal_and_inlinecrypt_for_mtp_uploads() {
+        let stock = ["noatime", "nosuid", "nodev", "barrier=1", "noauto_da_alloc", "inlinecrypt", "ro", "norecovery"].map(str::to_owned);
+        assert_eq!(mount_options(&stock, true), ["noatime", "nosuid", "nodev", "barrier=1", "noauto_da_alloc", "rw", "noexec", "inlinecrypt"]);
+        assert_eq!(mount_options(&stock, false), ["ro", "noload", "nosuid", "nodev", "noexec", "inlinecrypt"]);
+    }
+}

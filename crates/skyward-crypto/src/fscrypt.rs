@@ -7,24 +7,43 @@ use std::path::Path;
 
 /// How long the name the kernel gives a key is.
 pub const NAME_BYTES: usize = 16;
+pub const DESCRIPTOR_BYTES: usize = 8;
+
+/// Android 11 vold hashes the boot-stable half of the wrapped ICE key twice.
+pub fn ice_descriptor(raw: &[u8]) -> Result<[u8; DESCRIPTOR_BYTES]> {
+    use sha2::{Digest, Sha512};
+    anyhow::ensure!(raw.len() >= 2 && raw.len().is_multiple_of(2), "invalid wrapped ICE key length");
+    let stable = &raw[..raw.len() / 2];
+    let hash = Sha512::digest(Sha512::digest(stable));
+    Ok(hash[..DESCRIPTOR_BYTES].try_into().expect("eight bytes"))
+}
+
+#[cfg(target_os = "android")]
+pub fn add_ice_key(mount: &Path, raw: &[u8], descriptor: &[u8; DESCRIPTOR_BYTES]) -> Result<()> {
+    install_key(mount, raw, true, 1, descriptor)?;
+    Ok(())
+}
 
 /// Let `raw` into the filesystem mounted at `mount`, and give the name the
 /// kernel knows it by. Every file whose directory names that key can be
 /// read from then on.
 #[cfg(target_os = "android")]
 pub fn add_key(mount: &Path, raw: &[u8], wrapped: bool) -> Result<[u8; NAME_BYTES]> {
+    install_key(mount, raw, wrapped, 2, &[])
+}
+
+#[cfg(target_os = "android")]
+fn install_key(mount: &Path, raw: &[u8], wrapped: bool, specifier: u32, name: &[u8]) -> Result<[u8; NAME_BYTES]> {
     use std::os::fd::AsRawFd;
     /// The request's fixed part, before the key itself.
     const HEADER_BYTES: usize = 80;
-    /// The key is named by what the kernel makes of it rather than by
-    /// anything this side chooses.
-    const BY_IDENTIFIER: u32 = 2;
     /// The key is one only the storage hardware can unwrap.
     const HARDWARE_WRAPPED: u32 = 1;
     const ADD_KEY: u32 = 0xc050_6617;
 
     let mut arg = vec![0u8; HEADER_BYTES + raw.len()];
-    arg[0..4].copy_from_slice(&BY_IDENTIFIER.to_ne_bytes());
+    arg[0..4].copy_from_slice(&specifier.to_ne_bytes());
+    arg[8..8 + name.len()].copy_from_slice(name);
     arg[40..44].copy_from_slice(&(raw.len() as u32).to_ne_bytes());
     if wrapped {
         arg[76..80].copy_from_slice(&HARDWARE_WRAPPED.to_ne_bytes());
@@ -105,6 +124,18 @@ pub fn recorded_name(path: &Path) -> Result<[u8; NAME_BYTES]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ice_descriptor_uses_only_the_boot_stable_half() {
+        let mut wrapped: Vec<u8> = (0..64).collect();
+        let expected: [u8; DESCRIPTOR_BYTES] = hex::decode("572b248e70045051").unwrap().try_into().unwrap();
+        assert_eq!(ice_descriptor(&wrapped).unwrap(), expected);
+        wrapped[32..].fill(0xff);
+        assert_eq!(ice_descriptor(&wrapped).unwrap(), expected);
+        wrapped[0] ^= 1;
+        assert_ne!(ice_descriptor(&wrapped).unwrap(), expected);
+        assert!(ice_descriptor(&wrapped[..63]).is_err());
+    }
 
     #[test]
     fn a_phone_says_whether_the_hardware_holds_the_keys() {

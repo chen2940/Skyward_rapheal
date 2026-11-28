@@ -53,8 +53,6 @@ pub struct Settings {
     pub vibrate: bool,
     /// The vibration slider's place, from 0 at its left end to 1.
     pub vibration: f32,
-    /// A computer connected over USB is offered internal storage.
-    pub file_transfer: bool,
     pub install: Install,
     pub backup: Backup,
     pub logs: Logs,
@@ -133,7 +131,6 @@ impl Settings {
             system_time_zone: state.system_zone.as_ref().map(|zone| zone.name.clone()),
             vibrate: state.vibrate,
             vibration: state.vibration,
-            file_transfer: state.file_transfer,
             install: Install { check_signature: state.check_signature, keep_recovery: state.keep_recovery },
             backup: Backup {
                 parts: names(&state.backup, &PARTS),
@@ -195,7 +192,6 @@ impl Settings {
         if (0.0..=1.0).contains(&self.vibration) {
             state.vibration = self.vibration;
         }
-        state.file_transfer = self.file_transfer;
         state.check_signature = self.install.check_signature;
         state.keep_recovery = self.install.keep_recovery;
         state.backup = picked(&self.backup.parts, &PARTS);
@@ -327,7 +323,6 @@ mod tests {
             system_zone: Some(SystemZone::named("Asia/Kabul").unwrap()),
             vibrate: false,
             vibration: 0.4,
-            file_transfer: false,
             check_signature: true,
             keep_recovery: false,
             backup: [false, true, true, true, false],

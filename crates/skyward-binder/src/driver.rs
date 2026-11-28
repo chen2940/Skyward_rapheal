@@ -83,6 +83,11 @@ impl Binder {
         Binder::on(Path::new(DEVICE), None)
     }
 
+    /// A client on a specific binder device, including a private hardware bus.
+    pub fn open_device(node: &Path) -> Result<Binder> {
+        Binder::on(node, None)
+    }
+
     /// The driver the phone's hardware services talk over, which is a
     /// second one of the same kind.
     pub fn hardware() -> Result<Binder> {
@@ -286,7 +291,13 @@ impl Binder {
                         bail!("the call failed in the driver with error {code}");
                     }
                     let data = unsafe { std::slice::from_raw_parts(td.buffer as *const u8, td.data_size as usize) };
-                    return Ok(Some(Reply { binder: self, buffer: td.buffer, data }));
+                    let offsets = if td.offsets_size == 0 {
+                        &[]
+                    } else {
+                        // The driver returns a word-aligned array of object offsets.
+                        unsafe { std::slice::from_raw_parts(td.offsets as *const u64, td.offsets_size as usize / size_of::<u64>()) }
+                    };
+                    return Ok(Some(Reply { binder: self, buffer: td.buffer, data, offsets }));
                 }
                 BR_DEAD_REPLY | BR_FAILED_REPLY | BR_FROZEN_REPLY if !calling => {}
                 BR_DEAD_REPLY => bail!("the other side is gone"),
@@ -381,6 +392,7 @@ pub struct Reply<'a> {
     binder: &'a Binder,
     buffer: u64,
     data: &'a [u8],
+    offsets: &'a [u64],
 }
 
 impl<'a> Reply<'a> {
@@ -390,8 +402,12 @@ impl<'a> Reply<'a> {
 
     /// The reply as it lies in the driver's room, for a layout the plain
     /// reader does not know.
-    pub fn bytes(&self) -> &'a [u8] {
+    pub fn bytes(&self) -> &[u8] {
         self.data
+    }
+
+    pub(crate) fn offsets(&self) -> &[u64] {
+        self.offsets
     }
 
     pub fn binder(&self) -> &'a Binder {

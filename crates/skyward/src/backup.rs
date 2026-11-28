@@ -149,6 +149,7 @@ pub struct BackupTask {
 }
 
 pub struct RestoreTask {
+    pub stock_only_a: bool,
     pub folder: PathBuf,
     /// Which of [`Part::ALL`] to restore.
     pub parts: [bool; 5],
@@ -368,7 +369,7 @@ fn no_update() -> Result<()> {
 fn backup(t: BackupTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<PathBuf> {
     let [boot, system, data, media, efs] = t.parts;
     let slot = if t.stock_only_a {
-        ensure!(t.remount.is_some() && !data && !media, "stock partition backups require USB OTG and block partitions only");
+        ensure!(t.remount.is_some(), "Only-A backups require USB OTG");
         None
     } else {
         Some(skyward_vab::current_slot()?.context("not an A/B phone")?)
@@ -382,8 +383,8 @@ fn backup(t: BackupTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<Pa
     // What the parts' files take uncompressed: the bytes each holds, and
     // the data partition's archive headers.
     let mut needed = 0;
-    if t.stock_only_a {
-        for (part, name, device) in crate::standalone::backup_devices(boot, system, efs)? {
+    if t.stock_only_a && (boot || system || efs) {
+        for (part, name, device) in crate::standalone::backup_devices(t.device == "raphael", boot, system, efs)? {
             let size = skyward_block::size_bytes(&device)?;
             ensure!(size > 0, "{name} has no readable bytes");
             plan.push((part, name.into(), Source::Block(device), size));
@@ -406,6 +407,9 @@ fn backup(t: BackupTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<Pa
         for (base, size) in skyward_vab::slot_sizes(slot)?.into_iter().filter(|(_, size)| *size > 0) {
             plan.push((Part::System, base.clone(), Source::Logical(base), size));
         }
+    }
+    if t.stock_only_a && (data || media) {
+        mount::visible(Path::new(DATA))?.context("decrypt userdata before backing up its files")?;
     }
     if data {
         let (bytes, entries) = archive::measure(Path::new(DATA), &skipped, cancel).context("measure the data partition's files")?;
@@ -550,11 +554,20 @@ impl<R: Read> Read for Counted<'_, R> {
 
 fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<Vec<PathBuf>> {
     let manifest = Manifest::read(&t.folder)?;
-    ensure!(Slot::from_suffix(&manifest.slot).is_some(), "this backup has no restorable A/B slot marker");
     if manifest.device != t.device {
         return Err(Refusal::OtherPhone(manifest.device).into());
     }
-    let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
+    let slot = if t.stock_only_a {
+        ensure!(manifest.slot == skyward_backup::STATIC_SLOT, "this backup was not made on an Only-A layout");
+        ensure!(!t.parts[index(Part::Boot)] && !t.parts[index(Part::System)] && !t.parts[index(Part::Efs)],
+            "Only-A restore supports userdata and internal storage files");
+        crate::usb_output::check(Path::new(skyward_ui::app::USB_DRIVE), &t.folder)?;
+        require_writable_userdata(&t.device)?;
+        None
+    } else {
+        ensure!(Slot::from_suffix(&manifest.slot).is_some(), "this backup has no restorable A/B slot marker");
+        Some(skyward_vab::current_slot()?.context("not an A/B phone")?)
+    };
     let mut items: Vec<&Item> = manifest.items.iter().filter(|i| t.parts[index(i.part)]).collect();
     ensure!(!items.is_empty(), "nothing chosen to restore is in the backup");
     items.sort_by_key(|i| RESTORE_ORDER.iter().position(|&p| p == i.part));
@@ -563,11 +576,11 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<
     if system || items.iter().any(|i| i.part == Part::Boot) {
         no_update()?;
     }
-    let sizes = if system { skyward_vab::slot_sizes(slot)? } else { Vec::new() };
+    let sizes = if system { skyward_vab::slot_sizes(slot.context("no A/B slot for system restore")?)? } else { Vec::new() };
     for item in &items {
         match item.part {
             Part::Boot | Part::Efs => {
-                let device = target(item, slot);
+                let device = target(item, slot.context("no A/B slot for partition restore")?);
                 ensure!(device.exists(), "the phone has no partition {}", device.display());
                 let size = skyward_block::size_bytes(&device)?;
                 ensure!(size == item.stored.size, "{} holds {size} bytes, and its backup {}", device.display(), item.stored.size);
@@ -602,8 +615,11 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<
         let mut telling = Telling::new(tell, k, item.stored.size, true);
         check(&t.folder, &item.stored, cancel, &mut telling).with_context(|| format!("check {}", item.name))?;
     }
+    if t.stock_only_a {
+        require_writable_userdata(&t.device)?;
+    }
     for item in items.iter().filter(|i| matches!(i.part, Part::Boot | Part::Efs)) {
-        let device = target(item, slot);
+        let device = target(item, slot.context("no A/B slot for partition restore")?);
         for point in mount::points_of(skyward_block::devnum(&device)?)? {
             mount::umount(&point).with_context(|| format!("{} is in use at {}", device.display(), point.display()))?;
         }
@@ -624,10 +640,11 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<
         match item.part {
             Part::Boot | Part::Efs => {
                 let mut telling = Telling::new(tell, k, item.stored.size * 2, false);
-                write_image(&target(item, slot), &t.folder, &item.stored, &mut telling)?;
+                write_image(&target(item, slot.context("no A/B slot for partition restore")?), &t.folder, &item.stored, &mut telling)?;
             }
             Part::System => {
                 let mut telling = Telling::new(tell, k, item.stored.size * 2, false);
+                let slot = slot.context("no A/B slot for system restore")?;
                 let whole = skyward_vab::map_whole(slot, &item.name, &format!("skyward-restore-{}{}", item.name, slot.suffix()), false)?;
                 let written = write_image(&whole.device, &t.folder, &item.stored, &mut telling);
                 skyward_vab::unmap_whole(&whole)?;
@@ -653,6 +670,19 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<
     }
     unsafe { libc::sync() };
     Ok(unmade)
+}
+
+/// Check the destination before archive verification and again before writing.
+fn require_writable_userdata(device: &str) -> Result<()> {
+    let visible = mount::visible(Path::new(DATA))?.context("decrypt userdata before restoring files")?;
+    ensure!(!visible.read_only && visible.root == Path::new("/"),
+        "restoring files requires an initialized, writable userdata filesystem");
+    if device == "raphael" {
+        let physical = skyward_block::devnum(partition("userdata"))?;
+        ensure!(visible.device == physical && visible.filesystem == "ext4",
+            "restore requires the current physical userdata partition");
+    }
+    Ok(())
 }
 
 /// The Android a release names, by its number: 17 for "17", 8 for "8.1.0".

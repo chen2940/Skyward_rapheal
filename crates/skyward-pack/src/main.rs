@@ -74,6 +74,9 @@ enum Cmd {
         /// Use LZMA-alone framing on devices with CONFIG_RD_LZMA in the stock kernel.
         #[arg(long)]
         ramdisk_lzma: bool,
+        /// Keep the stock boot version and full boot patch date in AVB.
+        #[arg(long)]
+        keep_boot_build_properties: bool,
         /// Bundle the standalone WLAN supplicant and its license notices.
         #[arg(long, num_args = 2, value_names = ["BINARY", "LICENSES"])]
         wlan_supplicant: Option<Vec<PathBuf>>,
@@ -143,8 +146,14 @@ fn main() -> Result<()> {
             img.kernel = BootImage::read(&kernel)?.kernel;
             write(&out, &img, &img.to_bytes()?)
         }
-        Cmd::Recovery { stock, binary, system_init, config, font, font_license, mono, mono_license, ramdisk_lzma, wlan_supplicant, out } => {
+        Cmd::Recovery { stock, binary, system_init, config, font, font_license, mono, mono_license, ramdisk_lzma, keep_boot_build_properties, wlan_supplicant, out } => {
             let size = partition_size(&stock)?;
+            let build_properties = if keep_boot_build_properties {
+                avb::stock_boot_properties(File::open(&stock)?, size)
+                    .with_context(|| format!("read boot build properties from {}", stock.display()))?
+            } else {
+                Vec::new()
+            };
             let mut img = BootImage::read_recovery(&stock)?;
             let mut rd = Ramdisk::decode(&img.ramdisk)?;
             // A stock recovery ramdisk has no third-party tree; refuse to build
@@ -204,7 +213,7 @@ fn main() -> Result<()> {
             rd.replace(paths::PROP_DEFAULT, props)?;
             img.ramdisk = if ramdisk_lzma { rd.encode_lzma()? } else { rd.encode_like(&img.ramdisk)? };
             let bytes = img.to_bytes()?;
-            write(&out, &img, &avb::footed(&bytes, "recovery", size, &Sha256::digest(&bytes))?)
+            write(&out, &img, &avb::footed(&bytes, "recovery", size, &Sha256::digest(&bytes), &build_properties)?)
         }
         Cmd::Stock { config, out } => {
             let stock = skyward_config::DeviceConfig::load(&config)?.stock.with_context(|| format!("{} names no stock build", config.display()))?;

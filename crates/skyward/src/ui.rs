@@ -81,6 +81,46 @@ const STORAGE_LOGS: &str = "Skyward/logs";
 const SCREENSHOTS: &str = "DCIM/Screenshots";
 const HELD_SCREENSHOTS: &str = "/skyward/run/screenshots";
 
+/// Restore the UI thread's previous CPU affinity before it takes input or
+/// starts a worker, which would otherwise inherit the narrower mask.
+struct RenderAffinity(libc::cpu_set_t);
+
+impl RenderAffinity {
+    fn enter(cpus: &[usize]) -> Option<Self> {
+        if cpus.is_empty() {
+            return None;
+        }
+        let size = std::mem::size_of::<libc::cpu_set_t>();
+        let (mut previous, mut render) = unsafe { (std::mem::zeroed(), std::mem::zeroed()) };
+        // A pid of zero applies to the calling thread only.
+        if unsafe { libc::sched_getaffinity(0, size, &mut previous) } != 0 {
+            return None;
+        }
+        for &cpu in cpus {
+            if cpu < libc::CPU_SETSIZE as usize && unsafe { libc::CPU_ISSET(cpu, &previous) } {
+                unsafe { libc::CPU_SET(cpu, &mut render) };
+            }
+        }
+        if unsafe { libc::CPU_COUNT(&render) == 0 || libc::CPU_EQUAL(&previous, &render) } {
+            return None;
+        }
+        if unsafe { libc::sched_setaffinity(0, size, &render) } != 0 {
+            return None;
+        }
+        Some(Self(previous))
+    }
+}
+
+impl Drop for RenderAffinity {
+    fn drop(&mut self) {
+        let size = std::mem::size_of::<libc::cpu_set_t>();
+        if unsafe { libc::sched_setaffinity(0, size, &self.0) } != 0 {
+            let error = std::io::Error::last_os_error();
+            let _ = skyward_sys::kmsg(&format!("restore the UI thread's CPU affinity: {error}"));
+        }
+    }
+}
+
 /// The panel backlight under /sys/class/backlight.
 struct Backlight {
     path: PathBuf,
@@ -222,7 +262,12 @@ impl Transfer {
     fn offer(&mut self, offer: bool, lang: Lang) -> Result<()> {
         if offer != self.offered {
             let description = skyward_ui::fmt::storage_name(lang).into();
-            let storage = offer.then(|| skyward_mtp::Storage { top: PathBuf::from(skyward_crypto::data::SDCARD), description });
+            let storage = if offer {
+                let read_only = mount::visible(Path::new(skyward_crypto::data::MOUNT))?.is_some_and(|data| data.read_only);
+                Some(skyward_mtp::Storage { top: PathBuf::from(skyward_crypto::data::SDCARD), description, read_only })
+            } else {
+                None
+            };
             self.service.offer(storage)?;
             self.offered = offer;
         }
@@ -966,26 +1011,50 @@ fn read_folder(path: &Path) -> Result<Vec<FileRow>> {
 /// A mounted partition is in use when a program holds it, or when one of
 /// `services` this phone's build of the hardware runs is run from it: those
 /// are started again from there whenever they end.
-fn read_mounts(cfg: &DeviceConfig, services: &[Service]) -> Result<Vec<skyward_ui::app::MountRow>> {
+fn read_mounts(cfg: &DeviceConfig, services: &[Service], lang: Lang) -> Result<Vec<skyward_ui::app::MountRow>> {
     use skyward_ui::app::MountRow;
     if crate::standalone::enabled(cfg) {
-        let partitions = crate::standalone::partitions()?;
+        let raphael = cfg.device.codename == "raphael";
+        let partitions = crate::standalone::partitions(raphael)?;
         let holders = skyward_block::mount::holders()?;
         return partitions.iter().map(|part| {
-            let number = skyward_block::devnum(crate::standalone::device(part.name)?)?;
-            let points = skyward_block::mount::points_of(number)?;
-            let point = points.iter().find(|point| point.as_path() == Path::new(part.point)).or_else(|| points.first());
+            let device = crate::standalone::device(part.name)?;
+            let number = skyward_block::devnum(&device)?;
             let mut using = holders.get(&number).cloned().unwrap_or_default();
+            let preferred = Path::new(part.point);
+            let visible = skyward_block::mount::visible(preferred)?;
+            let legacy = if raphael && part.name == "system" {
+                match &visible {
+                    Some(shown) => crate::standalone::old_system_loop(shown)?.is_some(),
+                    None => crate::standalone::old_system_needed(&device)?,
+                }
+            } else { false };
+            let points = skyward_block::mount::points_of(number)?;
+            let mut point = points.iter().find(|point| point.as_path() == preferred).map(PathBuf::as_path)
+                .or_else(|| points.first().map(PathBuf::as_path));
+            if legacy && let Some(shown) = &visible {
+                point = Some(preferred);
+                using.extend(holders.get(&shown.device).into_iter().flatten().cloned());
+            }
             if let Some(point) = point {
-                let managed = point.as_path() == Path::new(part.point) && skyward_block::mount::visible(point)?
-                    .is_some_and(|mount| mount.device == number && mount.read_only && mount.root == Path::new("/"));
+                let managed = point == preferred && (legacy || visible.as_ref()
+                    .is_some_and(|shown| shown.device == number && shown.read_only && shown.root == Path::new("/")));
                 if part.pinned || !managed {
                     using.insert("recovery".into());
                 }
             }
+            let label = if legacy {
+                match lang {
+                    Lang::Hans => "/system_root (\u{65e7} MIUI\u{ff0c}\u{53ea}\u{8bfb})",
+                    Lang::Hant => "/system_root (\u{820a} MIUI\u{ff0c}\u{552f}\u{8b80})",
+                    _ => "/system_root (old MIUI, read-only)",
+                }.into()
+            } else {
+                point.unwrap_or(preferred).display().to_string()
+            };
             Ok(MountRow {
                 base: part.name.into(),
-                point: point.map_or_else(|| part.point.into(), |point| point.display().to_string()),
+                point: label,
                 mounted: point.is_some(),
                 holders: using.into_iter().collect(),
             })
@@ -1021,7 +1090,7 @@ fn read_mounts(cfg: &DeviceConfig, services: &[Service]) -> Result<Vec<skyward_u
 
 fn change_mount(cfg: &DeviceConfig, name: &str, mounting: bool) -> Result<()> {
     if crate::standalone::enabled(cfg) {
-        return crate::standalone::change(name, mounting);
+        return crate::standalone::change(cfg.device.codename == "raphael", name, mounting);
     }
     let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
     if mounting { skyward_vab::mount_one(slot, name).map(|_| ()) } else { skyward_vab::unmount_one(slot, name) }
@@ -1345,8 +1414,7 @@ impl<'a> Pages<'a> {
         let mut app = App::new(first, w, h, cfg.display.density as f32 / 160.0);
         app.set_screen_corners(cfg.display.corner_radius as f32);
         // The settings kept from the starts before are back before the first
-        // frame, and before file transfer starts with its switch and the time
-        // zone. The pages speak the language chosen then, or else the one the
+        // frame. The pages speak the language chosen then, or else the one the
         // system named with the work it asks for, or the one the installed
         // system is built to start in, or else the one they last spoke.
         let kept = settings::read()?;
@@ -1385,16 +1453,6 @@ impl<'a> Pages<'a> {
         let read_at = Instant::now();
         let fastboot = first == Screen::Fastboot;
         let port_at = Instant::now();
-        let mut transfer: Option<Transfer> = None;
-        if app.state.file_transfer {
-            match Transfer::start(cfg, &info, app.state.zone()) {
-                Ok(t) => transfer = Some(t),
-                Err(e) => {
-                    skyward_sys::kmsg(&format!("file transfer did not start: {e:#}"))?;
-                    app.file_transfer_failed(false, &skyward_ui::fmt::transfer_failed(app.state.lang, &format!("{e:#}")), monotonic_ms());
-                }
-            }
-        }
         if fastboot {
             if let Err(e) = skyward_sys::usb::switch("fastboot", USB_TIMEOUT) {
                 skyward_sys::kmsg(&format!("fastbootd has not taken the port: {e:#}"))?;
@@ -1471,7 +1529,7 @@ impl<'a> Pages<'a> {
             rested_at: None,
             fastboot,
             port_at,
-            transfer,
+            transfer: None,
             sideloading: false,
             misc: bcb::misc(),
             kept: request.work.lasts(),
@@ -1547,7 +1605,7 @@ impl<'a> Pages<'a> {
                     match needs {
                         Needs::Data | Needs::User(_) => {
                             self.app.asked_opening();
-                            self.decryptor = Some(Decryptor::start(decrypt::Job::Open)?);
+                            self.decryptor = Some(Decryptor::start(decrypt::Job::Open { allow_old_userdata: false })?);
                             self.pending = Some(wanted);
                         }
                         Needs::Nothing | Needs::Cache => self.installer = Some(install_asked(self.programs, &self.app, wanted)?),
@@ -1594,16 +1652,6 @@ impl<'a> Pages<'a> {
         // /metadata to fastbootd until the recovery's pages come up.
         if let (Some(worker), false, false) = (self.systems_worker.as_mut(), self.switch_asked, self.fastboot) {
             worker.send(systems::Task::Resume);
-        }
-        // The port came up with adb alone; at rest it offers file transfer
-        // beside it.
-        if self.transfer.is_some()
-            && !self.fastboot
-            && !self.sideloading
-            && let Err(e) = skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)
-        {
-            skyward_sys::kmsg(&format!("the port did not take file transfer: {e:#}"))?;
-            self.app.report(&format!("{e:#}"), monotonic_ms());
         }
         if let Some(slot) = self.info.slot {
             let standing = skyward_vab::standing(slot)?;
@@ -1774,8 +1822,11 @@ impl<'a> Pages<'a> {
             // A display turned off comes on again with a frame drawn for it.
             if self.app.take_dirty() || !self.surface.is_on() {
                 let t0 = Instant::now();
-                self.app.compose(&mut self.screen, &self.fonts, &self.info, &self.shown_clock, now);
-                self.surface.present(&self.screen)?;
+                {
+                    let _affinity = RenderAffinity::enter(&self.cfg.display.render_cpus);
+                    self.app.compose(&mut self.screen, &self.fonts, &self.info, &self.shown_clock, now);
+                    self.surface.present(&self.screen)?;
+                }
                 eprintln!("frame {:?} in {} ms", self.app.screen(), t0.elapsed().as_millis());
                 if let Some(path) = self.dump {
                     fs::write(path, &self.screen.data).with_context(|| format!("write {}", path.display()))?;
@@ -1824,7 +1875,10 @@ impl<'a> Pages<'a> {
     fn wait(&mut self, sleeper: &Sleeper, uevents: &uevent::Listener, now: u64, lit: bool, shown: bool) -> Result<()> {
         // A page at rest draws the rows it has yet to while nothing else
         // is to be done, a band at a time, looking for input between bands.
-        let ahead = lit && !shown && self.app.draw_ahead(&self.fonts, &self.info);
+        let ahead = lit && !shown && {
+            let _affinity = RenderAffinity::enter(&self.cfg.display.render_cpus);
+            self.app.draw_ahead(&self.fonts, &self.info)
+        };
         // A frame shown has waited for the one before it to reach the
         // panel, which keeps the loop to the panel's pace; otherwise the CPU
         // gets at least a millisecond.
@@ -1936,7 +1990,7 @@ impl<'a> Pages<'a> {
     /// The mount page shows the partitions as they are when it opens and
     /// after each change; why they cannot be read is the page's to say.
     fn mounts(&self) -> Result<Vec<skyward_ui::app::MountRow>, String> {
-        read_mounts(self.cfg, self.programs).map_err(|e| format!("{e:#}"))
+        read_mounts(self.cfg, self.programs, self.app.state.lang).map_err(|e| format!("{e:#}"))
     }
 }
 
@@ -2415,6 +2469,9 @@ impl Pages<'_> {
                     log_mounted(mounted)?;
                 }
                 self.closed = opening.closed;
+                if crate::standalone::enabled(self.cfg) && self.old_userdata_mapped()? {
+                    self.app.select_old_userdata_backup();
+                }
                 show_closed(&mut self.app, &self.closed)?;
                 follow_system_zone(&mut self.app, kept_time_zone()?.as_deref(), &self.info)?;
             }
@@ -2441,6 +2498,7 @@ impl Pages<'_> {
         // Screenshots taken while internal storage was closed go into
         // the gallery's once it opens.
         if self.app.state.place_open(Place::Storage)
+            && !self.old_userdata_mapped()?
             && let Err(e) = keep_held_screenshots()
         {
             let why = format!("{e:#}");
@@ -2485,6 +2543,10 @@ impl Pages<'_> {
     /// erasing or installing could take it away. File transfer that does
     /// not follow, or whose service ended, stops, and the page says why.
     fn offer_storage(&mut self, now: u64) -> Result<()> {
+        let on = self.app.state.file_transfer_on();
+        if on != self.transfer.is_some() {
+            self.file_transfer(on, now)?;
+        }
         let kept = match &mut self.transfer {
             Some(t) if !t.service.running() => Err(anyhow!("the file transfer service ended")),
             Some(t) => {
@@ -2637,7 +2699,9 @@ impl Pages<'_> {
             // under way, and takes nothing more until it is done.
             Effect::OpenData => {
                 ensure!(self.decryptor.is_none(), "the data partition is being opened already");
-                self.decryptor = Some(Decryptor::start(decrypt::Job::Open)?);
+                self.decryptor = Some(Decryptor::start(decrypt::Job::Open {
+                    allow_old_userdata: self.installer.is_none() && self.eraser.is_none() && self.part_worker.is_none() && !self.fastboot,
+                })?);
             }
             Effect::Unlock { user, code } => {
                 ensure!(self.decryptor.is_none(), "the data partition is being opened already");
@@ -2667,14 +2731,20 @@ impl Pages<'_> {
             }
             Effect::StopBackup => self.backuper.as_ref().context("there is no backup or restore to stop")?.stop(),
             Effect::ReadUpdate => {
-                let slot = self.info.slot.context("only an A/B phone has an update to merge")?;
-                // A merge followed tells where it stands itself.
-                if self.merger.is_none() {
-                    self.app.set_update(skyward_vab::standing(slot)?);
+                // The update page can also open on a single-slot phone.
+                if let Some(slot) = self.info.slot {
+                    // A merge in progress reports its own status.
+                    if self.merger.is_none() {
+                        let standing = skyward_vab::standing(slot).unwrap_or_else(|error| {
+                            let _ = skyward_sys::kmsg(&format!("read update status: {error:#}"));
+                            Standing::Unknown
+                        });
+                        self.app.set_update(standing);
+                    }
+                    // An update in the other slot starts with that slot,
+                    // which a system's updater may not have set yet.
+                    self.app.set_boot_slots(read_slots());
                 }
-                // An update in the other slot starts with that slot,
-                // which a system's updater may not have set yet.
-                self.app.set_boot_slots(read_slots());
             }
             Effect::Merge => {
                 ensure!(self.merger.is_none(), "the update is being merged already");
@@ -2770,7 +2840,6 @@ impl Pages<'_> {
                 self.app.set_mounts(self.mounts());
             }
             Effect::EnterRecovery => self.enter_recovery()?,
-            Effect::FileTransfer(on) => self.file_transfer(on, now)?,
         }
         Ok(Vec::new())
     }
@@ -2781,17 +2850,48 @@ impl Pages<'_> {
         self.systems_worker.as_mut().context("this phone holds no second system")
     }
 
+    fn old_userdata_mapped(&self) -> Result<bool> {
+        Ok(self.cfg.device.codename == "raphael"
+            && skyward_block::dm::status(skyward_crypto::data::OLD_USERDATA)?.is_some())
+    }
+
+    fn old_userdata_notice(&self) -> &'static str {
+        match self.app.state.lang {
+            Lang::Hans => "旧 data 已以只读方式打开。请先备份文件，再重启 Recovery。",
+            Lang::Hant => "舊 data 已以唯讀方式開啟。請先備份檔案，再重新啟動 Recovery。",
+            _ => "Old userdata is open read-only. Back up your files, then restart recovery.",
+        }
+    }
+
+    fn protect_old_userdata(&mut self, now: u64) -> Result<bool> {
+        if !self.old_userdata_mapped()? {
+            return Ok(false);
+        }
+        self.app.report(self.old_userdata_notice(), now);
+        Ok(true)
+    }
+
     /// Whether an install may start: none runs, and file transfer has let
     /// internal storage go, which the page is told otherwise.
     fn may_install(&mut self, now: u64) -> Result<bool> {
         ensure!(self.installer.is_none(), "an installer is running already");
+        if self.decryptor.is_some() {
+            self.app.report(self.app.state.lang.pick(DATA_OPENING), now);
+            return Ok(false);
+        }
+        if self.old_userdata_mapped()? {
+            let reason = self.old_userdata_notice().to_owned();
+            let outcome = skyward_install::Outcome::Failed(skyward_install::Failure::Unreadable(reason));
+            self.app.install(skyward_install::Event::Finished(outcome), now);
+            return Ok(false);
+        }
         withhold(&mut self.transfer, &mut self.app, now)
     }
 
     /// Erase all user data, as the page the system's request showed asks.
     fn reset_asked(&mut self, now: u64) -> Result<()> {
         ensure!(self.eraser.is_none(), "erasing is under way already");
-        if !withhold(&mut self.transfer, &mut self.app, now)? {
+        if self.protect_old_userdata(now)? || !withhold(&mut self.transfer, &mut self.app, now)? {
             return Ok(());
         }
         self.eraser = Some(factory_reset(&mut self.app, self.request.keep_memtag_mode, true, None)?);
@@ -2808,7 +2908,7 @@ impl Pages<'_> {
             self.app.report(self.app.state.lang.pick(DATA_OPENING), now);
             return Ok(());
         }
-        if !withhold(&mut self.transfer, &mut self.app, now)? {
+        if self.protect_old_userdata(now)? || !withhold(&mut self.transfer, &mut self.app, now)? {
             return Ok(());
         }
         self.erase_leaves = false;
@@ -2941,11 +3041,11 @@ impl Pages<'_> {
     /// cross, and file transfer lets internal storage go first.
     fn filesystem(&mut self, name: &str, action: FsAction, now: u64) -> Result<()> {
         ensure!(self.eraser.is_none() && self.part_worker.is_none(), "work on partitions is under way already");
-        if name == DATA_PARTITION && self.decryptor.is_some() {
+        if self.decryptor.is_some() {
             self.app.report(self.app.state.lang.pick(DATA_OPENING), now);
             return Ok(());
         }
-        if name == DATA_PARTITION && !withhold(&mut self.transfer, &mut self.app, now)? {
+        if self.protect_old_userdata(now)? || (name == DATA_PARTITION && !withhold(&mut self.transfer, &mut self.app, now)?) {
             return Ok(());
         }
         let part = fs_part(name)?;
@@ -3013,11 +3113,17 @@ impl Pages<'_> {
             self.app.report(self.app.state.lang.pick(INSTALL_UNFINISHED), now);
             return Ok(());
         }
-        if crate::standalone::enabled(self.cfg) {
-            self.app.stock_restore_unavailable(now);
+        let stock_only_a = crate::standalone::enabled(self.cfg);
+        if stock_only_a && self.old_userdata_mapped()? {
+            self.app.report(self.app.state.lang.among(
+                "旧 data 与 system 共用空间。请先备份到 USB OTG，再初始化新 userdata 后恢复。",
+                "舊 data 與 system 共用空間。請先備份到 USB OTG，再初始化新 userdata 後還原。",
+                "Old userdata overlaps system. Back up to USB OTG and initialize the new userdata before restoring.",
+            ), now);
             return Ok(());
         }
         let task = backup::RestoreTask {
+            stock_only_a,
             folder: backups_in(place).join(name),
             parts,
             device: self.cfg.device.codename.clone(),
@@ -3085,7 +3191,15 @@ impl Pages<'_> {
     fn file_transfer(&mut self, on: bool, now: u64) -> Result<()> {
         let rests = !self.fastboot && !self.sideloading;
         match (on, self.transfer.take()) {
-            (true, None) => match Transfer::start(self.cfg, &self.info, self.app.state.zone()) {
+            (true, None) => match Transfer::start(self.cfg, &self.info, self.app.state.zone()).and_then(|mut transfer| {
+                // Publish storage before USB enumerates so a new host session already sees it.
+                let offer = self.eraser.is_none() && self.installer.is_none();
+                if let Err(error) = transfer.offer(offer, self.app.state.lang) {
+                    let _ = transfer.stop(false);
+                    return Err(error);
+                }
+                Ok(transfer)
+            }) {
                 Ok(t) => {
                     self.transfer = Some(t);
                     if rests

@@ -105,7 +105,7 @@ fn raphael_key_services_are_discovered_without_aidl_or_boot_control() {
     assert_eq!(names(&steps), files.map(|name| name.rsplit('/').next().unwrap()));
     let programs = secure::programs(&steps);
     assert_eq!(programs[0].service.ready_property.as_deref(), Some("hwservicemanager.ready"));
-    assert_eq!(programs[1].service.ready_property, None);
+    assert_eq!(programs[1].service.ready_property.as_deref(), Some("vendor.sys.listeners.registered"));
     assert_eq!(programs[3].service.groups, ["system", "drmrpc"]);
     assert_eq!(programs.iter().filter_map(|p| p.service.ready_hardware_service.as_deref()).collect::<Vec<_>>(), hardware);
     phone.services.pop();

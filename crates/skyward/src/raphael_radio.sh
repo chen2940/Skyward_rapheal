@@ -1,0 +1,181 @@
+# Runs in a private mount namespace. The stock services get volatile data,
+# private binder devices, and loop copies of the modem's writable storage.
+set -eu
+export PATH=/system/bin:/vendor/bin
+umask 077
+ready=$1
+owned_module=$2
+shift 2
+base=$(mktemp -d /tmp/skyward-raphael-radio.XXXXXX)
+# The stock services can drop privileges and still need to traverse /dev aliases.
+chmod 0711 "$base"
+children=''
+loops=''
+old_system_node=''
+old_system_mounted=0
+cleanup() {
+    rm -f "$ready"
+    # Remove the module while its modem service is still running. Otherwise
+    # the ICNSS recovery path retains stale interfaces for the next enable.
+    if [ "$owned_module" = 1 ] && [ -d /sys/module/wlan ]; then
+        timeout 2 rmmod wlan || echo 'Could not unload the Raphael WLAN module'
+    fi
+    for child in $children; do kill -KILL "$child" 2>/dev/null || :; done
+    if [ "$old_system_mounted" = 1 ]; then umount -l "$base/old-system" || :; fi
+    if [ -n "$old_system_node" ]; then losetup -d "$old_system_node" || :; fi
+    for loop in $loops; do losetup -d "$loop" || :; done
+    wait || :
+    umount -l "$base/binder" 2>/dev/null || :
+    umount -l "$base/dev" 2>/dev/null || :
+    rm -rf "$base/rmt-dev"
+    rmdir "$base/old-system" 2>/dev/null || :
+    rmdir "$base/binder" "$base/dev" "$base" 2>/dev/null || :
+}
+trap cleanup EXIT
+trap 'trap - EXIT; trap "" TERM HUP INT; cleanup; exit 1' TERM HUP INT
+mkdir "$base/dev" "$base/binder"
+mount --bind /dev "$base/dev"
+mount -t tmpfs -o mode=0755 tmpfs /dev
+for node in "$base/dev"/*; do
+    name=${node##*/}
+    case "$name" in
+        binder|hwbinder|vndbinder) ;;
+        block|__properties__|socket) mkdir "/dev/$name"; mount --bind "$node" "/dev/$name" ;;
+        *) ln -s "$node" "/dev/$name" ;;
+    esac
+done
+mount -t binder binder "$base/binder"
+for node in binder hwbinder vndbinder; do
+    test -c "$base/binder/$node"
+    ln -s "$base/binder/$node" "/dev/$node"
+done
+
+system=/system_root/system
+has_radio_runtime() {
+    [ -x "$system/bin/servicemanager" ] && [ -x "$system/bin/hwservicemanager" ] &&
+    [ -x "$system/apex/com.android.runtime/bin/linker64" ] &&
+    [ -d "$system/apex/com.android.vndk.current/lib64" ] && [ -d "$system/etc" ] && [ -d "$system/lib64" ]
+}
+property_from() {
+    awk -F= -v name="$1" '$1 == name { print $2; exit }' "$2"
+}
+if ! awk '$2 == "/system_root" { found=1 } END { exit !found }' /proc/mounts; then
+    mkdir -p /system_root
+    mount -t ext4 -o ro,noload,nosuid,nodev /dev/block/bootdevice/by-name/system /system_root || :
+fi
+if ! has_radio_runtime; then
+    if [ "$#" != 3 ]; then
+        echo 'The system partition has no Raphael WLAN runtime' >&2
+        exit 1
+    fi
+    mkdir "$base/old-system"
+    old_system_node=$(losetup -r -s -f -o "$2" -S "$3" "$1")
+    mount -t ext4 -o ro,noload,nosuid,nodev "$old_system_node" "$base/old-system"
+    old_system_mounted=1
+    system="$base/old-system/system"
+    has_radio_runtime || { echo 'The old MIUI system has no Raphael WLAN runtime' >&2; exit 1; }
+    vendor_build=$(property_from ro.vendor.build.fingerprint /vendor/build.prop)
+    case "$vendor_build" in
+        Xiaomi/raphael/raphael:11/*) ;;
+        *) echo 'The old WLAN runtime requires its MIUI Android 11 vendor' >&2; exit 1 ;;
+    esac
+    test "$(property_from ro.system.build.fingerprint "$system/build.prop")" = "$vendor_build" || {
+        echo 'The old WLAN runtime and current vendor builds differ' >&2; exit 1;
+    }
+    echo 'Raphael WLAN runtime: old MIUI system in vendor (read-only)'
+fi
+mount -t tmpfs -o mode=0755 tmpfs /apex
+mkdir /apex/com.android.runtime /apex/com.android.vndk.v30
+mount --bind "$system/apex/com.android.runtime" /apex/com.android.runtime
+mount --bind "$system/apex/com.android.vndk.current" /apex/com.android.vndk.v30
+mount --bind "$system/lib64" /system/lib64
+mount --bind "$system/etc" /system/etc
+if [ "$#" = 3 ] && [ ! -s /system/etc/selinux/plat_hwservice_contexts ]; then
+    mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs /system/etc/selinux
+    printf '%s\n' \
+        'android.hidl.base::IBase u:object_r:hidl_base_hwservice:s0' \
+        'android.hidl.manager::IServiceManager u:object_r:hidl_manager_hwservice:s0' \
+        'android.hidl.token::ITokenManager u:object_r:hidl_token_hwservice:s0' \
+        > /system/etc/selinux/plat_hwservice_contexts
+    chmod 0644 /system/etc/selinux/plat_hwservice_contexts
+fi
+linker=/apex/com.android.runtime/bin/linker64
+system_lib=/apex/com.android.runtime/lib64/bionic:/system/lib64:/system/lib64/bootstrap
+vendor_lib=/vendor/lib64:/apex/com.android.vndk.v30/lib64:$system_lib
+
+mount -t tmpfs -o mode=0755,size=32m,nosuid,nodev,noexec tmpfs /data
+mkdir -p /mnt/vendor/persist /data/vendor/wifi/wlan_logs /data/vendor/pddump /data/vendor/tombstones/rfs/modem
+mount -t ext4 -o ro,noload,nosuid,nodev,noexec /dev/block/bootdevice/by-name/persist /mnt/vendor/persist
+test -r /vendor/rfs/msm/mpss/readonly/firmware/image/wlanmdsp.mbn
+start() {
+    lib=$1
+    program=$2
+    shift 2
+    LD_LIBRARY_PATH="$lib" "$linker" "$program" "$@" &
+    children="$children $!"
+}
+start "$system_lib" "$system/bin/servicemanager"
+start "$system_lib" "$system/bin/hwservicemanager"
+start "$vendor_lib" /vendor/bin/vndservicemanager /dev/vndbinder
+start "$vendor_lib" /vendor/bin/qrtr-ns -f
+sleep 1
+start "$vendor_lib" /vendor/bin/pd-mapper
+start "$vendor_lib" /vendor/bin/tftp_server
+sleep 1
+
+mkdir -p "$base/rmt-dev/bootdevice/by-name"
+ln -s bootdevice/by-name "$base/rmt-dev/by-name"
+for name in modemst1 modemst2 fsg fsc; do
+    source=/dev/block/bootdevice/by-name/$name
+    test -b "$source"
+    size=$(blockdev --getsize64 "$source")
+    test "$size" -gt 0 && test "$size" -le 8388608
+    copy=/data/$name
+    dd if="$source" of="$copy" bs=64k status=none
+    loop=$(losetup -s -f "$copy")
+    loops="$loops $loop"
+    rm "$copy"
+    set -- $(stat -c '%t %T' "$loop")
+    mknod "$base/rmt-dev/bootdevice/by-name/$name" b "$((0x$1))" "$((0x$2))"
+done
+# Hide real block devices from rmt_storage, even though its inputs are RAM copies.
+LD_LIBRARY_PATH="$vendor_lib" /system/bin/unshare -m /system/bin/sh -c '
+    mount --bind "$1" /dev/block && shift && exec "$@"
+' rmt "$base/rmt-dev" "$linker" /vendor/bin/rmt_storage &
+children="$children $!"
+sleep 1
+# Stock ipa_fws.rc starts IPA before the modem. ICNSS can report FW ready
+# without IPA, but the factory WLAN module fails its probe in that state.
+test -c /dev/ipa
+printf 1 > /dev/ipa
+start "$vendor_lib" /vendor/bin/pm-service
+sleep 1
+start "$vendor_lib" /vendor/bin/pm-proxy
+start "$vendor_lib" /vendor/bin/cnss-daemon -n -l
+
+check_children() {
+    for child in $children; do
+        if ! kill -0 "$child" 2>/dev/null; then
+            echo "Stock radio service (PID $child) exited"
+            return 1
+        fi
+    done
+}
+
+remaining=25
+while [ "$remaining" -gt 0 ]; do
+    check_children
+    services=$(LD_LIBRARY_PATH="$vendor_lib" "$linker" /vendor/bin/qrtr-lookup)
+    if printf '%s\n' "$services" | awk '$1 == 69 { found=1 } END { exit !found }' && [ -d /sys/class/net/wlan0 ]; then
+        touch "$ready"
+        break
+    fi
+    remaining=$((remaining - 1))
+    sleep 1
+done
+test -f "$ready" || { echo 'WLFW did not publish service 69 and wlan0'; exit 1; }
+while :; do
+    check_children
+    sleep 1 &
+    wait $!
+done

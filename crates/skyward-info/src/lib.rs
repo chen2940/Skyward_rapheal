@@ -175,7 +175,8 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
         storage: storage()?,
         battery,
         slot: skyward_vab::current_slot()?,
-        snapshot: skyward_vab::snapshot_state()?,
+        // Only A/B devices track update snapshots for the home page.
+        snapshot: if cfg.device.ab { skyward_vab::snapshot_state()? } else { SnapshotState::None },
         boot: Boot { unlocked, verified: skyward_block::boot_param("androidboot.verifiedbootstate")? },
     })
 }

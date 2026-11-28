@@ -210,7 +210,7 @@ impl Default for State {
             now: 0,
             vibrate: true,
             vibration: SLIDER_START,
-            file_transfer: true,
+            file_transfer: false,
             reboot: 0,
             wipe: [false; WIPES.len()],
             cache_partition: false,
@@ -313,6 +313,11 @@ impl State {
             Screen::Choose(Place::UsbDrive) => &mut self.drive,
             other => unreachable!("{other:?} lists no folder"),
         }
+    }
+
+    /// File transfer can run only while the owner's internal storage is open.
+    pub fn file_transfer_on(&self) -> bool {
+        self.data.storage_open() && self.file_transfer
     }
 
     /// Whether the files of `place` can be read: internal storage once it

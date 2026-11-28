@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 /// given among the device-mapper's devices.
 pub const MOUNT: &str = "/data";
 pub const MAPPED: &str = "userdata";
+pub const OLD_USERDATA: &str = "skyward-raphael-old-data";
 
 /// Where the phone keeps the files its users share between apps, a folder
 /// for each user, and where the recovery shows the owner's, the way the
@@ -59,7 +60,7 @@ fn table() -> Result<Vec<Entry>> {
     let entries = skyward_block::fstab::read(MOUNT)?;
     anyhow::ensure!(!entries.is_empty(), "the phone's own table says nothing about {MOUNT}");
     anyhow::ensure!(
-        !entries.iter().any(|entry| entry.extra("fileencryption") == Some("ice") && entry.extras.iter().any(|flag| flag == "wrappedkey")),
+        !encryption::legacy_qti_ice(&entries),
         "legacy Qualcomm ICE file encryption with wrapped keys is not supported by Skyward"
     );
     Ok(entries)
@@ -165,7 +166,7 @@ pub fn reach_unmounted(keys: Option<&KeyMint>) -> Result<Reached> {
 }
 
 /// Show the owner's shared storage at /sdcard; shown already, it stays.
-fn show_owner_storage() -> Result<()> {
+pub(crate) fn show_owner_storage() -> Result<()> {
     let at = Path::new(SDCARD);
     if mount::is_mount_point(at)? {
         return Ok(());
@@ -181,8 +182,10 @@ pub fn close() -> Result<()> {
             mount::umount(Path::new(at))?;
         }
     }
-    if dm::status(MAPPED)?.is_some() {
-        dm::remove(MAPPED)?;
+    for mapping in [MAPPED, OLD_USERDATA] {
+        if dm::status(mapping)?.is_some() {
+            dm::remove(mapping)?;
+        }
     }
     Ok(())
 }
@@ -357,7 +360,11 @@ const PROTECTORS: &str = "/data/system_de";
 /// credential opens is the phone's own business, and it writes that down,
 /// so this reads it rather than guess.
 fn protector(user: u32) -> Result<crate::user::Protector> {
-    let dir = blobs(user);
+    protector_at(Path::new(MOUNT), user)
+}
+
+pub(crate) fn protector_at(at: &Path, user: u32) -> Result<crate::user::Protector> {
+    let dir = at.join("system_de").join(user.to_string()).join(BLOBS);
     let mut ids = Vec::new();
     for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
         let path = entry.with_context(|| format!("read {}", dir.display()))?.path();
@@ -367,7 +374,7 @@ fn protector(user: u32) -> Result<crate::user::Protector> {
             ids.push(id.to_string());
         }
     }
-    let id = match crate::locksettings::current_protector(Path::new(crate::locksettings::DATABASE), user)? {
+    let id = match crate::locksettings::current_protector(&at.join("system/locksettings.db"), user)? {
         Some(recorded) => {
             anyhow::ensure!(
                 ids.contains(&recorded),
@@ -419,7 +426,7 @@ fn protector(user: u32) -> Result<crate::user::Protector> {
 /// keeping it apart from the enrolments made before phones kept
 /// credentials this way; the secret behind it is enrolled under the
 /// number itself.
-const TYPED_SLOT: u32 = 100_000;
+pub(crate) const TYPED_SLOT: u32 = 100_000;
 
 /// What the phone calls the enrolment of a user's own secret, among the
 /// blobs it keeps for that user.

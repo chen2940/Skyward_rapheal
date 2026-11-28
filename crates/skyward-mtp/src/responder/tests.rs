@@ -24,7 +24,7 @@ fn device() -> Device {
 }
 
 fn storage(top: &Path) -> Storage {
-    Storage { top: top.to_path_buf(), description: "内部共享存储空间".into() }
+    Storage { top: top.to_path_buf(), description: "内部共享存储空间".into(), read_only: false }
 }
 
 fn cmd(code: u16, params: &[u32]) -> Command {
@@ -167,6 +167,29 @@ fn a_session_opens_once_and_the_storage_needs_one() {
     assert_eq!(r.answer(&cmd(op::GET_STORAGE_INFO, &[0x0002_0001]), None).code, response::INVALID_STORAGE_ID);
     assert_eq!(r.answer(&cmd(op::CLOSE_SESSION, &[]), None).code, response::OK);
     assert_eq!(r.answer(&cmd(op::CLOSE_SESSION, &[]), None).code, response::SESSION_NOT_OPEN);
+    fs::remove_dir_all(&at).unwrap();
+}
+
+#[test]
+fn read_only_storage_allows_downloads_and_refuses_object_changes() {
+    let at = scratch("read-only");
+    fs::write(at.join("a.txt"), b"a").unwrap();
+    let mut r = Responder::new(device(), TimeZone::UTC, Arc::default());
+    r.offer(Some(Storage { read_only: true, ..storage(&at) })).unwrap();
+    assert_eq!(r.answer(&cmd(op::OPEN_SESSION, &[7]), None).code, response::OK);
+    let bytes = dataset(r.answer(&cmd(op::GET_STORAGE_INFO, &[STORAGE_ID]), None));
+    let mut rd = Reader::new(&bytes);
+    assert_eq!((rd.u16(), rd.u16(), rd.u16()), (Some(storage::FIXED_RAM), Some(storage::HIERARCHICAL), Some(storage::READ_ONLY)));
+    let handle = find(&mut r, 0xFFFF_FFFF, "a.txt");
+    assert_eq!(r.answer(&cmd(op::GET_OBJECT, &[handle]), None).code, response::OK);
+    for code in [op::SEND_OBJECT_INFO, op::SET_OBJECT_PROP_VALUE, op::DELETE_OBJECT, op::MOVE_OBJECT,
+        op::COPY_OBJECT, op::BEGIN_EDIT_OBJECT, op::TRUNCATE_OBJECT, op::END_EDIT_OBJECT] {
+        assert_eq!(r.answer(&cmd(code, &[handle]), None).code, response::STORE_READ_ONLY);
+    }
+    for code in [op::SEND_OBJECT, op::SEND_PARTIAL_OBJECT] {
+        assert!(matches!(r.incoming(&cmd(code, &[handle])), Incoming::Refused(reply) if reply.code == response::STORE_READ_ONLY));
+    }
+    assert_eq!(fs::read(at.join("a.txt")).unwrap(), b"a");
     fs::remove_dir_all(&at).unwrap();
 }
 

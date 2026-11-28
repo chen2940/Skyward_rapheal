@@ -28,6 +28,18 @@ pub struct BackupEntry {
     pub held: Result<Held, String>,
 }
 
+impl BackupEntry {
+    /// Only-A backups can restore files from USB after userdata is initialized.
+    pub(crate) fn restorable_parts(&self, stock: bool) -> [bool; 5] {
+        let Ok(held) = &self.held else { return [false; 5] };
+        match (stock, held.slot) {
+            (true, None) if self.place == Place::UsbDrive => [false, false, held.parts[DATA_PART], held.parts[MEDIA_PART], false],
+            (false, Some(_)) => held.parts,
+            _ => [false; 5],
+        }
+    }
+}
+
 /// What a backup holds, and where it was made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held {
@@ -120,8 +132,10 @@ impl App {
         self.refresh();
     }
 
-    pub fn stock_restore_unavailable(&mut self, now: u64) {
-        self.report(self.state.lang.pick(texts::restore::STOCK_NOTE), now);
+    /// The old userdata shares space with the expanded system partition.
+    pub fn select_old_userdata_backup(&mut self) {
+        self.state.backup = [false, false, true, true, false];
+        self.refresh();
     }
 
     /// What was found in the places looked in for backups: the newest
@@ -300,6 +314,23 @@ mod tests {
         assert!(swipe(&mut app, &f, &i, Confirm::Restore).is_empty(), "nothing ticked, nothing restored");
         assert_eq!(app.key(Key::Back, 0), vec![Effect::FindBackups { storage: false, usb: false }], "back on the list, it is looked for again");
         assert_eq!((app.screen(), app.state.restore.clone()), (Screen::Restore, None));
+    }
+
+    #[test]
+    fn an_only_a_backup_restores_only_its_files_from_usb_after_decryption() {
+        let (f, i) = (fonts(), info());
+        let mut app = opened(Screen::Restore, &f, &i);
+        app.enable_stock_backup();
+        app.set_usb_drive(Some(UsbDrive::Shown));
+        let mut entry = found(Place::UsbDrive, 1_792_348_260, [true; 5]);
+        entry.held.as_mut().unwrap().slot = None;
+        app.set_backups(vec![entry]);
+        tap(&mut app, &f, &i, Action::OpenBackup(0));
+        assert!(swipe(&mut app, &f, &i, Confirm::Restore).is_empty());
+        app.data_waiting(None);
+        assert!(matches!(&swipe(&mut app, &f, &i, Confirm::Restore)[..], [Effect::Restore {
+            place: Place::UsbDrive, parts: [false, false, true, true, false], ..
+        }]));
     }
 
     #[test]

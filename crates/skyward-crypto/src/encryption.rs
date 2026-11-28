@@ -62,6 +62,10 @@ pub fn files(entries: &[Entry]) -> bool {
     entries.iter().any(|e| e.extra("fileencryption").is_some())
 }
 
+pub fn legacy_qti_ice(entries: &[Entry]) -> bool {
+    entries.iter().any(|entry| entry.extra("fileencryption") == Some("ice") && entry.extras.iter().any(|flag| flag == "wrappedkey"))
+}
+
 /// Whether the system makes the partition an entry names afresh as it
 /// starts, once the partition has been emptied: the phone's table has to
 /// call it formattable, and where the table has it encrypted whole, to say
@@ -103,6 +107,13 @@ mod tests {
             options: vec!["noatime".into(), "inlinecrypt".into()],
             extras: extras.split(',').map(str::to_string).collect(),
         }
+    }
+
+    #[test]
+    fn distinguishes_legacy_qti_ice_from_modern_wrapped_keys() {
+        assert!(legacy_qti_ice(&[entry("latemount,fileencryption=ice,wrappedkey")]));
+        assert!(!legacy_qti_ice(&[entry("fileencryption=ice")]));
+        assert!(!legacy_qti_ice(&[entry("fileencryption=aes-256-xts:aes-256-cts:v2+wrappedkey_v0")]));
     }
 
     #[test]

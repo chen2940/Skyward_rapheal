@@ -59,6 +59,7 @@ impl App {
                 self.state.follow_system_zone.toggle();
                 self.refresh();
             }
+            Action::Toggle(Switch::FileTransfer) if !self.state.data.storage_open() => {}
             Action::Toggle(switch) => {
                 let on = match switch {
                     Switch::Vibrate => &mut self.state.vibrate,
@@ -71,11 +72,7 @@ impl App {
                     Switch::Wlan | Switch::SystemTimeZone => unreachable!("the switch is turned above"),
                 };
                 *on = !*on;
-                let now_on = *on;
                 self.refresh();
-                if switch == Switch::FileTransfer {
-                    return vec![Effect::FileTransfer(now_on)];
-                }
             }
             Action::MountToggle(i) => {
                 if self.state.mount_failure.take().is_some() {
@@ -271,7 +268,7 @@ impl App {
             // All a backup holds is ticked to restore at first.
             Action::OpenBackup(i) => {
                 let entry = self.state.backups[i].clone();
-                let parts = entry.held.as_ref().map_or([false; 5], |h| h.parts);
+                let parts = entry.restorable_parts(self.state.stock_backup);
                 self.state.restore = Some((entry, parts));
                 self.state.asking_delete = false;
                 self.open(Screen::RestoreBackup);
@@ -771,7 +768,8 @@ impl App {
                 // back into a data partition that is open: one erased is
                 // made again by the system, as it next starts.
                 let files = parts[DATA_PART] || parts[MEDIA_PART];
-                if self.state.stock_backup || entry.held.as_ref().is_ok_and(|held| held.slot.is_none()) {
+                let allowed = entry.restorable_parts(self.state.stock_backup);
+                if !allowed.contains(&true) || parts.iter().zip(allowed).any(|(&chosen, allowed)| chosen && !allowed) {
                     self.say(l.pick(texts::restore::STOCK_NOTE), now);
                 } else if !parts.contains(&true) {
                     self.say(l.pick(texts::toast::CHOOSE_RESTORE), now);

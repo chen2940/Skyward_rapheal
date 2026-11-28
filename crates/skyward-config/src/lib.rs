@@ -119,6 +119,9 @@ pub struct Wlan {
     /// where the loader looks in a recovery.
     #[serde(default)]
     pub firmware: Vec<Firmware>,
+    /// Boot the Qualcomm modem and IPA used by the legacy Raphael WLAN driver.
+    #[serde(default)]
+    pub raphael_radio: bool,
     /// The network interface the driver makes.
     pub interface: String,
     /// The phone's own wpa_supplicant.
@@ -311,6 +314,9 @@ pub struct Display {
     /// Use blocking DRM commits and the preferred panel mode.
     #[serde(default)]
     pub synchronous_kms: bool,
+    /// CPUs preferred while composing and presenting frames. Empty uses the scheduler's default.
+    #[serde(default)]
+    pub render_cpus: Vec<usize>,
     /// Optional variable UI font stored in a standalone boot partition.
     #[serde(default)]
     pub boot_font: Option<BootFont>,
@@ -632,6 +638,11 @@ impl DeviceConfig {
             );
         }
         if let Some(wlan) = &cfg.wlan {
+            if wlan.raphael_radio {
+                ensure!(cfg.device.codename == "raphael" && !cfg.device.ab && cfg.standalone_vendor
+                    && cfg.firmware.as_ref().is_some_and(|firmware| firmware.partition == "modem"),
+                    "[wlan] raphael_radio requires the standalone Raphael vendor and modem firmware");
+            }
             ensure!(wlan.probe.starts_with("http://"), "[wlan] probe: {} is not a plain HTTP address", wlan.probe);
             for file in &wlan.firmware {
                 let name = Path::new(&file.name);
@@ -958,6 +969,16 @@ mod tests {
             let text = format!("[device]\ncodename = \"x\"\n[wipe]\nlogs = [\"{bad}\"]\n");
             assert!(DeviceConfig::parse(&text).is_err(), "{bad} is refused");
         }
+    }
+
+    #[test]
+    fn raphael_sends_the_stock_enable_command_after_loading_wlan() {
+        let cfg = DeviceConfig::parse(include_str!("../../../devices/local/raphael.toml")).unwrap();
+        let wlan = cfg.wlan.unwrap();
+        assert_eq!(cfg.modules.sources, ["vendor"]);
+        assert_eq!(wlan.modules, ["qca_cld3_wlan"]);
+        assert!(wlan.raphael_radio);
+        assert_eq!(wlan.writes, [Write { path: "/dev/wlan".into(), value: "ON\0".into() }]);
     }
 
     #[test]
