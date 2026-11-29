@@ -1,13 +1,26 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+dynamic=false
+if [[ ${1:-} == --dynamic ]]; then
+    dynamic=true
+    shift
+fi
 if (( $# < 1 || $# > 2 )); then
-    echo "Usage: bash $0 STOCK_RECOVERY_IMG [NEW_OUTPUT_DIR]" >&2
+    echo "Usage: bash $0 [--dynamic] RECOVERY_BASE_IMG [NEW_OUTPUT_DIR]" >&2
     exit 2
 fi
 stock=$(realpath "$1")
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
-out=$(realpath -m "${2:-$root/target/raphael-V12.5.6.0.RFKCNXM-split}")
+profile=devices/local/raphael.toml
+default_out=raphael-V12.5.6.0.RFKCNXM-split
+base_hash=4f75a633c527229d5b71603429880a595bbdb1b90ebb2eb5f94f834dd0a2a90d
+if $dynamic; then
+    profile=devices/local/raphael-dynamic.toml
+    default_out=raphael-dynamic
+    base_hash=4161f9f59b510d5dac34d1e21138e9f904aab0f9ad4b86664ff908ec8e84b8bf
+fi
+out=$(realpath -m "${2:-$root/target/$default_out}")
 if [[ -e "$out" ]]; then
     echo "Output directory already exists: $out" >&2
     exit 1
@@ -15,8 +28,7 @@ fi
 stock_boot="$(dirname -- "$stock")/boot.img"
 build_dir=$(realpath -m "${CARGO_TARGET_DIR:-$root/target}")
 export CARGO_TARGET_DIR="$build_dir"
-stock_hash=4f75a633c527229d5b71603429880a595bbdb1b90ebb2eb5f94f834dd0a2a90d
-printf '%s  %s\n' "$stock_hash" "$stock" | sha256sum -c -
+printf '%s  %s\n' "$base_hash" "$stock" | sha256sum -c -
 
 cd -- "$root"
 font_dir="$build_dir/raphael-font"
@@ -53,20 +65,29 @@ clean_stage() {
     fi
 }
 trap clean_stage EXIT
-python3 scripts/pack-raphael-boot.py "$stock_boot" resources/fonts/MiSansVF.ttf \
-    devices/local/raphael.toml "$stage/boot.img" "$stage/device.toml"
-wlan_dir="$build_dir/raphael-wlan"
-bash scripts/build-raphael-wlan.sh "$wlan_dir"
+pack_options=()
+images=(recovery.img)
+if ! $dynamic; then
+    python3 scripts/pack-raphael-boot.py "$stock_boot" resources/fonts/MiSansVF.ttf \
+        "$profile" "$stage/boot.img" "$stage/device.toml"
+    profile="$stage/device.toml"
+    wlan_dir="$build_dir/raphael-wlan"
+    bash scripts/build-raphael-wlan.sh "$wlan_dir"
+    pack_options+=(--ramdisk-lzma --keep-boot-build-properties
+        --wlan-supplicant "$wlan_dir/wpa_supplicant" "$wlan_dir/licenses.txt")
+    images=(boot.img recovery.img)
+fi
 cargo build --locked --release -p skyward-pack
 cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward
 "$build_dir/release/skyward-pack" recovery \
     --stock "$stock" --binary "$build_dir/aarch64-linux-android/release/skyward" \
-    --config "$stage/device.toml" --font "$font" --ramdisk-lzma --keep-boot-build-properties \
-    --wlan-supplicant "$wlan_dir/wpa_supplicant" "$wlan_dir/licenses.txt" \
+    --config "$profile" --font "$font" "${pack_options[@]}" \
     --mono resources/fonts/KirkMono-Regular.ttf \
     --mono-license resources/fonts/KirkMono-OFL.txt --out "$stage/recovery.img"
-rm -- "$stage/device.toml"
-(cd -- "$stage" && sha256sum boot.img recovery.img > SHA256SUMS)
+if ! $dynamic; then
+    rm -- "$stage/device.toml"
+fi
+(cd -- "$stage" && sha256sum "${images[@]}" > SHA256SUMS)
 mv -nT -- "$stage" "$out"
 if [[ -d "$stage" ]]; then
     echo "Output directory already exists: $out" >&2

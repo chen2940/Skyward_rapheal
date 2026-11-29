@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 mod avb;
 mod described;
 
+const RAPHAEL_RETROFIT_BASE: &str = "4161f9f59b510d5dac34d1e21138e9f904aab0f9ad4b86664ff908ec8e84b8bf";
+
 use skyward_bootimg::{BootImage, Ramdisk};
 
 /// Builds Skyward recovery images from a device's own stock images.
@@ -156,13 +158,17 @@ fn main() -> Result<()> {
             };
             let mut img = BootImage::read_recovery(&stock)?;
             let mut rd = Ramdisk::decode(&img.ramdisk)?;
-            // A stock recovery ramdisk has no third-party tree; refuse to build
-            // on top of another custom recovery.
-            if let Some(e) = rd.entries.iter().find(|e| e.name == "FFiles" || e.name.starts_with("twres")) {
+            let cfg = skyward_config::DeviceConfig::load(&config)?;
+            if cfg.raphael_retrofit {
+                ensure!(img.header_version() == 1 && size == 64 * 1024 * 1024
+                    && hex::encode(Sha256::digest(std::fs::read(&stock)?)) == RAPHAEL_RETROFIT_BASE,
+                    "Raphael retrofit requires the 64 MiB Helium Studio twrp_d_3 recovery base");
+                rd.entries.retain(|e| e.name != "twres" && !e.name.starts_with("twres/"));
+            } else if let Some(e) = rd.entries.iter().find(|e| e.name == "FFiles" || e.name.starts_with("twres")) {
                 anyhow::bail!("{} holds {}, which is not a stock recovery", stock.display(), e.name);
             }
             let read = |p: &PathBuf| std::fs::read(p).with_context(|| format!("read {}", p.display()));
-            let device = skyward_config::DeviceConfig::load(&config)?.device;
+            let device = cfg.device;
             ensure!(!device.ab || system_init.is_some(), "--system-init is required for an A/B recovery");
             if img.header_version() == 1 {
                 ensure!(!device.ab, "v1 recovery packing requires a non-A/B device profile");
@@ -175,8 +181,10 @@ fn main() -> Result<()> {
             // among its programs, and its unzip there too, a link to ziptool
             // until it points here; the recovery binary is each of them.
             let (_, recovery) = paths::RECOVERY.rsplit_once('/').expect("the recovery binary is in a folder");
-            for command in paths::COMMANDS {
-                rd.link(command, recovery)?;
+            if !cfg.raphael_retrofit {
+                for command in paths::COMMANDS {
+                    rd.link(command, recovery)?;
+                }
             }
             if let Some(system_init) = system_init {
                 rd.add(paths::SYSTEM_INIT, 0o755, read(&system_init)?)?;

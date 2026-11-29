@@ -43,6 +43,8 @@ mod services;
 mod settings;
 #[cfg(any(target_os = "android", test))]
 mod standalone;
+#[cfg(any(target_os = "android", test))]
+mod retrofit;
 #[cfg(target_os = "android")]
 mod systems;
 #[cfg(target_os = "android")]
@@ -795,11 +797,17 @@ fn recovery() -> Result<()> {
         skyward_sys::set_prop("sys.usb.config", "adb")?;
         let misc = bcb::misc();
         let message = bcb::read(&misc)?;
-        let request = message.request();
+        let mut request = message.request();
         if !request.work.lasts() {
             bcb::clear(&misc)?;
         }
         let cfg = DeviceConfig::load(Path::new("/").join(ramdisk::CONFIG))?;
+        if cfg.raphael_retrofit && matches!(request.work, bcb::Work::Update(_) | bcb::Work::Sideload { .. }
+            | bcb::Work::Rescue | bcb::Work::WipeAb { .. } | bcb::Work::UnshareBlocks)
+        {
+            request.work = bcb::Work::Unsupported("Raphael retrofit: use the ROM's recovery for package installation".into());
+            bcb::clear(&misc)?;
+        }
         skyward_sys::kmsg(&format!(
             "{} {} recovery up, misc command {:?} args {:?}, asking for {:?}",
             cfg.device.codename,
@@ -855,6 +863,10 @@ fn recovery() -> Result<()> {
             let mut programs = cfg.services.clone();
             if cfg.device.ab && !matches!(request.work, bcb::Work::Fastboot | bcb::Work::WipeAb { .. } | bcb::Work::UnshareBlocks) {
                 programs.extend(prepare(&cfg, booted_slot()?)?);
+            } else if cfg.raphael_retrofit && !matches!(request.work, bcb::Work::Fastboot) {
+                if let Err(e) = prepare_raphael_retrofit(&cfg) {
+                    skyward_sys::kmsg(&format!("Raphael retrofit vendor not prepared: {e:#}"))?;
+                }
             } else if !cfg.device.ab && cfg.standalone_vendor {
                 if let Err(e) = prepare_standalone_vendor(&cfg) {
                     skyward_sys::kmsg(&format!("standalone vendor not prepared: {e:#}"))?;
@@ -887,6 +899,15 @@ fn recovery() -> Result<()> {
     run().inspect_err(|e| {
         let _ = skyward_sys::kmsg(&format!("recovery failed: {e:#}"));
     })
+}
+
+#[cfg(target_os = "android")]
+fn prepare_raphael_retrofit(cfg: &DeviceConfig) -> Result<()> {
+    retrofit::prepare_vendor()?;
+    if let Some(firmware) = &cfg.firmware {
+        mount_firmware(&firmware.partition)?;
+    }
+    Ok(())
 }
 
 /// Expose the stock fstab and radio firmware without mapping super.

@@ -1013,6 +1013,9 @@ fn read_folder(path: &Path) -> Result<Vec<FileRow>> {
 /// are started again from there whenever they end.
 fn read_mounts(cfg: &DeviceConfig, services: &[Service], lang: Lang) -> Result<Vec<skyward_ui::app::MountRow>> {
     use skyward_ui::app::MountRow;
+    if cfg.raphael_retrofit {
+        return crate::retrofit::rows();
+    }
     if crate::standalone::enabled(cfg) {
         let raphael = cfg.device.codename == "raphael";
         let partitions = crate::standalone::partitions(raphael)?;
@@ -1089,6 +1092,9 @@ fn read_mounts(cfg: &DeviceConfig, services: &[Service], lang: Lang) -> Result<V
 }
 
 fn change_mount(cfg: &DeviceConfig, name: &str, mounting: bool) -> Result<()> {
+    if cfg.raphael_retrofit {
+        return crate::retrofit::change(name, mounting);
+    }
     if crate::standalone::enabled(cfg) {
         return crate::standalone::change(cfg.device.codename == "raphael", name, mounting);
     }
@@ -2875,6 +2881,16 @@ impl Pages<'_> {
     /// internal storage go, which the page is told otherwise.
     fn may_install(&mut self, now: u64) -> Result<bool> {
         ensure!(self.installer.is_none(), "an installer is running already");
+        if self.cfg.raphael_retrofit {
+            let reason = match self.app.state.lang {
+                Lang::Hans => "\u{8bf7}\u{4f7f}\u{7528} ROM \u{914d}\u{5957}\u{7684} Recovery \u{5b89}\u{88c5} ZIP \u{6216}\u{7cfb}\u{7edf}\u{66f4}\u{65b0}\u{3002}",
+                Lang::Hant => "\u{8acb}\u{4f7f}\u{7528} ROM \u{914d}\u{5957}\u{7684} Recovery \u{5b89}\u{88dd} ZIP \u{6216}\u{7cfb}\u{7d71}\u{66f4}\u{65b0}\u{3002}",
+                _ => "Use the ROM's recovery to install packages on Raphael retrofit.",
+            };
+            let outcome = skyward_install::Outcome::Failed(skyward_install::Failure::Unreadable(reason.into()));
+            self.app.install(skyward_install::Event::Finished(outcome), now);
+            return Ok(false);
+        }
         if self.decryptor.is_some() {
             self.app.report(self.app.state.lang.pick(DATA_OPENING), now);
             return Ok(false);
@@ -3174,8 +3190,14 @@ impl Pages<'_> {
     /// boot.
     fn enter_recovery(&mut self) -> Result<()> {
         skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)?;
-        let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
-        crate::prepare(self.cfg, slot)?;
+        if self.cfg.raphael_retrofit {
+            if let Err(e) = crate::prepare_raphael_retrofit(self.cfg) {
+                skyward_sys::kmsg(&format!("Raphael retrofit vendor not prepared: {e:#}"))?;
+            }
+        } else {
+            let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
+            crate::prepare(self.cfg, slot)?;
+        }
         self.read_at = Instant::now();
         read_details(self.cfg, &mut self.info, &mut self.unread.details)?;
         self.fastboot = false;

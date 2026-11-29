@@ -1,0 +1,34 @@
+# Helium Studio single-slot retrofit, with LP metadata on physical system.
+raphael_retrofit = true
+
+[device]
+codename = "raphael"
+brand = "Redmi"
+model = "Redmi K20 Pro"
+ab = false
+soc = { hans = "高通骁龙 855", hant = "高通驍龍 855", en = "Qualcomm Snapdragon 855" }
+os_version_prop = "ro.build.version.incremental"
+
+[display]
+width = 1080
+height = 2340
+density = 440
+diagonal = 6.39
+# The stock panel DTBO lacks the later Xiaomi normal-maximum properties.
+stock_backlight_range = true
+synchronous_kms = true
+# Software composition misses the 60 Hz frame budget on the four efficiency cores.
+render_cpus = [4, 5, 6, 7]
+
+[haptics]
+qti_waveform = 0
+strength = { lightest = 0.5, strongest = 1.0 }
+
+[modules]
+sources = ["vendor"]
+
+[firmware]
+partition = "modem"
+
+[backup]
+efs = ["modemst1", "modemst2", "fsg", "fsc", "persist"]

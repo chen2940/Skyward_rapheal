@@ -61,6 +61,9 @@ pub struct DeviceConfig {
     /// Discover stock files on the physical vendor partition of a single-slot device.
     #[serde(default)]
     pub standalone_vendor: bool,
+    /// Raphael community single-slot retrofit with metadata on physical system.
+    #[serde(default)]
+    pub raphael_retrofit: bool,
     #[serde(default, rename = "service")]
     pub services: Vec<Service>,
     /// The vibration motor's click, on phones that have one.
@@ -542,6 +545,11 @@ impl DeviceConfig {
 
     pub fn parse(text: &str) -> Result<Self> {
         let cfg: DeviceConfig = toml::from_str(text).context("parse device config")?;
+        if cfg.raphael_retrofit {
+            ensure!(cfg.device.codename == "raphael" && !cfg.device.ab && !cfg.standalone_vendor
+                && cfg.display.boot_font.is_none(),
+                "raphael_retrofit requires unslotted raphael without stock vendor or a boot font");
+        }
         if let Some(font) = &cfg.display.boot_font {
             ensure!(!cfg.device.ab, "[display.boot_font] requires a non-A/B device");
             ensure!(font.offset > 0 && font.offset.is_multiple_of(4096), "[display.boot_font] invalid offset");

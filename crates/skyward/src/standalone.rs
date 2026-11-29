@@ -89,7 +89,7 @@ fn names_are_static(slot: Option<&str>, mut present: impl FnMut(&str) -> Result<
 }
 
 #[cfg(target_os = "android")]
-fn present(name: &str) -> Result<bool> {
+pub(crate) fn present(name: &str) -> Result<bool> {
     Ok(exists(&Path::new(skyward_block::BY_NAME).join(name))? || exists(&Path::new(LEGACY_BY_NAME).join(name))?)
 }
 
