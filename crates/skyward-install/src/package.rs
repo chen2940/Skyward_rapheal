@@ -36,24 +36,24 @@ pub(crate) enum RetrofitScript {
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn check_retrofit_script<R: Read + Seek>(file: R) -> Result<RetrofitScript> {
     let mut zip = open_zip(file).context("read the installer ZIP directory")?;
-    let Some(index) = zip.index_for_name(UPDATER_SCRIPT) else {
-        return Ok(RetrofitScript::Ordinary);
-    };
-    let mut entry = zip.by_index(index).context("open updater-script")?;
-    anyhow::ensure!(entry.size() <= MAX_UPDATER_SCRIPT, "updater-script is too large to check");
     let mut bytes = Vec::new();
-    (&mut entry).take(MAX_UPDATER_SCRIPT + 1).read_to_end(&mut bytes).context("read updater-script")?;
-    anyhow::ensure!(bytes.len() as u64 <= MAX_UPDATER_SCRIPT, "updater-script is too large to check");
-    drop(entry);
+    if let Some(index) = zip.index_for_name(UPDATER_SCRIPT) {
+        let mut entry = zip.by_index(index).context("open updater-script")?;
+        anyhow::ensure!(entry.size() <= MAX_UPDATER_SCRIPT, "updater-script is too large to check");
+        (&mut entry).take(MAX_UPDATER_SCRIPT + 1).read_to_end(&mut bytes).context("read updater-script")?;
+        anyhow::ensure!(bytes.len() as u64 <= MAX_UPDATER_SCRIPT, "updater-script is too large to check");
+    }
     let script = String::from_utf8_lossy(&bytes);
     let dynamic = script.contains("update_dynamic_partitions(")
         && script.contains("map_partition(")
         && script.lines().any(|line| !line.trim_start().starts_with('#') && line.contains("dynamic_partitions_op_list"))
         && ["image/dynamic_partitions_op_list", "dynamic_partitions_op_list"].iter().any(|name| zip.index_for_name(name).is_some());
     let mut block_ota = script.contains("block_image_update(") || script.contains("block_image_verify(");
+    // A shell update-binary may carry a static system image without an updater-script.
     for name in zip.file_names() {
         let name = name.context("decode an installer ZIP entry name")?;
-        block_ota |= name.ends_with("system.transfer.list") || name.ends_with("system.img");
+        let basename = name.rsplit('/').next().unwrap_or_default();
+        block_ota |= matches!(basename, "system.transfer.list" | "system.img");
     }
     anyhow::ensure!(!block_ota || dynamic, "This block OTA is not for the Raphael dynamic partition layout");
     let magisk = !dynamic && script.lines().next().is_some_and(|line| line.trim() == "#MAGISK")
@@ -392,11 +392,17 @@ METADATA_SIZE=1024
         let dynamic = (UPDATER_SCRIPT, &br#"assert(update_dynamic_partitions(package_extract_file("image/dynamic_partitions_op_list")));
             block_image_update(map_partition("system"), ...);"#[..], stored);
         let table = ("image/dynamic_partitions_op_list", &b"remove_all_groups"[..], stored);
+        let transfer = ("image/system.transfer.list", &b"4\n0\n0\n0\n"[..], stored);
+        let image = ("system.img", &b"image"[..], stored);
+        let unrelated = ("subsystem.img", &b"image"[..], stored);
         for (entries, accepted) in [
             (vec![binary], true),
+            (vec![binary, unrelated], true),
             (vec![binary, stock], false),
-            (vec![binary, dynamic], false),
-            (vec![binary, dynamic, table], true),
+            (vec![binary, transfer], false),
+            (vec![binary, image], false),
+            (vec![binary, dynamic, transfer], false),
+            (vec![binary, dynamic, table, transfer], true),
         ] {
             assert_eq!(check_retrofit_script(Cursor::new(zip_with(&entries))).is_ok(), accepted);
         }

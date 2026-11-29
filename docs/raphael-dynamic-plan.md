@@ -29,6 +29,14 @@
 
 - 本仓库发布的 `0.5.1.raphael.r2` 包含 Magisk 兼容修复。GitHub Actions 运行 `46252586107` 通过主机和 Android Clippy 检查及工作区测试，发布运行 `46252772673` 成功上传刷机包。ZIP SHA-256 为 `5bef1ac0e366eb4c64a4804dee6a228605eca3037ae22ad1278833606639ac00`。写入和重启后，64 MiB Recovery 分区 SHA-256 均为 `2cee2ea9fda0f91a6833c5cc46a4ef6f8ab4657060ffb154bdddcebb198d64bd`。实机确认显示、Data 解密、五个逻辑分区以及 WLAN 互联网连通。匿名查询私有 GitHub Release 返回 404。证据为 `r2-flash.txt` 和 `r2-final-verification.txt`。
 
+## 本地 test20 和 test21 回归
+
+- `0.5.1.raphael.test20` 补上没有 `updater-script` 时的静态镜像识别。在 K20 Pro 上用 ADB sideload 送入带占位 `system.img` 的 shell ZIP，以及使用官方 MIUI `V12.5.6.0.RFKCNXM` 原始 Edify 脚本和无害执行标记的测试 ZIP。两者均被拒绝，执行标记均未出现。普通 shell ZIP 经滑动确认后执行成功，五个逻辑映射重新建立。真实 boot 的完整 SHA-256 和物理 system、vendor、cust 各自前 4 MiB 的 SHA-256 与测试前相同。日志在 `target/tmp/raphael-static-acceptance/`。
+- `0.5.1.raphael.test21` 修复恢复出厂设置选择 Data fstab 的逻辑。当前 ROM 在 F2FS 前面列出 ext4，两条记录均指向同一 userdata，只有 F2FS 标记为 `formattable`。默认恢复出厂设置选择可由 Android 自动重建的条目。用户显式选择文件系统时按 fstab 匹配。
+- test21 已从 Recovery 写入并重启。Recovery 回读 SHA-256 为 `189e742e101efad1f4f1d340f6f8722d8dc85033ad3f88d22d884f3732f2086c`，ZIP SHA-256 为 `b70e262ebd19f0ceadbf72811c212eb52d8ebc940ecadab5f909623436dda0c1`。Android ARM64 Clippy 和 967 项本地工作区测试通过。K20 Pro 使用私有挂载命名空间和临时 ext4 镜像执行了 8 项清除测试，覆盖 Data 文件系统选择、用户密钥状态、应用数据、应用缓存、日志目录及 cache 的格式化和日志保留。真实 Data 仍为 F2FS 并可读，boot 摘要一致。证据为 `test21-flash.txt`、`test21-verification.txt` 和 `test21-loop-wipe.txt`。
+- 另用 256 MiB 临时 loop 镜像，调用 Skyward 的格式化和挂载代码，按当前 ROM 的 Data fstab 完成 ext4 → F2FS → ext4。每轮均识别到所选文件系统，挂载后写入并读回测试文件，卸载成功。日志为 `test21-loop-filesystem.txt`。
+- 真实 Data 格式化及其后的 Android 启动、Magisk 环境下的 Android 启动和模块运行、以及 Recovery 从 GitHub 在线发现和下载更新仍待验收。test21 的 WLAN 探测成功，私有 Release 的匿名查询依然返回 404。
+
 ## 在本仓库构建和发布更新
 
 动态版的构建和发布由 `chen2940/Skyward_rapheal` 中的 **Raphael dynamic Recovery** 工作流负责。它检出触发运行的分支或标签，使用该提交的代码和 `devices/local/raphael-dynamic.toml` 构建。Release 发布作业与手机查询使用同一仓库。

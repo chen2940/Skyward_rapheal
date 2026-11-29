@@ -5,6 +5,7 @@ use anyhow::{ensure, Context, Result};
 use skyward_block::fstab::{self, Entry};
 use skyward_block::{erase, mount};
 use skyward_crypto::data::{self, Opening};
+use skyward_crypto::encryption::made_afresh;
 use skyward_sys::bcb;
 use skyward_sys::worker::Worker;
 use skyward_vab::Hold;
@@ -162,6 +163,16 @@ pub struct Plan {
     retrofit: bool,
 }
 
+/// Raphael ROMs can list a mountable fallback filesystem ahead of the
+/// one Android can recreate on first boot after a discard.
+fn raphael_reset_entry(entries: &[Entry], reformat: Option<&str>) -> Option<Entry> {
+    let entry = match reformat {
+        Some(filesystem) => entries.iter().find(|entry| entry.filesystem == filesystem),
+        None => entries.iter().find(|entry| made_afresh(entry)).or_else(|| entries.first()),
+    };
+    entry.cloned()
+}
+
 /// Find what a factory reset erases: the data partition, the cache
 /// partition where the phone has one, and /metadata. An update the system
 /// has still to finish holds it back, as Android's own recovery is held back
@@ -175,10 +186,8 @@ pub fn factory_reset(reformat: Option<String>, retrofit: bool) -> Result<Plan, S
         }
         let (data, cache, metadata) = if retrofit {
             let candidates = crate::retrofit::physical_entries("data")?;
-            let data = match &reformat {
-                Some(filesystem) => candidates.into_iter().find(|entry| &entry.filesystem == filesystem),
-                None => candidates.into_iter().next(),
-            }.context("userdata filesystem is not listed in the Raphael fstab")?;
+            let data = raphael_reset_entry(&candidates, reformat.as_deref())
+                .context("userdata filesystem is not listed in the Raphael fstab")?;
             let cache = crate::retrofit::physical_entries("cache")?.into_iter().next();
             let metadata = crate::retrofit::physical_entries("metadata")?.into_iter().next()
                 .context("missing physical metadata in the Raphael fstab")?;
@@ -186,7 +195,7 @@ pub fn factory_reset(reformat: Option<String>, retrofit: bool) -> Result<Plan, S
         } else {
             (first(DATA)?, cache()?, first(METADATA)?)
         };
-        if !skyward_crypto::encryption::made_afresh(&data) && reformat.is_none() {
+        if !made_afresh(&data) && reformat.is_none() {
             return Ok(Err(Refusal::NotRebuilt));
         }
         Ok(Ok(Plan { data, cache, metadata, reformat, retrofit }))
@@ -944,6 +953,20 @@ mod tests {
             }
         }
         users
+    }
+
+    #[test]
+    fn a_raphael_reset_uses_the_formattable_entry_or_the_explicit_filesystem() {
+        let entries = fstab::entries("\
+/dev/block/by-name/userdata /data ext4 noatime wait,check,quota
+/dev/block/by-name/userdata /data f2fs noatime wait,check,quota,formattable
+");
+        let default = raphael_reset_entry(&entries, None).unwrap();
+        assert_eq!(default.filesystem, "f2fs");
+        assert!(made_afresh(&default));
+        assert_eq!(raphael_reset_entry(&entries, Some("ext4")).unwrap().filesystem, "ext4");
+        assert!(raphael_reset_entry(&entries, Some("erofs")).is_none());
+        assert!(!made_afresh(&raphael_reset_entry(&entries[..1], None).unwrap()));
     }
 
     fn quiet(_: Event) {}
