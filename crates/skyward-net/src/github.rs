@@ -6,6 +6,7 @@ use serde::Deserialize;
 
 /// Where GitHub answers which release of Skyward is the newest.
 pub const LATEST: &str = "https://api.github.com/repos/kirklin/skyward/releases/latest";
+pub const RAPHAEL_LATEST: &str = "https://api.github.com/repos/chen2940/Skyward_rapheal/releases/latest";
 
 /// The version of GitHub's API the answer is read as.
 const API_VERSION: &str = "2022-11-28";
@@ -81,7 +82,11 @@ pub fn newest(answer: &str, codename: &str, running: &str) -> Result<Newest> {
     // Each zip is named skyward-, the tag, the phone's codename, and the
     // stock build the image is made on.
     let start = format!("skyward-{tag}-{codename}-");
-    let build = match release.assets.into_iter().find(|a| a.name.starts_with(&start) && a.name.ends_with(".zip")) {
+    let build = match release.assets.into_iter().find(|a| {
+        a.name.strip_prefix(&start).and_then(|suffix| suffix.strip_suffix(".zip"))
+            .is_some_and(|suffix| !suffix.is_empty() && !suffix.contains(['/', '\\'])
+                && (codename != "raphael" || !suffix.starts_with("dynamic-")))
+    }) {
         None => None,
         Some(a) => {
             let sha256 = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).with_context(|| format!("GitHub gives no SHA-256 of {}", a.name))?;
@@ -95,15 +100,19 @@ pub fn newest(answer: &str, codename: &str, running: &str) -> Result<Newest> {
 /// Ask GitHub for Skyward's newest release, and its zip for the phone
 /// `codename` names, as the build of version `running`.
 pub fn ask(agent: &ureq::Agent, codename: &str, running: &str) -> Result<Newest> {
+    ask_at(agent, LATEST, codename, running)
+}
+
+pub fn ask_at(agent: &ureq::Agent, latest: &str, codename: &str, running: &str) -> Result<Newest> {
     let mut response = agent
-        .get(LATEST)
+        .get(latest)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", API_VERSION)
         .header("User-Agent", format!("Skyward/{running}"))
         .call()
-        .with_context(|| format!("ask {LATEST}"))?;
+        .with_context(|| format!("ask {latest}"))?;
     let status = response.status();
-    let body = response.body_mut().read_to_string().with_context(|| format!("read the answer of {LATEST}"))?;
+    let body = response.body_mut().read_to_string().with_context(|| format!("read the answer of {latest}"))?;
     if !status.is_success() {
         bail!(refusal(status, &body));
     }
@@ -146,6 +155,24 @@ fn refusal(status: ureq::http::StatusCode, body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raphael_asset_selection_keeps_static_and_retrofit_separate() {
+        use serde_json::json;
+        let asset = |name: &str| json!({
+            "name": name, "size": 2048, "url": "https://api.github.com/asset",
+            "browser_download_url": "https://github.com/asset", "digest": format!("sha256:{}", "a".repeat(64)),
+        });
+        let dynamic = "skyward-v0.6.0-raphael-dynamic-helium.zip";
+        let stock = "skyward-v0.6.0-raphael-V12.5.6.0.RFKCNXM.zip";
+        let release = json!({"tag_name": "v0.6.0", "assets": [asset(dynamic), asset(stock)]}).to_string();
+        let retrofit = newest(&release, "raphael-dynamic", "0.5.1").unwrap();
+        assert!(retrofit.newer);
+        assert_eq!(retrofit.build.unwrap().name, dynamic);
+        assert_eq!(newest(&release, "raphael", "0.5.1").unwrap().build.unwrap().name, stock);
+        let static_only = json!({"tag_name": "v0.6.0", "assets": [asset(stock)]}).to_string();
+        assert!(newest(&static_only, "raphael-dynamic", "0.5.1").unwrap().build.is_none());
+    }
 
     /// What GitHub answered of the newest release on 2026-11-07, with the
     /// parts that do not matter here left out.

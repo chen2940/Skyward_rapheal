@@ -169,6 +169,11 @@ pub fn backup_devices(raphael: bool, boot: bool, system: bool, efs: bool) -> Res
     if system && raphael && crate::raphael_keys::old_userdata_targets()?.is_some() {
         anyhow::bail!("the system partition contains the beginning of old userdata and cannot be backed up as a system image");
     }
+    physical_backup_devices(boot, system, efs)
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn physical_backup_devices(boot: bool, system: bool, efs: bool) -> Result<Vec<(skyward_backup::Part, &'static str, PathBuf)>> {
     let mut seen = std::collections::BTreeSet::new();
     backup_names(boot, system, efs)
         .into_iter()

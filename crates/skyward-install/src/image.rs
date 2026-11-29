@@ -418,7 +418,7 @@ pub fn device(dir: &Path, name: &str, slot: Slot) -> PathBuf {
 pub enum Place {
     /// One of a pair, a partition in each slot.
     Slotted,
-    /// A partition the phone has once: super.
+    /// A physical partition the phone has once, or an unslotted logical target.
     Single,
     /// A logical partition in super, of the slot the phone runs from.
     Logical,
@@ -491,6 +491,22 @@ pub fn targets(kind: ImageKind, named: Option<&str>, dir: &Path, logical: &[Stri
         }
     }
     Ok(found)
+}
+
+/// The boot-chain partitions permitted by the Raphael Only-A image installer.
+/// Physical system and vendor contain LP metadata and extents and are never offered here.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn raphael_boot_targets(kind: ImageKind, named: Option<&str>, dir: &Path) -> Result<Vec<Target>> {
+    let mut targets = Vec::new();
+    for &name in kind.partitions() {
+        if ["boot", "recovery", "dtbo", "vbmeta"].contains(&name) && dir.join(name).try_exists()? {
+            targets.push(Target { name: name.into(), place: Place::Single });
+        }
+    }
+    if let Some(index) = named.and_then(|name| targets.iter().position(|target| target.name == name)) {
+        targets[..=index].rotate_right(1);
+    }
+    Ok(targets)
 }
 
 /// Check that the image of a whole super in `image` is one for a super
@@ -656,7 +672,10 @@ pub(crate) mod samples {
     /// Skyward's recovery for the phone `codename` names, its device
     /// configuration naming it.
     pub fn skyward_for(codename: &str) -> Vec<u8> {
-        let config = format!("[device]\ncodename = \"{codename}\"\n");
+        skyward_with_config(&format!("[device]\ncodename = \"{codename}\"\n"))
+    }
+
+    pub fn skyward_with_config(config: &str) -> Vec<u8> {
         let mut out = Vec::new();
         for (name, data) in [("init", &b""[..]), ("system/bin/recovery", b""), ("skyward/device.toml", config.as_bytes())] {
             let mut entry = cpio::NewcBuilder::new(name).mode(0o100644).write(out, data.len() as u32);
@@ -889,6 +908,19 @@ mod tests {
 
     fn names(targets: &[Target]) -> Vec<(&str, Place)> {
         targets.iter().map(|t| (t.name.as_str(), t.place)).collect()
+    }
+
+    #[test]
+    fn raphael_boot_targets_never_offer_backing_or_firmware_partitions() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["boot", "recovery", "system", "vendor", "super", "abl", "userdata"] {
+            std::fs::write(dir.path().join(name), []).unwrap();
+        }
+        let recovery = ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Recovery };
+        assert_eq!(raphael_boot_targets(recovery, Some("recovery"), dir.path()).unwrap()[0].name, "recovery");
+        assert!(raphael_boot_targets(ImageKind::Super, Some("super"), dir.path()).unwrap().is_empty());
+        assert!(raphael_boot_targets(ImageKind::Other, Some("abl"), dir.path()).unwrap().is_empty());
+        assert!(raphael_boot_targets(ImageKind::Filesystem(Filesystem::Ext4), Some("vendor"), dir.path()).unwrap().is_empty());
     }
 
     #[test]

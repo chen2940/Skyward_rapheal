@@ -8,7 +8,10 @@ use crate::image::{self, Image};
 use crate::Refusal;
 use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use zip::read::{ArchiveOffset, Config};
 use zip::{CompressionMethod, ZipArchive};
 
 const PAYLOAD: &str = "payload.bin";
@@ -16,9 +19,80 @@ const PROPERTIES: &str = "payload_properties.txt";
 const METADATA: &str = "META-INF/com/android/metadata";
 /// The install script of a zip that installs itself.
 pub const UPDATE_BINARY: &str = "META-INF/com/google/android/update-binary";
+const UPDATER_SCRIPT: &str = "META-INF/com/google/android/updater-script";
+const MAX_UPDATER_SCRIPT: u64 = 1 << 20;
+
+/// A stock block OTA would address the physical backing devices as if
+/// they each held a filesystem. Keep those packages away from retrofit.
+pub fn check_retrofit_script<R: Read + Seek>(file: R) -> Result<()> {
+    let mut zip = open_zip(file).context("read the installer ZIP directory")?;
+    let Some(index) = zip.index_for_name(UPDATER_SCRIPT) else {
+        return Ok(()); // Shell installers such as AnyKernel and Magisk.
+    };
+    let mut entry = zip.by_index(index).context("open updater-script")?;
+    anyhow::ensure!(entry.size() <= MAX_UPDATER_SCRIPT, "updater-script is too large to check");
+    let mut bytes = Vec::new();
+    (&mut entry).take(MAX_UPDATER_SCRIPT + 1).read_to_end(&mut bytes).context("read updater-script")?;
+    anyhow::ensure!(bytes.len() as u64 <= MAX_UPDATER_SCRIPT, "updater-script is too large to check");
+    drop(entry);
+    let script = String::from_utf8_lossy(&bytes);
+    let dynamic = script.contains("update_dynamic_partitions(")
+        && script.contains("map_partition(")
+        && script.lines().any(|line| !line.trim_start().starts_with('#') && line.contains("dynamic_partitions_op_list"))
+        && ["image/dynamic_partitions_op_list", "dynamic_partitions_op_list"].iter().any(|name| zip.index_for_name(name).is_some());
+    let mut block_ota = script.contains("block_image_update(") || script.contains("block_image_verify(");
+    for name in zip.file_names() {
+        let name = name.context("decode an installer ZIP entry name")?;
+        block_ota |= name.ends_with("system.transfer.list") || name.ends_with("system.img");
+    }
+    anyhow::ensure!(!block_ota || dynamic, "This block OTA is not for the Raphael dynamic partition layout");
+    Ok(())
+}
 
 /// What a zip starts with.
 const ZIP_MAGIC: &[u8] = b"PK\x03\x04";
+
+/// Bound directory recovery scans on truncated or malformed installers. The
+/// limit counts bytes examined, not the ZIP size or its seek distances.
+const ZIP_DIRECTORY_BUDGET: usize = 32 * 1024 * 1024;
+
+pub(crate) struct InstallerZipReader<R> {
+    file: R,
+    remaining: Arc<AtomicUsize>,
+}
+
+impl<R: Read> Read for InstallerZipReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.remaining.load(Ordering::Relaxed);
+        if remaining == usize::MAX {
+            return self.file.read(out);
+        }
+        if !out.is_empty() && remaining == 0 {
+            return Err(io::Error::other("installer ZIP directory read limit exceeded"));
+        }
+        let requested = out.len().min(remaining);
+        let count = self.file.read(&mut out[..requested])?;
+        self.remaining.store(remaining - count, Ordering::Relaxed);
+        Ok(count)
+    }
+}
+
+impl<R: Seek> Seek for InstallerZipReader<R> {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.file.seek(pos)
+    }
+}
+
+/// Installer ZIPs start at byte zero. Their payload can occupy several GiB,
+/// but opening the directory should only read the directory and nearby data.
+pub(crate) fn open_zip<R: Read + Seek>(file: R) -> Result<ZipArchive<InstallerZipReader<R>>> {
+    let remaining = Arc::new(AtomicUsize::new(ZIP_DIRECTORY_BUDGET));
+    let reader = InstallerZipReader { file, remaining: Arc::clone(&remaining) };
+    let config = Config { archive_offset: ArchiveOffset::Known(0) };
+    let zip = ZipArchive::with_config(config, reader)?;
+    remaining.store(usize::MAX, Ordering::Relaxed);
+    Ok(zip)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Package {
@@ -88,7 +162,7 @@ pub fn identify<R: Read + Seek>(mut file: R) -> Result<Package> {
         return image::open(&mut file, len).map(Package::Image);
     }
     file.seek(SeekFrom::Start(0)).context("rewind the package")?;
-    let mut zip = ZipArchive::new(file).context("read the zip directory")?;
+    let mut zip = open_zip(file).context("read the zip directory")?;
     if zip.index_for_name(PAYLOAD).is_some() {
         return update(&mut zip).map(Package::Update);
     }
@@ -294,6 +368,61 @@ METADATA_SIZE=1024
         let older = METADATA_TEXT.replace("1781000000", "1770000000");
         let bare = Phone { installed: None, ..phone() };
         assert_eq!(check(&update_with(&older, PROPERTIES_TEXT), &bare), Ok(()));
+    }
+
+    #[test]
+    fn retrofit_distinguishes_stock_block_otas_from_dynamic_and_shell_zips() {
+        let stored = CompressionMethod::Stored;
+        let binary = (UPDATE_BINARY, &b"#!/sbin/sh"[..], stored);
+        let stock = (UPDATER_SCRIPT, &b"block_image_update(\"/dev/block/by-name/system\", ...);"[..], stored);
+        let dynamic = (UPDATER_SCRIPT, &br#"assert(update_dynamic_partitions(package_extract_file("image/dynamic_partitions_op_list")));
+            block_image_update(map_partition("system"), ...);"#[..], stored);
+        let table = ("image/dynamic_partitions_op_list", &b"remove_all_groups"[..], stored);
+        for (entries, accepted) in [
+            (vec![binary], true),
+            (vec![binary, stock], false),
+            (vec![binary, dynamic], false),
+            (vec![binary, dynamic, table], true),
+        ] {
+            assert_eq!(check_retrofit_script(Cursor::new(zip_with(&entries))).is_ok(), accepted);
+        }
+    }
+
+    #[test]
+    fn a_utf8_installer_ignores_a_stale_unicode_path_extra_field() {
+        use std::io::Write;
+        use zip::write::FullFileOptions;
+
+        // A valid UTF-8 name is authoritative even if an archiver left a
+        // redundant Info-ZIP field with an out-of-date filename checksum.
+        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut options = FullFileOptions::default().compression_method(CompressionMethod::Stored);
+        options.add_extra_field(0x7075, b"\x01\x00\x00\x00\x00old-name", true).unwrap();
+        let name = "测试.txt";
+        writer.start_file(name, options).unwrap();
+        writer.write_all(b"hello").unwrap();
+        writer.start_file(UPDATE_BINARY, SimpleFileOptions::default()).unwrap();
+        writer.write_all(b"#!/sbin/sh\n").unwrap();
+        let bytes = writer.finish().unwrap().into_inner();
+        assert_eq!(identify(Cursor::new(&bytes)).unwrap(), Package::Script);
+        let mut zip = open_zip(Cursor::new(bytes)).unwrap();
+        let mut text = String::new();
+        zip.by_name(name).unwrap().read_to_string(&mut text).unwrap();
+        assert_eq!(text, "hello");
+    }
+
+    #[test]
+    fn a_missing_installer_directory_cannot_scan_the_entire_zip() {
+        use std::io::Write;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(ZIP_MAGIC).unwrap();
+        file.set_len(5 * 1024 * 1024 * 1024).unwrap();
+        file.rewind().unwrap();
+        let remaining = Arc::new(AtomicUsize::new(8 * 1024));
+        let reader = InstallerZipReader { file, remaining: Arc::clone(&remaining) };
+        let config = Config { archive_offset: ArchiveOffset::Known(0) };
+        assert!(ZipArchive::with_config(config, reader).is_err());
+        assert_eq!(remaining.load(Ordering::Relaxed), 0);
     }
 
     #[test]

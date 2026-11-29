@@ -719,7 +719,7 @@ fn erase_stop(stop: wipe::Stop) -> EraseStop {
 /// for it; `reformat` the filesystem every part is made afresh as, where
 /// one was asked for.
 fn factory_reset(app: &mut App, keep_memtag_mode: bool, asked: bool, reformat: Option<String>) -> Result<Eraser> {
-    match wipe::factory_reset(reformat) {
+    match wipe::factory_reset(reformat, app.state.raphael_retrofit) {
         Ok(plan) => {
             app.erase_started(true, asked, plan.steps().into_iter().map(part).collect());
             Eraser::start(move |tell| plan.carry_out(keep_memtag_mode, tell))
@@ -736,7 +736,7 @@ fn factory_reset(app: &mut App, keep_memtag_mode: bool, asked: bool, reformat: O
 /// bootloader forgotten too.
 fn rescue_wipe(app: &mut App) -> Result<Eraser> {
     app.rescue_wiping();
-    match wipe::factory_reset(None) {
+    match wipe::factory_reset(None, app.state.raphael_retrofit) {
         Ok(plan) => Eraser::start(move |tell| plan.carry_out(false, tell)),
         Err(stop) => Eraser::stopped(stop),
     }
@@ -778,7 +778,7 @@ struct Pending {
 }
 
 /// Start installing the package the system asked for.
-fn install_asked(programs: &[Service], app: &App, pending: Pending) -> Result<Installer> {
+fn install_asked(detach: Detach, options: Options, pending: Pending) -> Result<Installer> {
     if pending.needs == Needs::Cache {
         let cache = wipe::cache()?.context("the phone has no cache partition")?;
         let at = Path::new(&cache.mount_point);
@@ -787,7 +787,7 @@ fn install_asked(programs: &[Service], app: &App, pending: Pending) -> Result<In
             mount::mount_ro(Path::new(&fstab::device(&cache)?), at)?;
         }
     }
-    Installer::asked(pending.package, pending.retry, detach(programs.to_vec()), install_options(app))
+    Installer::asked(pending.package, pending.retry, detach, options)
 }
 
 /// Where a reboot rescue asked for goes: the target, and whether it is
@@ -836,10 +836,10 @@ fn part_stop(stop: partwork::Stop) -> PartStop {
 /// it, and where the table lists one, it is that. /metadata keeps the key
 /// the data partition opens with, which making it afresh would lose, so it
 /// is offered no other.
-fn read_filesystems() -> Result<Vec<FsRow>> {
+fn read_filesystems(cfg: &DeviceConfig) -> Result<Vec<FsRow>> {
     let mut rows = Vec::new();
     for (name, point) in [(DATA_PARTITION, "/data"), ("metadata", "/metadata"), ("cache", "/cache")] {
-        let entries = fstab::read(point)?;
+        let entries = if cfg.raphael_retrofit { crate::retrofit::physical_entries(name)? } else { fstab::read(point)? };
         let Some(entry) = entries.first() else { continue };
         let device = fstab::device(entry)?;
         let size = skyward_block::size_bytes(&device)?;
@@ -850,7 +850,11 @@ fn read_filesystems() -> Result<Vec<FsRow>> {
             }
         }
         let filesystem = match name {
-            DATA_PARTITION => mount::visible(Path::new(point))?.map(|v| v.filesystem),
+            DATA_PARTITION => match mount::visible(Path::new(point))? {
+                Some(v) => Some(v.filesystem),
+                None if cfg.raphael_retrofit => probe::filesystem(Path::new(&device))?,
+                None => None,
+            },
             _ => probe::filesystem(Path::new(&device))?,
         };
         let others = match (name, &filesystem) {
@@ -866,7 +870,12 @@ fn read_filesystems() -> Result<Vec<FsRow>> {
 
 /// The filesystem page's partition `name` for its work: the data partition,
 /// or the table's first entry for another.
-fn fs_part(name: &str) -> Result<partwork::Part> {
+fn fs_part(cfg: &DeviceConfig, name: &str) -> Result<partwork::Part> {
+    if cfg.raphael_retrofit {
+        let entries = crate::retrofit::physical_entries(name)?;
+        let entry = entries.into_iter().next().with_context(|| format!("no fstab entries for {name}"))?;
+        return Ok(if name == DATA_PARTITION { partwork::Part::Data } else { partwork::Part::Entry(entry) });
+    }
     if name == DATA_PARTITION {
         return Ok(partwork::Part::Data);
     }
@@ -1149,7 +1158,7 @@ fn detach(services: Vec<Service>) -> Detach {
 /// on a phone that has them, and checks a zip's signature before its
 /// install script runs.
 fn install_options(app: &App) -> Options {
-    Options { keep: app.state.keep_recovery && app.state.recovery_partitions, signed: app.state.check_signature }
+    Options { keep: app.state.keep_recovery && app.state.recovery_partitions, signed: app.state.check_signature, ..Options::default() }
 }
 
 /// How often the WLAN page scans while it shows.
@@ -1427,8 +1436,10 @@ impl<'a> Pages<'a> {
         let locale = request.locale.as_deref().or(info.locale.as_deref());
         let named = locale.map(Lang::for_locale).transpose()?;
         app.take_settings(kept.settings(), named);
-        if crate::standalone::enabled(cfg) {
-            app.enable_stock_backup();
+        match backup::Layout::for_device(cfg) {
+            backup::Layout::RaphaelRetrofit => app.enable_retrofit_backup(),
+            backup::Layout::Static => app.enable_stock_backup(),
+            backup::Layout::Slotted => {}
         }
         let keeper = Keeper::new(&kept);
         skyward_sys::kmsg(&format!(
@@ -1588,12 +1599,14 @@ impl<'a> Pages<'a> {
             }
             Work::Sideload { .. } => {
                 self.app.start_sideload();
-                self.installer = Some(Installer::start(detach(self.programs.to_vec()), install_options(&self.app))?);
+                let (detach, options) = self.installer_options();
+                self.installer = Some(Installer::start(detach, options)?);
                 self.sideloading = true;
             }
             Work::Rescue => {
                 self.app.start_rescue();
-                self.installer = Some(Installer::rescue(detach(self.programs.to_vec()), install_options(&self.app))?);
+                let (detach, options) = self.installer_options();
+                self.installer = Some(Installer::rescue(detach, options)?);
                 self.sideloading = true;
             }
             Work::Update(update) => {
@@ -1614,7 +1627,10 @@ impl<'a> Pages<'a> {
                             self.decryptor = Some(Decryptor::start(decrypt::Job::Open { allow_old_userdata: false })?);
                             self.pending = Some(wanted);
                         }
-                        Needs::Nothing | Needs::Cache => self.installer = Some(install_asked(self.programs, &self.app, wanted)?),
+                        Needs::Nothing | Needs::Cache => {
+                            let (detach, options) = self.installer_options();
+                            self.installer = Some(install_asked(detach, options, wanted)?);
+                        }
                     }
                 }
             }
@@ -1678,7 +1694,7 @@ impl<'a> Pages<'a> {
                     None
                 })
             });
-            self.wlan = Some(wlan::Worker::start(w.clone(), modules, libraries, self.servers.clone())?);
+            self.wlan = Some(wlan::Worker::start(w.clone(), self.cfg.raphael_retrofit, modules, libraries, self.servers.clone())?);
         }
         self.scanned_at = Instant::now();
         self.app.state.update_server = cfg.update.is_some();
@@ -1861,6 +1877,9 @@ impl<'a> Pages<'a> {
             // refresh.
             self.surface.speed_up()?;
             self.rested_at = None;
+        } else if self.cfg.display.keep_kms_active {
+            // Leave the DRM pipeline on after blanking and setting brightness to zero.
+            return Ok((false, shown));
         } else if self.surface.is_on() {
             // With the backlight off, the panel rests, and the touch
             // controller following it stops drawing power.
@@ -2038,6 +2057,11 @@ impl Pages<'_> {
             if finished {
                 self.installer = None;
                 self.sideloading = false;
+                if self.cfg.raphael_retrofit {
+                    if let Err(error) = crate::prepare_raphael_retrofit(self.cfg) {
+                        skyward_sys::kmsg(&format!("Raphael retrofit mounts not restored after installing: {error:#}"))?;
+                    }
+                }
                 // A sideload or an update the system asked for is done
                 // with however it went, and so is rescue, once its page
                 // is left or the computer asks the phone to leave. A
@@ -2520,7 +2544,10 @@ impl Pages<'_> {
                     self.app.asked_locked(user, now);
                     self.pending = Some(wanted);
                 }
-                _ => self.installer = Some(install_asked(self.programs, &self.app, wanted)?),
+                _ => {
+                    let (detach, options) = self.installer_options();
+                    self.installer = Some(install_asked(detach, options, wanted)?);
+                }
             }
         }
         Ok(())
@@ -2659,23 +2686,31 @@ impl Pages<'_> {
             }
             Effect::Sideload => {
                 if self.may_install(now)? {
-                    self.installer = Some(Installer::start(detach(self.programs.to_vec()), install_options(&self.app))?);
+                    let (detach, options) = self.installer_options();
+                    self.installer = Some(Installer::start(detach, options)?);
                     self.sideloading = true;
                 }
             }
             Effect::InstallFile(place, path) => {
                 if self.may_install(now)? {
-                    self.installer = Some(Installer::open(in_place(place, &path), detach(self.programs.to_vec()), install_options(&self.app))?);
+                    let (detach, options) = self.installer_options();
+                    self.installer = Some(Installer::open(in_place(place, &path), detach, options)?);
                 }
             }
             Effect::InstallPath(path) => {
                 if self.may_install(now)? {
-                    self.installer = Some(Installer::open(PathBuf::from(path), detach(self.programs.to_vec()), install_options(&self.app))?);
+                    let (detach, options) = self.installer_options();
+                    self.installer = Some(Installer::open(PathBuf::from(path), detach, options)?);
                 }
             }
             Effect::Flash { partition, place, pick } => {
-                let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
-                self.installer.as_ref().context("no installer holds an image")?.flash(partition, pick.slots(place, slot));
+                let slots = if place == skyward_install::image::Place::Single {
+                    Vec::new()
+                } else {
+                    let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
+                    pick.slots(place, slot)
+                };
+                self.installer.as_ref().context("no installer holds an image")?.flash(partition, slots);
             }
             Effect::Cancel => self.cancel_install(now)?,
             Effect::ReadMounts => self.app.set_mounts(self.mounts()),
@@ -2726,7 +2761,7 @@ impl Pages<'_> {
             Effect::Relabel => self.relabel(now)?,
             Effect::StopRelabel => self.relabeler.as_ref().context("there is no relabeling to stop")?.stop(),
             // Partitions that cannot be read are the page's to say.
-            Effect::ReadFilesystems => self.app.set_filesystems(read_filesystems().map_err(|e| format!("{e:#}"))),
+            Effect::ReadFilesystems => self.app.set_filesystems(read_filesystems(self.cfg).map_err(|e| format!("{e:#}"))),
             Effect::Filesystem { name, action } => self.filesystem(&name, action, now)?,
             Effect::Backup { parts, place, compress, verify } => self.back_up(parts, place, compress, verify, now)?,
             Effect::Restore { place, name, parts } => self.restore(place, &name, parts, now)?,
@@ -2758,7 +2793,12 @@ impl Pages<'_> {
                 skyward_sys::kmsg("merging the update, as the update page asked")?;
                 self.merger = Some(merge::Merger::start(slot, true)?);
             }
-            Effect::Wlan(on) => wlan_worker(&self.wlan)?.send(if on { wlan::Command::On } else { wlan::Command::Off }),
+            Effect::Wlan(true) if cfg.raphael_retrofit && (self.installer.is_some() || self.pending.is_some()) => {
+                self.app.set_wlan(Wlan::default());
+                self.app.report(self.app.state.lang.pick(INSTALL_UNFINISHED), now);
+            }
+            Effect::Wlan(true) => wlan_worker(&self.wlan)?.enable(),
+            Effect::Wlan(false) => wlan_worker(&self.wlan)?.send(wlan::Command::Off),
             Effect::ScanWlan => {
                 self.scanned_at = Instant::now();
                 wlan_worker(&self.wlan)?.send(wlan::Command::Scan);
@@ -2773,18 +2813,21 @@ impl Pages<'_> {
             Effect::CheckSkyward => {
                 ensure!(self.skyward_checker.is_none(), "GitHub is being asked already");
                 let probe = cfg.wlan.as_ref().context("the phone's WLAN is not brought up")?.probe.clone();
-                let task = updates::Task::CheckSkyward { probe, codename: cfg.device.codename.clone() };
+                let task = updates::Task::CheckSkyward { probe, codename: cfg.device.codename.clone(), retrofit: cfg.raphael_retrofit };
                 self.skyward_checker = Some(updates::Worker::start(task, self.servers.clone())?);
             }
             // The zip goes into the recovery's own folder, which is
             // in memory, before its image goes into the recovery
             // partitions.
             Effect::UpdateSkyward(build) => {
+                if self.wait_for_retrofit_partition(now) {
+                    return Ok(Vec::new());
+                }
                 ensure!(self.skyward_updater.is_none(), "Skyward is being updated already");
                 ensure!(self.installer.is_none(), "an installer is running already");
                 skyward_sys::kmsg(&format!("updating Skyward to {}", build.name))?;
                 let path = Path::new(skyward_sys::RUN).join(&build.name);
-                let task = updates::Task::UpdateSkyward { build, codename: cfg.device.codename.clone(), path };
+                let task = updates::Task::UpdateSkyward { build, codename: cfg.device.codename.clone(), path, retrofit: cfg.raphael_retrofit };
                 self.skyward_updater = Some(updates::Worker::start(task, self.servers.clone())?);
             }
             Effect::StopSkywardUpdate => self.skyward_updater.as_ref().context("Skyward is not being updated")?.stop(),
@@ -2834,13 +2877,23 @@ impl Pages<'_> {
             // A partition that will not mount, or is in use, is the
             // page's to report; the recovery carries on.
             Effect::Mount(base) => {
-                if let Err(e) = change_mount(self.cfg, &base, true) {
+                let change = if self.retrofit_partition_busy() {
+                    Err(anyhow!("wait for the current partition operation to finish"))
+                } else {
+                    change_mount(self.cfg, &base, true)
+                };
+                if let Err(e) = change {
                     self.app.mount_failed(MountFailure { mounting: true, base, detail: format!("{e:#}") });
                 }
                 self.app.set_mounts(self.mounts());
             }
             Effect::Unmount(base) => {
-                if let Err(e) = change_mount(self.cfg, &base, false) {
+                let change = if self.retrofit_partition_busy() {
+                    Err(anyhow!("wait for the current partition operation to finish"))
+                } else {
+                    change_mount(self.cfg, &base, false)
+                };
+                if let Err(e) = change {
                     self.app.mount_failed(MountFailure { mounting: false, base, detail: format!("{e:#}") });
                 }
                 self.app.set_mounts(self.mounts());
@@ -2877,17 +2930,69 @@ impl Pages<'_> {
         Ok(true)
     }
 
+    fn installer_options(&self) -> (Detach, Options) {
+        let mut options = install_options(&self.app);
+        options.raphael_retrofit = self.cfg.raphael_retrofit;
+        let detach = if options.raphael_retrofit {
+            let firmware = self.cfg.firmware.as_ref().map(|entry| entry.partition.clone());
+            Box::new(move || crate::retrofit::release_for_install(firmware.as_deref()))
+        } else {
+            detach(self.programs.to_vec())
+        };
+        (detach, options)
+    }
+
+    /// Keep partition operations exclusive on retrofit, including the time a
+    /// flashable ZIP holds its source open or a self-update is downloading.
+    fn retrofit_partition_busy(&self) -> bool {
+        self.cfg.raphael_retrofit && (self.installer.is_some() || self.backuper.is_some()
+            || self.eraser.is_some() || self.part_worker.is_some() || self.skyward_updater.is_some())
+    }
+
+    fn wait_for_retrofit_partition(&mut self, now: u64) -> bool {
+        if !self.retrofit_partition_busy() {
+            return false;
+        }
+        self.app.report(self.retrofit_partition_notice(), now);
+        true
+    }
+
+    fn retrofit_partition_notice(&self) -> &'static str {
+        self.app.state.lang.among(
+            "请等待当前分区操作结束。",
+            "請等待目前的分割區操作結束。",
+            "Wait for the current partition operation to finish.",
+        )
+    }
+
     /// Whether an install may start: none runs, and file transfer has let
     /// internal storage go, which the page is told otherwise.
     fn may_install(&mut self, now: u64) -> Result<bool> {
         ensure!(self.installer.is_none(), "an installer is running already");
-        if self.cfg.raphael_retrofit {
-            let reason = match self.app.state.lang {
-                Lang::Hans => "\u{8bf7}\u{4f7f}\u{7528} ROM \u{914d}\u{5957}\u{7684} Recovery \u{5b89}\u{88c5} ZIP \u{6216}\u{7cfb}\u{7edf}\u{66f4}\u{65b0}\u{3002}",
-                Lang::Hant => "\u{8acb}\u{4f7f}\u{7528} ROM \u{914d}\u{5957}\u{7684} Recovery \u{5b89}\u{88dd} ZIP \u{6216}\u{7cfb}\u{7d71}\u{66f4}\u{65b0}\u{3002}",
-                _ => "Use the ROM's recovery to install packages on Raphael retrofit.",
-            };
-            let outcome = skyward_install::Outcome::Failed(skyward_install::Failure::Unreadable(reason.into()));
+        if self.backuper.is_some() {
+            self.app.install(skyward_install::Event::Finished(skyward_install::Outcome::Failed(
+                skyward_install::Failure::Error(self.app.state.lang.among(
+                    "请等待备份或恢复结束。",
+                    "請等待備份或還原結束。",
+                    "Wait until the backup or restore finishes.",
+                ).into()),
+            )), now);
+            return Ok(false);
+        }
+        if self.retrofit_partition_busy() {
+            let reason = self.retrofit_partition_notice();
+            self.app.install(skyward_install::Event::Finished(skyward_install::Outcome::Failed(
+                skyward_install::Failure::Error(reason.into()),
+            )), now);
+            return Ok(false);
+        }
+        if self.cfg.raphael_retrofit && self.wlan.as_ref().is_some_and(wlan::Worker::uses_partitions) {
+            let reason = self.app.state.lang.among(
+                "请关闭 Wi-Fi，等无线服务停止后再安装。",
+                "請關閉 Wi-Fi，等無線服務停止後再安裝。",
+                "Turn off Wi-Fi and wait for it to stop before installing.",
+            );
+            let outcome = skyward_install::Outcome::Failed(skyward_install::Failure::Error(reason.into()));
             self.app.install(skyward_install::Event::Finished(outcome), now);
             return Ok(false);
         }
@@ -2906,6 +3011,9 @@ impl Pages<'_> {
 
     /// Erase all user data, as the page the system's request showed asks.
     fn reset_asked(&mut self, now: u64) -> Result<()> {
+        if self.wait_for_retrofit_partition(now) {
+            return Ok(());
+        }
         ensure!(self.eraser.is_none(), "erasing is under way already");
         if self.protect_old_userdata(now)? || !withhold(&mut self.transfer, &mut self.app, now)? {
             return Ok(());
@@ -2919,6 +3027,9 @@ impl Pages<'_> {
     /// erasing it are not to cross; the page says to wait for the one under
     /// way.
     fn wipe(&mut self, chosen: Vec<Wipe>, now: u64) -> Result<()> {
+        if self.wait_for_retrofit_partition(now) {
+            return Ok(());
+        }
         ensure!(self.eraser.is_none(), "erasing is under way already");
         if self.decryptor.is_some() {
             self.app.report(self.app.state.lang.pick(DATA_OPENING), now);
@@ -3056,6 +3167,9 @@ impl Pages<'_> {
     /// partition. Opening the data partition and working on it are not to
     /// cross, and file transfer lets internal storage go first.
     fn filesystem(&mut self, name: &str, action: FsAction, now: u64) -> Result<()> {
+        if self.wait_for_retrofit_partition(now) {
+            return Ok(());
+        }
         ensure!(self.eraser.is_none() && self.part_worker.is_none(), "work on partitions is under way already");
         if self.decryptor.is_some() {
             self.app.report(self.app.state.lang.pick(DATA_OPENING), now);
@@ -3064,7 +3178,16 @@ impl Pages<'_> {
         if self.protect_old_userdata(now)? || (name == DATA_PARTITION && !withhold(&mut self.transfer, &mut self.app, now)?) {
             return Ok(());
         }
-        let part = fs_part(name)?;
+        let mut part = fs_part(self.cfg, name)?;
+        if self.cfg.raphael_retrofit && let FsAction::Remake(filesystem) = &action {
+            ensure!(matches!(name, "data" | "cache") && REFORMATS.contains(&filesystem.as_str()),
+                "{filesystem} is not a supported format for {name}");
+            let entry = crate::retrofit::physical_entries(name)?.into_iter().find(|entry| &entry.filesystem == filesystem)
+                .with_context(|| format!("{filesystem} is not a supported format for {name}"))?;
+            if name == "cache" {
+                part = partwork::Part::Entry(entry);
+            }
+        }
         let (kind, task) = match action {
             FsAction::Remake(filesystem) if name == DATA_PARTITION => {
                 self.erase_leaves = false;
@@ -3083,6 +3206,9 @@ impl Pages<'_> {
     /// Back the parts chosen up into `place`. An install still stopping may
     /// yet write; a backup waits for it.
     fn back_up(&mut self, parts: [bool; 5], place: Place, compress: bool, verify: bool, now: u64) -> Result<()> {
+        if self.wait_for_retrofit_partition(now) {
+            return Ok(());
+        }
         ensure!(self.backuper.is_none(), "a backup or restore is under way already");
         if self.installer.is_some() {
             self.app.report(self.app.state.lang.pick(INSTALL_UNFINISHED), now);
@@ -3098,11 +3224,11 @@ impl Pages<'_> {
             }
         };
         let made = unix_now()?;
-        let stock_only_a = crate::standalone::enabled(self.cfg);
-        let verify = verify || stock_only_a;
+        let layout = backup::Layout::for_device(self.cfg);
+        let verify = verify || layout.only_a();
         let task = backup::BackupTask {
             parts,
-            stock_only_a,
+            layout,
             stamp: skyward_ui::fmt::stamp(made, self.app.state.zone()),
             into,
             ownership,
@@ -3124,13 +3250,16 @@ impl Pages<'_> {
     /// Restore the parts chosen of the backup `name` in `place`. An install
     /// still stopping may yet write; a restore waits for it.
     fn restore(&mut self, place: Place, name: &str, parts: [bool; 5], now: u64) -> Result<()> {
+        if self.wait_for_retrofit_partition(now) {
+            return Ok(());
+        }
         ensure!(self.backuper.is_none(), "a backup or restore is under way already");
         if self.installer.is_some() {
             self.app.report(self.app.state.lang.pick(INSTALL_UNFINISHED), now);
             return Ok(());
         }
-        let stock_only_a = crate::standalone::enabled(self.cfg);
-        if stock_only_a && self.old_userdata_mapped()? {
+        let layout = backup::Layout::for_device(self.cfg);
+        if layout.only_a() && self.old_userdata_mapped()? {
             self.app.report(self.app.state.lang.among(
                 "旧 data 与 system 共用空间。请先备份到 USB OTG，再初始化新 userdata 后恢复。",
                 "舊 data 與 system 共用空間。請先備份到 USB OTG，再初始化新 userdata 後還原。",
@@ -3139,7 +3268,7 @@ impl Pages<'_> {
             return Ok(());
         }
         let task = backup::RestoreTask {
-            stock_only_a,
+            layout,
             folder: backups_in(place).join(name),
             parts,
             device: self.cfg.device.codename.clone(),

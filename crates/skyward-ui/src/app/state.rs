@@ -74,6 +74,7 @@ pub struct State {
     /// Which of [`BACKUP_PARTS`] a backup takes.
     pub backup: [bool; 5],
     pub stock_backup: bool,
+    pub raphael_retrofit: bool,
     /// Where a backup goes.
     pub backup_to: Place,
     pub compress: bool,
@@ -229,6 +230,7 @@ impl Default for State {
             mount_failure: None,
             backup: [true, true, false, false, true],
             stock_backup: false,
+            raphael_retrofit: false,
             backup_to: Place::Storage,
             compress: false,
             verify: true,
@@ -366,7 +368,7 @@ impl State {
     pub fn offers(&self, screen: Screen) -> bool {
         match screen {
             Screen::Wlan => self.wlan.is_some(),
-            Screen::SkywardUpdate => self.wlan.is_some() && self.recovery_partitions,
+            Screen::SkywardUpdate => self.wlan.is_some() && (self.recovery_partitions || self.raphael_retrofit),
             Screen::Systems => self.dual_boot,
             _ => true,
         }

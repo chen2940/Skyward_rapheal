@@ -1,0 +1,82 @@
+name: Raphael dynamic Recovery
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: raphael-dynamic-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
+
+jobs:
+  build:
+    if: github.repository == 'chen2940/Skyward_rapheal'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Read the build version
+        id: version
+        shell: bash
+        run: |
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match the workspace version v$version"
+            exit 1
+          fi
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+      - name: Download the pinned Helium Studio base
+        env:
+          BASE_URL: ${{ vars.RAPHAEL_DYNAMIC_BASE_URL }}
+        shell: bash
+        run: |
+          if [[ "$BASE_URL" != https://* ]]; then
+            echo '::error::Set RAPHAEL_DYNAMIC_BASE_URL to an HTTPS URL serving the Helium Studio recovery image'
+            exit 1
+          fi
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location \
+            --connect-timeout 15 --max-time 180 --retry 2 --output "$RUNNER_TEMP/helium-recovery.img" -- "$BASE_URL"
+          printf '%s  %s\n' 4161f9f59b510d5dac34d1e21138e9f904aab0f9ad4b86664ff908ec8e84b8bf \
+            "$RUNNER_TEMP/helium-recovery.img" | sha256sum --check
+      - uses: ./.github/actions/setup
+      - name: Test the dynamic Recovery crates
+        run: cargo test --locked -p skyward-install -p skyward-ui -p skyward-net -p skyward-lp -p skyward-backup
+      - name: Build and package the Recovery from this checkout
+        shell: bash
+        run: |
+          bash scripts/build-raphael.sh --dynamic "$RUNNER_TEMP/helium-recovery.img" "$RUNNER_TEMP/raphael-out"
+          bash scripts/package-raphael-dynamic.sh "$RUNNER_TEMP/raphael-out"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: raphael-dynamic-recovery
+          path: ${{ runner.temp }}/raphael-out/skyward-${{ steps.version.outputs.tag }}-raphael-dynamic-helium.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish the Raphael release
+    if: github.repository == 'chen2940/Skyward_rapheal' && github.ref_type == 'tag' && github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: raphael-dynamic-recovery
+          path: release
+      - name: Publish from this repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        working-directory: release
+        shell: bash
+        run: |
+          asset="skyward-$GITHUB_REF_NAME-raphael-dynamic-helium.zip"
+          sha256sum -- "$asset" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes \
+            "$asset#Redmi K20 Pro (raphael, dynamic partitions)" SHA256SUMS

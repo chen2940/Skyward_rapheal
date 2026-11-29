@@ -15,7 +15,7 @@ pub struct Radio {
 }
 
 impl Radio {
-    pub fn start(owned_module: bool) -> Result<Self> {
+    pub fn start(owned_module: bool, retrofit: bool) -> Result<Self> {
         let run = Path::new(skyward_sys::RUN);
         let ready = run.join("raphael-radio.ready");
         let log = run.join("raphael-radio.log");
@@ -28,8 +28,9 @@ impl Radio {
         let output_for_probe = output.try_clone()?;
         let mut command = Command::new("/system/bin/sh");
         command.args(["-c", include_str!("raphael_radio.sh"), "raphael-radio"])
-            .arg(&ready).arg(if owned_module { "1" } else { "0" }).process_group(0).stdin(Stdio::null()).stdout(output.try_clone()?).stderr(output);
-        if let Err(error) = crate::raphael_keys::old_system_args(&mut command) {
+            .arg(&ready).arg(if owned_module { "1" } else { "0" }).arg(if retrofit { "retrofit" } else { "stock" })
+            .process_group(0).stdin(Stdio::null()).stdout(output.try_clone()?).stderr(output);
+        if !retrofit && let Err(error) = crate::raphael_keys::old_system_args(&mut command) {
             use std::io::Write;
             let _ = writeln!(&output_for_probe, "Raphael expanded layout probe failed: {error:#}");
         }

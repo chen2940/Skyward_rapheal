@@ -1,0 +1,40 @@
+# K20 Pro 动态分区版 Skyward
+
+设备为 `raphael`，采用单槽 retrofit。LP 元数据位于物理 `system` 的槽 0，逻辑分区由物理 `system` 和 `vendor` 共同承载。Recovery 底包使用 Helium Studio 的 `twrp_d_3_By_Helium_Studio.img`。实机从 Recovery 写入单独的 `recovery` 分区，并核对完整分区的 SHA-256。
+
+## 实机验收
+
+2026 年 11 月 29 日在 Redmi K20 Pro 上完成以下测试。实机当前运行 r17（`0.5.2`），重启后回读完整 Recovery 分区的 SHA-256 为 `7a0e973e22afd7606e04c683e5e0f971ccb0c2835a38dca57988de16eebc4de3`。
+
+| 项目 | 结果 | 本地证据（位于 `target/tmp/`） |
+| --- | --- | --- |
+| 显示与关于本机 | 保持 KMS 扫描输出，Recovery 正常显示并能唤醒。读取五个逻辑分区的系统属性，显示 `OS4.0.0.16.XPCCNXM`。 | `r16-home-after-advanced-small.png` |
+| 解密 | r16 的 F2FS 检查返回 0。物理 userdata 读写挂载，已解锁用户的内部存储和备份索引可读。 | `r16-home-after-advanced-small.png` |
+| HyperOS 刷机包 | r10 从安装页识别并执行原始 5.2 GB `Raphael_HyperOS4.0.0.16_V2.5_KameYuki.zip`。脚本退出 0，五个逻辑分区重新只读挂载，boot 整分区与 dtbo 镜像范围的摘要一致。重启 Android 17 后 `sys.boot_completed=1`。ROM 自带 backuptool 对 EROFS 的 ext4 挂载失败，附加组件迁移未验收。 | `r10-hyperos-install-script.log`、`r10-post-rom-partitions.txt`、`r10-hyperos-boot.txt` |
+| 脚本包 | r4 执行 Zundamon 内核 ZIP，随后重建 LP 映射。r13 通过 `adb sideload` 执行测试 `update-binary`，退出 0，读回 `/tmp` 标记。刷写脚本前会释放本 Recovery 的逻辑映射，完成后重建。已识别的静态块 OTA 与 A/B payload 会被拒绝。r16 将动态布局检查接入系统请求的安装、sideload 和 rescue 入口。 | `r13-sideload-and-wlan.txt` |
+| Magisk 与模块 | 当前 ROM 使用 KernelSU。现有双扬声器模块要求 Magisk 的 `/data/adb/magisk/util_functions.sh`。没有在这套 ROM 上切换 root 环境，Magisk 及其模块兼容性待在对应环境验收。 | — |
+| 镜像刷写与挂载 | r8 通过 UI 原样回写物理 recovery，r12 通过 UI 原样回写 16 KiB 逻辑 odm 并回读 SHA-256，随后重新只读挂载。五个系统逻辑分区为 EROFS，metadata 实测只读挂载。 | `r8-flash-result-small.png`、`r10-post-rom-partitions.txt` |
+| 内部存储与 OTG 备份 | r5 完成内部存储启动组和系统组备份及校验，r4 完成 OTG 备份。系统组备份包含物理 `system`、`vendor` 和 LP 元数据。13 个文件另存到电脑的 `target/tmp/raphael-r8-roll-back/20261129-142105`。 | `r5-backup-small.png`、`raphael-r8-roll-back/20261129-142105/backup.toml` |
+| Only-A 文件恢复 | r16 从内部存储的合成备份恢复单个文件，回读 SHA-256 和 `1023:1023:660` 一致。恢复范围为 userdata 和内部媒体文件。 | `r16-restore-result-small.png`、`r16-restore-verification.txt` |
+| 清除和切换文件系统 | r12 将实机 cache 从 ext4 切换到 F2FS，再挂载读写。单独清除 cache 后，测试文件消失且 recovery 日志摘要一致。切回 ext4 后再次挂载读写。Data 未清除或重新格式化。 | `r12-cache-wipe-verification.txt`、`r12-cache-ext4-verification.txt` |
+| Wi-Fi | r16 在 ICNSS 固件就绪后单次写入控制命令，`wlan0` 注册并完成扫描、WPA2 关联、DHCP 和外网探测。刷包前需要停止 WLAN 服务，因为其私有挂载命名空间持有 vendor 映射。 | `r16-wlan-status.txt`、`r16-connected-small.png` |
+| Recovery 在线更新 | r16 通过 HTTPS 请求 `chen2940/Skyward_rapheal` 的 `/releases/latest`，收到 404。r17 使用更新程序的解包、布局校验和写入函数，在实机拒绝了模拟的 `super` 布局，从本地 ZIP 写入并完整回读 `recovery`。重启后显示、解密、五个逻辑映射和 WLAN 默认路由通过。仍需使用本仓库公开 Release 验收更新界面的发现与 HTTPS 下载。 | `r16-skyward-release.txt`、`r17-ota-device-write.txt`、`r17-ota-after-reboot.txt`、`r17-post-boot-small.png` |
+
+排查期间，旧截图工具曾误删一张用户截图，已按原字节、所有者和时间恢复。早期 WLAN 临时探测的挂载传播曾覆盖 Recovery 主 `/dev`，重启后恢复。正式 WLAN 进程在递归私有挂载命名空间中运行。
+
+## 在本仓库构建和发布更新
+
+动态版的构建和发布由 `chen2940/Skyward_rapheal` 中的 **Raphael dynamic Recovery** 工作流负责。它检出触发运行的分支或标签，使用该提交的代码和 `devices/local/raphael-dynamic.toml` 构建。Release 发布作业与手机查询使用同一仓库。
+
+1. 在本仓库的 Actions 变量中设置 `RAPHAEL_DYNAMIC_BASE_URL`，指向 CI 可访问的 Helium Studio 底包 HTTPS 下载地址。工作流要求原始镜像的 SHA-256 为 `4161f9f59b510d5dac34d1e21138e9f904aab0f9ad4b86664ff908ec8e84b8bf`。
+2. 先手动运行工作流验证分支构建。准备发布时，将工作区版本与 `v<版本>` 标签对齐，再将标签推送到本仓库。首个候选标签是 `v0.5.2`。实机当前也为 `0.5.2`，首发后可先用已验证的 r16（`0.5.1`）启动 Recovery，再测试发现并安装 `v0.5.2`。
+3. 工作流发布 `skyward-v<版本>-raphael-dynamic-helium.zip` 和 `SHA256SUMS`。Recovery 使用匿名 GitHub API，因此 Release 及其资产须公开可读。在手机进入「设置 → Skyward 更新」，下载后会验证 GitHub 提供的资产 SHA-256 以及镜像内的 `raphael_retrofit` 配置，再写入并回读单槽 `recovery`。
+
+本地复现使用 WSL 或 Linux 的 Rust 和 Android NDK 环境。构建目录需为新目录。
+
+```bash
+bash scripts/build-raphael.sh --dynamic /path/to/twrp_d_3_By_Helium_Studio.img target/raphael-dynamic
+bash scripts/package-raphael-dynamic.sh target/raphael-dynamic
+```
+
+本地 r17 ZIP 的 SHA-256 为 `2c07ae885c8c836e3fceb2b235c6d708be70821055abd3006b1682f0d8b837f5`，相关 Rust 测试 570 项通过。当前电脑无法连接 `github.com:443`，分支推送、Actions 运行和公开 Release 待远端恢复后验证。

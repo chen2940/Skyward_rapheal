@@ -17,6 +17,8 @@ diagonal = 6.39
 # The stock panel DTBO lacks the later Xiaomi normal-maximum properties.
 stock_backlight_range = true
 synchronous_kms = true
+# The retrofit kernel can leave the panel black after a DRM power cycle.
+keep_kms_active = true
 # Software composition misses the 60 Hz frame budget on the four efficiency cores.
 render_cpus = [4, 5, 6, 7]
 
@@ -29,6 +31,18 @@ sources = ["vendor"]
 
 [firmware]
 partition = "modem"
+
+[wlan]
+raphael_radio = true
+modules = []
+firmware = [
+    { name = "wlan/qca_cld/WCNSS_qcom_cfg.ini", path = "/vendor/etc/wifi/WCNSS_qcom_cfg.ini" },
+    { name = "wlan/qca_cld/wlan_mac.bin", partition = "persist", path = "wlan/wlan_mac.bin", optional = true },
+]
+interface = "wlan0"
+supplicant = "/system/bin/skyward-wpa_supplicant"
+wpa3 = false
+probe = "http://connect.rom.miui.com/generate_204"
 
 [backup]
 efs = ["modemst1", "modemst2", "fsg", "fsc", "persist"]

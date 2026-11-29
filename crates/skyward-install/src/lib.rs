@@ -68,6 +68,8 @@ pub struct Options {
     /// A zip with an install script runs only if it was signed with one of
     /// the keys the phone's updates are signed with.
     pub signed: bool,
+    /// Raphael retrofit can run a legacy ZIP updater after releasing its logical mounts.
+    pub raphael_retrofit: bool,
 }
 
 /// What the installer tells the screen, in the order it happens.

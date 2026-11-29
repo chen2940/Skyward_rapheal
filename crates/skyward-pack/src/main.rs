@@ -164,6 +164,14 @@ fn main() -> Result<()> {
                     && hex::encode(Sha256::digest(std::fs::read(&stock)?)) == RAPHAEL_RETROFIT_BASE,
                     "Raphael retrofit requires the 64 MiB Helium Studio twrp_d_3 recovery base");
                 rd.entries.retain(|e| e.name != "twres" && !e.name.starts_with("twres/"));
+                // This device has a real cache partition. Avoid routing writes
+                // meant for it into userdata through the base ramdisk's symlink.
+                const INIT_RC: &str = "system/etc/init/hw/init.rc";
+                let init = rd.find(INIT_RC).context("the Raphael ramdisk has no init.rc")?;
+                let text = std::str::from_utf8(&init.data).context("read Raphael init.rc")?;
+                ensure!(text.lines().filter(|line| line.trim() == "symlink /data/cache /cache").count() == 1,
+                    "unexpected Raphael cache initialization");
+                rd.replace(INIT_RC, text.replace("symlink /data/cache /cache", "mkdir /cache 0770 system cache").into_bytes())?;
             } else if let Some(e) = rd.entries.iter().find(|e| e.name == "FFiles" || e.name.starts_with("twres")) {
                 anyhow::bail!("{} holds {}, which is not a stock recovery", stock.display(), e.name);
             }

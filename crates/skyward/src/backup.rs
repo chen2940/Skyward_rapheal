@@ -6,7 +6,7 @@ use skyward_backup::archive::{self, Others, Skipped};
 use skyward_backup::store::{self, Reader, Stored, Writer};
 use skyward_backup::{Item, Manifest, Part, FOLDER, FORMAT, FORMAT_WITHOUT_STORAGE};
 use skyward_block::{mount, BY_NAME};
-use skyward_crypto::data::SHARED_STORAGE;
+use skyward_crypto::data::{SDCARD, SHARED_STORAGE};
 use skyward_files::{Cancelled, Ownership};
 use skyward_vab::{Slot, SnapshotState};
 use std::cell::Cell;
@@ -120,10 +120,33 @@ fn storage_skipped() -> Skipped {
     Skipped::new(&paths)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    Slotted,
+    Static,
+    RaphaelRetrofit,
+}
+
+impl Layout {
+    pub fn for_device(cfg: &skyward_config::DeviceConfig) -> Self {
+        if cfg.raphael_retrofit {
+            Self::RaphaelRetrofit
+        } else if crate::standalone::enabled(cfg) {
+            Self::Static
+        } else {
+            Self::Slotted
+        }
+    }
+
+    pub fn only_a(self) -> bool {
+        self != Self::Slotted
+    }
+}
+
 pub struct BackupTask {
     /// Which of [`Part::ALL`] to take.
     pub parts: [bool; 5],
-    pub stock_only_a: bool,
+    pub layout: Layout,
     /// The folder of backups at the place chosen; this one goes into a
     /// folder of its own there, called `stamp`.
     pub into: PathBuf,
@@ -149,7 +172,7 @@ pub struct BackupTask {
 }
 
 pub struct RestoreTask {
-    pub stock_only_a: bool,
+    pub layout: Layout,
     pub folder: PathBuf,
     /// Which of [`Part::ALL`] to restore.
     pub parts: [bool; 5],
@@ -368,8 +391,11 @@ fn no_update() -> Result<()> {
 
 fn backup(t: BackupTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<PathBuf> {
     let [boot, system, data, media, efs] = t.parts;
-    let slot = if t.stock_only_a {
-        ensure!(t.remount.is_some(), "Only-A backups require USB OTG");
+    let slot = if t.layout.only_a() {
+        if t.remount.is_none() {
+            ensure!(t.layout == Layout::RaphaelRetrofit, "Only-A backups require USB OTG");
+            require_internal_backup(&t.device, &t.into)?;
+        }
         None
     } else {
         Some(skyward_vab::current_slot()?.context("not an A/B phone")?)
@@ -383,8 +409,12 @@ fn backup(t: BackupTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<Pa
     // What the parts' files take uncompressed: the bytes each holds, and
     // the data partition's archive headers.
     let mut needed = 0;
-    if t.stock_only_a && (boot || system || efs) {
-        for (part, name, device) in crate::standalone::backup_devices(t.device == "raphael", boot, system, efs)? {
+    if t.layout.only_a() && (boot || system || efs) {
+        let devices = match t.layout {
+            Layout::RaphaelRetrofit => crate::retrofit::backup_devices(boot, system, efs)?,
+            _ => crate::standalone::backup_devices(t.device == "raphael", boot, system, efs)?,
+        };
+        for (part, name, device) in devices {
             let size = skyward_block::size_bytes(&device)?;
             ensure!(size > 0, "{name} has no readable bytes");
             plan.push((part, name.into(), Source::Block(device), size));
@@ -408,7 +438,7 @@ fn backup(t: BackupTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<Pa
             plan.push((Part::System, base.clone(), Source::Logical(base), size));
         }
     }
-    if t.stock_only_a && (data || media) {
+    if t.layout.only_a() && (data || media) {
         mount::visible(Path::new(DATA))?.context("decrypt userdata before backing up its files")?;
     }
     if data {
@@ -417,6 +447,9 @@ fn backup(t: BackupTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<Pa
         needed += entries * ENTRY_BYTES;
     }
     if media {
+        if t.layout.only_a() {
+            mount::visible(Path::new(SDCARD))?.context("open internal storage before backing up its files")?;
+        }
         let (bytes, entries) = archive::measure(Path::new(SHARED_STORAGE), &storage_skipped, cancel).context("measure internal storage's files")?;
         plan.push((Part::Media, "media".into(), Source::Media, bytes));
         needed += entries * ENTRY_BYTES;
@@ -484,7 +517,7 @@ fn backup(t: BackupTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<Pa
                 }
                 items.push(Item { part: *part, name: name.clone(), stored: writer.finish()? });
             }
-            if t.verify || t.stock_only_a {
+            if t.verify || t.layout.only_a() {
                 for (k, item) in items.iter().enumerate() {
                     let mut telling = Telling::new(tell, k, item.stored.size, true);
                     check(&folder, &item.stored, cancel, &mut telling).with_context(|| format!("check {}", item.name))?;
@@ -553,16 +586,23 @@ impl<R: Read> Read for Counted<'_, R> {
 }
 
 fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<Vec<PathBuf>> {
+    if t.layout.only_a() {
+        let usb = Path::new(skyward_ui::app::USB_DRIVE);
+        if t.layout == Layout::RaphaelRetrofit && t.folder.starts_with(SDCARD) {
+            require_internal_backup(&t.device, &t.folder)?;
+        } else {
+            crate::usb_output::check(usb, &t.folder)?;
+        }
+    }
     let manifest = Manifest::read(&t.folder)?;
     if manifest.device != t.device {
         return Err(Refusal::OtherPhone(manifest.device).into());
     }
-    let slot = if t.stock_only_a {
+    let slot = if t.layout.only_a() {
         ensure!(manifest.slot == skyward_backup::STATIC_SLOT, "this backup was not made on an Only-A layout");
         ensure!(!t.parts[index(Part::Boot)] && !t.parts[index(Part::System)] && !t.parts[index(Part::Efs)],
             "Only-A restore supports userdata and internal storage files");
-        crate::usb_output::check(Path::new(skyward_ui::app::USB_DRIVE), &t.folder)?;
-        require_writable_userdata(&t.device)?;
+        require_writable_userdata(&t.device, t.layout)?;
         None
     } else {
         ensure!(Slot::from_suffix(&manifest.slot).is_some(), "this backup has no restorable A/B slot marker");
@@ -615,8 +655,8 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<
         let mut telling = Telling::new(tell, k, item.stored.size, true);
         check(&t.folder, &item.stored, cancel, &mut telling).with_context(|| format!("check {}", item.name))?;
     }
-    if t.stock_only_a {
-        require_writable_userdata(&t.device)?;
+    if t.layout.only_a() {
+        require_writable_userdata(&t.device, t.layout)?;
     }
     for item in items.iter().filter(|i| matches!(i.part, Part::Boot | Part::Efs)) {
         let device = target(item, slot.context("no A/B slot for partition restore")?);
@@ -672,15 +712,27 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<
     Ok(unmade)
 }
 
+/// The shared-storage path must reach the mounted physical userdata, and
+/// directories below it must not redirect an internal backup elsewhere.
+fn require_internal_backup(device: &str, path: &Path) -> Result<()> {
+    require_writable_userdata(device, Layout::RaphaelRetrofit)?;
+    let data = mount::visible(Path::new(DATA))?.context("userdata is not mounted")?;
+    let sdcard = mount::visible(Path::new(SDCARD))?.context("open internal storage first")?;
+    ensure!(sdcard.device == data.device && sdcard.root.starts_with("/media") && !sdcard.read_only,
+        "internal storage does not reach writable userdata");
+    crate::usb_output::direct_dirs(Path::new(SDCARD), path)
+}
+
 /// Check the destination before archive verification and again before writing.
-fn require_writable_userdata(device: &str) -> Result<()> {
+fn require_writable_userdata(device: &str, layout: Layout) -> Result<()> {
     let visible = mount::visible(Path::new(DATA))?.context("decrypt userdata before restoring files")?;
     ensure!(!visible.read_only && visible.root == Path::new("/"),
         "restoring files requires an initialized, writable userdata filesystem");
     if device == "raphael" {
         let physical = skyward_block::devnum(partition("userdata"))?;
-        ensure!(visible.device == physical && visible.filesystem == "ext4",
-            "restore requires the current physical userdata partition");
+        let filesystem = visible.filesystem.as_str();
+        let supported = filesystem == "ext4" || (layout == Layout::RaphaelRetrofit && filesystem == "f2fs");
+        ensure!(visible.device == physical && supported, "restore requires the current physical userdata partition");
     }
     Ok(())
 }
@@ -1008,6 +1060,60 @@ mod tests {
         }
         assert_eq!(fs::read(afresh.join(STORAGE).join("0/DCIM/Camera/IMG_0001.jpg")).unwrap(), b"a photo");
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "run on the Raphael retrofit with unshare -m, in a private mount namespace"]
+    fn live_raphael_retrofit_backup() -> Result<()> {
+        ensure!(fs::read_link("/proc/self/ns/mnt")? != fs::read_link("/proc/1/ns/mnt")?, "run in a private mount namespace");
+        if unsafe { libc::mount(std::ptr::null(), c"/".as_ptr(), std::ptr::null(), libc::MS_REC | libc::MS_PRIVATE, std::ptr::null()) } != 0 {
+            return Err(io::Error::last_os_error()).context("stop propagating test mounts");
+        }
+        let devices = crate::retrofit::backup_devices(false, true, false)?;
+        assert_eq!(devices.iter().map(|(_, name, _)| *name).collect::<Vec<_>>(), ["system", "vendor"]);
+        for (part, _, path) in devices {
+            assert_eq!(part, Part::System);
+            assert!(skyward_block::size_bytes(path)? > 0);
+        }
+
+        let temp = tempfile::tempdir_in("/tmp")?;
+        let at = temp.path();
+        mount::mount(Path::new("tmpfs"), at, "tmpfs", &["ro".into(), "size=384m".into()])?;
+        let result = (|| -> Result<()> {
+            let checked = Cell::new(false);
+            let folder = backup(BackupTask {
+                parts: [true, false, false, false, false],
+                layout: Layout::RaphaelRetrofit,
+                into: at.to_owned(),
+                stamp: "test".into(),
+                ownership: Ownership::Kept,
+                compress: false,
+                verify: false,
+                remount: Some(at.to_owned()),
+                made: 0,
+                device: "raphael".into(),
+                system: None,
+                android: None,
+                efs: Vec::new(),
+                skipped: Vec::new(),
+            }, &|event| {
+                if matches!(event, Event::At { checking: true, .. }) {
+                    checked.set(true);
+                }
+            }, &AtomicBool::new(false))?;
+            assert!(checked.get(), "Only-A backups always verify their output");
+            assert!(mount::visible(at)?.is_some_and(|m| m.read_only));
+            let manifest = Manifest::read(&folder)?;
+            assert_eq!(manifest.slot, skyward_backup::STATIC_SLOT);
+            let expected = ["boot", "recovery", "dtbo", "vbmeta"];
+            assert_eq!(manifest.items.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(), expected);
+            for item in &manifest.items {
+                assert_eq!(item.stored.size, skyward_block::size_bytes(super::partition(&item.name))?);
+            }
+            Ok(())
+        })();
+        mount::umount(at)?;
+        result
     }
 
     #[test]

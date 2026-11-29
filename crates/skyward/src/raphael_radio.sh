@@ -5,7 +5,8 @@ export PATH=/system/bin:/vendor/bin
 umask 077
 ready=$1
 owned_module=$2
-shift 2
+runtime=$3
+shift 3
 base=$(mktemp -d /tmp/skyward-raphael-radio.XXXXXX)
 # The stock services can drop privileges and still need to traverse /dev aliases.
 chmod 0711 "$base"
@@ -13,8 +14,17 @@ children=''
 loops=''
 old_system_node=''
 old_system_mounted=0
+wlan_command() {
+    # The kernel control device expects the whole NUL-terminated command
+    # in one write. A shell printf can write it in pieces.
+    printf '%s\000' "$1" > "$base/wlan-command"
+    dd if="$base/wlan-command" of=/dev/wlan bs="$((${#1} + 1))" count=1 conv=notrunc status=none
+}
 cleanup() {
     rm -f "$ready"
+    if [ "$runtime" = retrofit ] && [ -c /dev/wlan ]; then
+        wlan_command OFF || :
+    fi
     # Remove the module while its modem service is still running. Otherwise
     # the ICNSS recovery path retains stale interfaces for the next enable.
     if [ "$owned_module" = 1 ] && [ -d /sys/module/wlan ]; then
@@ -27,6 +37,7 @@ cleanup() {
     wait || :
     umount -l "$base/binder" 2>/dev/null || :
     umount -l "$base/dev" 2>/dev/null || :
+    rm -f "$base/wlan-command"
     rm -rf "$base/rmt-dev"
     rmdir "$base/old-system" 2>/dev/null || :
     rmdir "$base/binder" "$base/dev" "$base" 2>/dev/null || :
@@ -50,58 +61,69 @@ for node in binder hwbinder vndbinder; do
     ln -s "$base/binder/$node" "/dev/$node"
 done
 
-system=/system_root/system
-has_radio_runtime() {
-    [ -x "$system/bin/servicemanager" ] && [ -x "$system/bin/hwservicemanager" ] &&
-    [ -x "$system/apex/com.android.runtime/bin/linker64" ] &&
-    [ -d "$system/apex/com.android.vndk.current/lib64" ] && [ -d "$system/etc" ] && [ -d "$system/lib64" ]
-}
-property_from() {
-    awk -F= -v name="$1" '$1 == name { print $2; exit }' "$2"
-}
-if ! awk '$2 == "/system_root" { found=1 } END { exit !found }' /proc/mounts; then
-    mkdir -p /system_root
-    mount -t ext4 -o ro,noload,nosuid,nodev /dev/block/bootdevice/by-name/system /system_root || :
-fi
-if ! has_radio_runtime; then
-    if [ "$#" != 3 ]; then
-        echo 'The system partition has no Raphael WLAN runtime' >&2
-        exit 1
-    fi
-    mkdir "$base/old-system"
-    old_system_node=$(losetup -r -s -f -o "$2" -S "$3" "$1")
-    mount -t ext4 -o ro,noload,nosuid,nodev "$old_system_node" "$base/old-system"
-    old_system_mounted=1
-    system="$base/old-system/system"
-    has_radio_runtime || { echo 'The old MIUI system has no Raphael WLAN runtime' >&2; exit 1; }
-    vendor_build=$(property_from ro.vendor.build.fingerprint /vendor/build.prop)
-    case "$vendor_build" in
-        Xiaomi/raphael/raphael:11/*) ;;
-        *) echo 'The old WLAN runtime requires its MIUI Android 11 vendor' >&2; exit 1 ;;
-    esac
-    test "$(property_from ro.system.build.fingerprint "$system/build.prop")" = "$vendor_build" || {
-        echo 'The old WLAN runtime and current vendor builds differ' >&2; exit 1;
+if [ "$runtime" = retrofit ]; then
+    system=/system
+    linker=/system/bin/linker64
+    system_lib=/system/lib64
+    vendor_lib=/vendor/lib64:$system_lib
+    vndservicemanager=/system/bin/vndservicemanager
+    echo 'Raphael WLAN runtime: recovery ramdisk'
+else
+    system=/system_root/system
+    has_radio_runtime() {
+        [ -x "$system/bin/servicemanager" ] && [ -x "$system/bin/hwservicemanager" ] &&
+        [ -x "$system/apex/com.android.runtime/bin/linker64" ] &&
+        [ -d "$system/apex/com.android.vndk.current/lib64" ] && [ -d "$system/etc" ] && [ -d "$system/lib64" ]
     }
-    echo 'Raphael WLAN runtime: old MIUI system in vendor (read-only)'
+    property_from() {
+        awk -F= -v name="$1" '$1 == name { print $2; exit }' "$2"
+    }
+    if ! awk '$2 == "/system_root" { found=1 } END { exit !found }' /proc/mounts; then
+        mkdir -p /system_root
+        mount -t ext4 -o ro,noload,nosuid,nodev /dev/block/bootdevice/by-name/system /system_root || :
+    fi
+    if ! has_radio_runtime; then
+        if [ "$#" != 3 ]; then
+            echo 'The system partition has no Raphael WLAN runtime' >&2
+            exit 1
+        fi
+        mkdir "$base/old-system"
+        old_system_node=$(losetup -r -s -f -o "$2" -S "$3" "$1")
+        mount -t ext4 -o ro,noload,nosuid,nodev "$old_system_node" "$base/old-system"
+        old_system_mounted=1
+        system="$base/old-system/system"
+        has_radio_runtime || { echo 'The old MIUI system has no Raphael WLAN runtime' >&2; exit 1; }
+        vendor_build=$(property_from ro.vendor.build.fingerprint /vendor/build.prop)
+        case "$vendor_build" in
+            Xiaomi/raphael/raphael:11/*) ;;
+            *) echo 'The old WLAN runtime requires its MIUI Android 11 vendor' >&2; exit 1 ;;
+        esac
+        test "$(property_from ro.system.build.fingerprint "$system/build.prop")" = "$vendor_build" || {
+            echo 'The old WLAN runtime and current vendor builds differ' >&2; exit 1;
+        }
+        echo 'Raphael WLAN runtime: old MIUI system in vendor (read-only)'
+    fi
+    mount -t tmpfs -o mode=0755 tmpfs /apex
+    mkdir /apex/com.android.runtime /apex/com.android.vndk.v30
+    mount --bind "$system/apex/com.android.runtime" /apex/com.android.runtime
+    mount --bind "$system/apex/com.android.vndk.current" /apex/com.android.vndk.v30
+    mount --bind "$system/lib64" /system/lib64
+    mount --bind "$system/etc" /system/etc
+    if [ "$#" = 3 ] && [ ! -s /system/etc/selinux/plat_hwservice_contexts ]; then
+        mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs /system/etc/selinux
+        printf '%s\n' \
+            'android.hidl.base::IBase u:object_r:hidl_base_hwservice:s0' \
+            'android.hidl.manager::IServiceManager u:object_r:hidl_manager_hwservice:s0' \
+            'android.hidl.token::ITokenManager u:object_r:hidl_token_hwservice:s0' \
+            > /system/etc/selinux/plat_hwservice_contexts
+        chmod 0644 /system/etc/selinux/plat_hwservice_contexts
+    fi
+    linker=/apex/com.android.runtime/bin/linker64
+    system_lib=/apex/com.android.runtime/lib64/bionic:/system/lib64:/system/lib64/bootstrap
+    vendor_lib=/vendor/lib64:/apex/com.android.vndk.v30/lib64:$system_lib
+    vndservicemanager=/vendor/bin/vndservicemanager
+
 fi
-mount -t tmpfs -o mode=0755 tmpfs /apex
-mkdir /apex/com.android.runtime /apex/com.android.vndk.v30
-mount --bind "$system/apex/com.android.runtime" /apex/com.android.runtime
-mount --bind "$system/apex/com.android.vndk.current" /apex/com.android.vndk.v30
-mount --bind "$system/lib64" /system/lib64
-mount --bind "$system/etc" /system/etc
-if [ "$#" = 3 ] && [ ! -s /system/etc/selinux/plat_hwservice_contexts ]; then
-    mount -t tmpfs -o mode=0755,nosuid,nodev,noexec tmpfs /system/etc/selinux
-    printf '%s\n' \
-        'android.hidl.base::IBase u:object_r:hidl_base_hwservice:s0' \
-        'android.hidl.manager::IServiceManager u:object_r:hidl_manager_hwservice:s0' \
-        'android.hidl.token::ITokenManager u:object_r:hidl_token_hwservice:s0' \
-        > /system/etc/selinux/plat_hwservice_contexts
-    chmod 0644 /system/etc/selinux/plat_hwservice_contexts
-fi
-linker=/apex/com.android.runtime/bin/linker64
-system_lib=/apex/com.android.runtime/lib64/bionic:/system/lib64:/system/lib64/bootstrap
-vendor_lib=/vendor/lib64:/apex/com.android.vndk.v30/lib64:$system_lib
 
 mount -t tmpfs -o mode=0755,size=32m,nosuid,nodev,noexec tmpfs /data
 mkdir -p /mnt/vendor/persist /data/vendor/wifi/wlan_logs /data/vendor/pddump /data/vendor/tombstones/rfs/modem
@@ -116,7 +138,7 @@ start() {
 }
 start "$system_lib" "$system/bin/servicemanager"
 start "$system_lib" "$system/bin/hwservicemanager"
-start "$vendor_lib" /vendor/bin/vndservicemanager /dev/vndbinder
+start "$vendor_lib" "$vndservicemanager" /dev/vndbinder
 start "$vendor_lib" /vendor/bin/qrtr-ns -f
 sleep 1
 start "$vendor_lib" /vendor/bin/pd-mapper
@@ -148,6 +170,7 @@ sleep 1
 # without IPA, but the factory WLAN module fails its probe in that state.
 test -c /dev/ipa
 printf 1 > /dev/ipa
+firmware_started_at=$(cut -d " " -f1 /proc/uptime)
 start "$vendor_lib" /vendor/bin/pm-service
 sleep 1
 start "$vendor_lib" /vendor/bin/pm-proxy
@@ -163,17 +186,42 @@ check_children() {
 }
 
 remaining=25
+requested=0
 while [ "$remaining" -gt 0 ]; do
     check_children
-    services=$(LD_LIBRARY_PATH="$vendor_lib" "$linker" /vendor/bin/qrtr-lookup)
-    if printf '%s\n' "$services" | awk '$1 == 69 { found=1 } END { exit !found }' && [ -d /sys/class/net/wlan0 ]; then
-        touch "$ready"
-        break
+    if [ "$runtime" = retrofit ]; then
+        # QRTR service 69 appears before ICNSS has loaded the board data.
+        # An early ON can return success without starting the built-in driver.
+        # Ignore ready messages left behind by earlier Wi-Fi sessions.
+        if [ "$requested" = 0 ] && dmesg | awk -v start="$firmware_started_at" '
+            /icnss: WLAN FW is ready/ {
+                t=$0
+                sub(/^\[ */, "", t)
+                if (t+0 >= start) found=1
+            }
+            END { exit !found }
+        '; then
+            sleep 2
+            test -c /dev/wlan
+            wlan_command ON
+            requested=1
+            echo 'Requested WLAN driver start after ICNSS firmware ready'
+        fi
+        if [ "$requested" = 1 ] && [ -d /sys/class/net/wlan0 ]; then
+            touch "$ready"
+            break
+        fi
+    else
+        services=$(LD_LIBRARY_PATH="$vendor_lib" "$linker" /vendor/bin/qrtr-lookup)
+        if printf '%s\n' "$services" | awk '$1 == 69 { found=1 } END { exit !found }' && [ -d /sys/class/net/wlan0 ]; then
+            touch "$ready"
+            break
+        fi
     fi
     remaining=$((remaining - 1))
     sleep 1
 done
-test -f "$ready" || { echo 'WLFW did not publish service 69 and wlan0'; exit 1; }
+test -f "$ready" || { echo 'WLFW did not bring up wlan0'; exit 1; }
 while :; do
     check_children
     sleep 1 &

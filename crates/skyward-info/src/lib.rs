@@ -155,7 +155,7 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
         Some("unlocked") => Some(true),
         Some(other) => bail!("androidboot.vbmeta.device_state {other:?}"),
     };
-    let system = SystemProps::current()?;
+    let system = SystemProps::current(cfg)?;
     Ok(DeviceInfo {
         // The system names the exact edition; the configured model covers a
         // system whose partitions are not mounted.
@@ -240,12 +240,13 @@ impl SystemProps {
     /// A recovery has to come up whatever state the installed system's
     /// partitions are in, so properties that cannot be read are none, as
     /// where nothing is mounted, and the log is told why.
-    fn current() -> Result<SystemProps> {
+    fn current(cfg: &DeviceConfig) -> Result<SystemProps> {
         if !skyward_config::ramdisk::in_recovery() {
             return Ok(SystemProps::Running);
         }
         let read = match skyward_vab::current_slot()? {
             Some(slot) => installed_props(slot),
+            None if cfg.raphael_retrofit => retrofit_props(),
             None => Ok(HashMap::new()),
         };
         let why = read.as_ref().err().map(|e| format!("{e:#}"));
@@ -282,15 +283,37 @@ pub fn installed_props(slot: Slot) -> Result<HashMap<String, String>> {
     };
     let mut parts = skyward_vab::mounted_partitions(slot)?;
     parts.sort_by_key(|m| PROP_ORDER.iter().position(|b| *b == base(m)).unwrap_or(PROP_ORDER.len()));
+    partition_props(parts.iter().map(|m| (base(m), m.mount_point.as_path())))
+}
+
+fn retrofit_props() -> Result<HashMap<String, String>> {
+    let mut parts = Vec::new();
+    for (name, point) in [
+        ("system", "/system_root"), ("system_ext", "/system_ext"),
+        ("vendor", "/vendor"), ("odm", "/odm"), ("product", "/product"),
+    ] {
+        let point = Path::new(point);
+        let Some(visible) = skyward_block::mount::visible(point)? else { continue };
+        let dm_name = format!("skyward-retrofit-{name}");
+        if visible.read_only && visible.root == Path::new("/")
+            && skyward_block::dm::status(&dm_name)? == Some(visible.device)
+        {
+            parts.push((name.to_owned(), point));
+        }
+    }
+    partition_props(parts)
+}
+
+fn partition_props<'a>(parts: impl IntoIterator<Item = (String, &'a Path)>) -> Result<HashMap<String, String>> {
     let mut props: HashMap<String, String> = skyward_sys::props(BOOT_PROPS).into_iter().collect();
-    for m in &parts {
-        let files: &[&str] = match base(m).as_str() {
-            "system" => &["system/build.prop"],
+    for (name, point) in parts {
+        let files: &[&str] = match name.as_str() {
+            "system" => &["build.prop", "system/build.prop"],
             "vendor" => &["default.prop", "build.prop"],
-            _ => &["etc/build.prop"],
+            _ => &["etc/build.prop", "build.prop"],
         };
         for f in files {
-            let path = m.mount_point.join(f);
+            let path = point.join(f);
             match fs::metadata(&path) {
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => return Err(e).with_context(|| format!("stat {}", path.display())),

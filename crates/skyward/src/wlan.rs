@@ -61,7 +61,6 @@ const RETRY: Duration = Duration::from_secs(10);
 
 /// What the screen asks of the WLAN.
 pub enum Command {
-    On,
     Off,
     Scan,
     Join { ssid: Vec<u8>, name: String, security: Security, password: String },
@@ -72,6 +71,7 @@ pub enum Command {
 /// how far the network joined reaches, or that the screen has let the
 /// thread go.
 enum Inbox {
+    On(Arc<()>),
     Command(Command),
     Address(u64, Result<Asked>),
     Reach(u64, Reach),
@@ -93,6 +93,8 @@ enum Report {
 pub struct Worker {
     /// What the thread is asked, each of which wakes it.
     inbox: Teller<Inbox>,
+    /// Cloned into queued starts and held until the radio is torn down.
+    partition_use: Arc<()>,
     /// What the screen is told. The thread is waited for once it has been
     /// asked to end.
     worker: worker::Worker<Report>,
@@ -103,18 +105,26 @@ impl Worker {
     /// driver's modules are found in, `libraries` the bundle of the vendor
     /// interface's libraries, and `servers` where the DNS servers the
     /// network gives are kept for whoever looks names up.
-    pub fn start(cfg: Config, modules: Vec<PathBuf>, libraries: Option<PathBuf>, servers: Servers) -> Result<Worker> {
+    pub fn start(cfg: Config, retrofit: bool, modules: Vec<PathBuf>, libraries: Option<PathBuf>, servers: Servers) -> Result<Worker> {
         let (inbox, asked) = worker::telling().context("make the WLAN thread's inbox")?;
         let back = inbox.clone();
         let worker = worker::Worker::start("wlan", move |tell| {
-            let mut s = Station { cfg, modules, libraries, servers, state: Wlan::default(), running: None, back, tell };
+            let mut s = Station { cfg, retrofit, modules, libraries, servers, state: Wlan::default(), running: None, back, tell };
             s.run(&asked);
         })?;
-        Ok(Worker { inbox, worker })
+        Ok(Worker { inbox, worker, partition_use: Arc::new(()) })
+    }
+
+    pub fn enable(&self) {
+        self.inbox.tell(Inbox::On(self.partition_use.clone()));
     }
 
     pub fn send(&self, c: Command) {
         self.inbox.tell(Inbox::Command(c));
+    }
+
+    pub fn uses_partitions(&self) -> bool {
+        Arc::strong_count(&self.partition_use) > 1
     }
 
     /// Readable while the screen has something to be told.
@@ -165,6 +175,8 @@ struct Running {
     /// What had gone over the interface when last counted, while it has an
     /// address.
     counted: Option<Counted>,
+    // Drop after the radio, which retains vendor and modem mounts.
+    _partition_use: Arc<()>,
 }
 
 /// The interface's totals in and out, in bytes, and when they were read.
@@ -197,6 +209,7 @@ impl Held {
 
 struct Station {
     cfg: Config,
+    retrofit: bool,
     modules: Vec<PathBuf>,
     libraries: Option<PathBuf>,
     servers: Servers,
@@ -223,6 +236,7 @@ impl Station {
             }
             for message in asked.take() {
                 match message {
+                    Inbox::On(partition_use) => self.on(partition_use),
                     Inbox::Command(c) => self.command(c),
                     Inbox::Address(n, answer) => self.addressed(n, answer),
                     Inbox::Reach(n, reach) => self.reached(n, reach),
@@ -254,7 +268,6 @@ impl Station {
 
     fn command(&mut self, c: Command) {
         match c {
-            Command::On => self.on(),
             Command::Off => self.off(),
             Command::Scan => {
                 if let Some(r) = &self.running {
@@ -286,13 +299,13 @@ impl Station {
         }
     }
 
-    fn on(&mut self) {
+    fn on(&mut self, partition_use: Arc<()>) {
         if self.running.is_some() {
             return;
         }
         self.state.power = Power::Starting;
         self.tell.tell(Report::Wlan(self.state.clone()));
-        match self.start() {
+        match self.start(partition_use) {
             Ok(r) => {
                 self.running = Some(r);
                 self.state.power = Power::On;
@@ -305,8 +318,8 @@ impl Station {
         }
     }
 
-    fn start(&self) -> Result<Running> {
-        let radio = bring_up(&self.cfg, &self.modules)?;
+    fn start(&self, partition_use: Arc<()>) -> Result<Running> {
+        let radio = bring_up(&self.cfg, self.retrofit, &self.modules)?;
         let mut child = start_supplicant(&self.cfg, self.libraries.as_deref())?;
         let socket = Path::new(HOME).join("sockets").join(&self.cfg.interface);
         let connected = (|| -> Result<(Control, Control)> {
@@ -344,6 +357,7 @@ impl Station {
             retry_at: None,
             polled_at: Instant::now(),
             counted: None,
+            _partition_use: partition_use,
         })
     }
 
@@ -644,7 +658,7 @@ impl Station {
 
 /// Load the driver where its interface is not there yet, and bring the
 /// interface up.
-fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<Option<crate::raphael_radio::Radio>> {
+fn bring_up(cfg: &Config, retrofit: bool, modules: &[PathBuf]) -> Result<Option<crate::raphael_radio::Radio>> {
     let net = Path::new("/sys/class/net").join(&cfg.interface);
     let owned_module = cfg.raphael_radio && !Path::new("/sys/module/wlan").exists();
     if !net.exists() {
@@ -655,7 +669,7 @@ fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<Option<crate::raphael_r
             skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
         }
     }
-    let radio = cfg.raphael_radio.then(|| crate::raphael_radio::Radio::start(owned_module)).transpose()?;
+    let radio = cfg.raphael_radio.then(|| crate::raphael_radio::Radio::start(owned_module, retrofit)).transpose()?;
     if !net.exists() {
         for w in &cfg.writes {
             let path = Path::new(&w.path);

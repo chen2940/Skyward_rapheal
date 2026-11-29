@@ -462,9 +462,14 @@ pub fn mount(cx: &Ctx) -> Frame {
                 Some(failure) => widgets::footnote(&mut c, t, f, list.bottom, &fmt::mount_failure(l, failure)),
                 None => list.bottom,
             };
-            let about = match cx.info.slot.map(|s| s.letter()) {
-                Some(slot) => texts::mount::shows_slot(l, slot),
-                None => l.pick(texts::mount::SHOWS).into(),
+            let about = match (s.raphael_retrofit, cx.info.slot.map(|s| s.letter())) {
+                (true, _) => match l {
+                    Lang::Hans => "逻辑分区以只读方式挂载。可在此打开 Data 解密页面。",
+                    Lang::Hant => "邏輯分割區以唯讀方式掛載。可在此開啟 Data 解密頁面。",
+                    _ => "Logical partitions mount read-only. Open Data here to decrypt it.",
+                }.into(),
+                (false, Some(slot)) => texts::mount::shows_slot(l, slot),
+                (false, None) => l.pick(texts::mount::SHOWS).into(),
             };
             widgets::footnote(&mut c, t, f, y, &about)
         }
@@ -833,9 +838,10 @@ pub fn install(cx: &Ctx) -> Frame {
     let from_usb = Action::Open(Screen::Choose(Place::UsbDrive));
     let mut out = hits(&methods.rows[methods.rows.len() - 3..], &[from_storage, from_usb, Action::Sideload]);
     // A phone that can hold a second system installs one from here too.
-    let what = l.pick(match cx.state.dual_boot {
-        true => texts::install::WHAT_WITH_SECOND_SYSTEM,
-        false => texts::install::WHAT,
+    let what = l.pick(match (cx.state.raphael_retrofit, cx.state.dual_boot) {
+        (true, _) => texts::install::WHAT_RAPHAEL_RETROFIT,
+        (false, true) => texts::install::WHAT_WITH_SECOND_SYSTEM,
+        (false, false) => texts::install::WHAT,
     });
     let y = widgets::footnote(&mut c, t, f, methods.bottom, what);
     let y = widgets::section(&mut c, t, f, y, l.pick(texts::common::OPTIONS));
@@ -1544,7 +1550,7 @@ pub fn backup(cx: &Ctx) -> Frame {
         None => texts::usb_drive::WANTED,
     });
     let usb_row = Row::new(place_name(l, Place::UsbDrive)).subtitle(usb).trail(Trail::Check(s.backup_to == Place::UsbDrive));
-    let places = if s.stock_backup {
+    let places = if s.stock_backup && !s.raphael_retrofit {
         widgets::list(&mut c, t, f, y, &[usb_row])
     } else {
         let storage_row = Row::new(place_name(l, Place::Storage)).subtitle(&storage).trail(Trail::Check(s.backup_to == Place::Storage));
@@ -1563,7 +1569,13 @@ pub fn backup(cx: &Ctx) -> Frame {
         out.push(Hit { rect: options.rows[1], action: Action::Toggle(Switch::Verify) });
     }
     let mut y = widgets::footnote(&mut c, t, f, options.bottom, l.pick(texts::backup::NOTE));
-    if s.stock_backup {
+    if s.raphael_retrofit {
+        y = widgets::footnote(&mut c, t, f, y, l.among(
+            "格式化 Data 或清除内部存储会删除保存在内部存储的备份。",
+            "格式化 Data 或清除內部儲存空間會刪除保存在內部儲存空間的備份。",
+            "Formatting Data or wiping internal storage deletes backups saved in internal storage.",
+        ));
+    } else if s.stock_backup {
         y = widgets::footnote(&mut c, t, f, y, l.among(
             "\u{89e3}\u{5bc6}\u{540e}\u{53ef}\u{5c06} Data \u{548c}\u{5185}\u{90e8}\u{5b58}\u{50a8}\u{5907}\u{4efd}\u{5230} USB OTG\u{3002}",
             "\u{89e3}\u{5bc6}\u{5f8c}\u{53ef}\u{5c07} Data \u{548c}\u{5167}\u{90e8}\u{5132}\u{5b58}\u{5099}\u{4efd}\u{5230} USB OTG\u{3002}",
@@ -1635,11 +1647,11 @@ pub fn restore_backup(cx: &Ctx) -> Frame {
             let y = widgets::info_card(&mut c, t, f, top, &facts);
             if held.device != i.codename {
                 widgets::footnote(&mut c, t, f, y, &texts::backup::refused::other_phone(l, &held.device))
-            } else if !entry.restorable_parts(s.stock_backup).contains(&true) {
+            } else if !entry.restorable_parts(s.stock_backup, s.raphael_retrofit).contains(&true) {
                 widgets::footnote(&mut c, t, f, y, l.pick(texts::restore::STOCK_NOTE))
             } else {
                 let y = widgets::section(&mut c, t, f, y, l.pick(texts::restore::CONTENTS));
-                let allowed = entry.restorable_parts(s.stock_backup);
+                let allowed = entry.restorable_parts(s.stock_backup, s.raphael_retrofit);
                 let kept: Vec<usize> = (0..BACKUP_PARTS.len()).filter(|&k| allowed[k]).collect();
                 let rows: Vec<Row> = kept.iter().map(|&k| Row::new(l.pick(BACKUP_PARTS[k])).trail(Trail::Check(chosen[k]))).collect();
                 let list = widgets::list(&mut c, t, f, y, &rows);
@@ -2371,7 +2383,16 @@ pub fn skyward_update(cx: &Ctx) -> Frame {
     let y = widgets::info_card(&mut c, t, f, y, &[(l.pick(texts::update::CURRENT_VERSION), VERSION.to_string())]);
     let y = widgets::section(&mut c, t, f, y, l.pick(texts::update::ONLINE));
     let y = skyward_online(&mut c, cx, y, &mut out);
-    let points = [l.pick(texts::skyward_update::FROM_GITHUB), l.pick(texts::skyward_update::BOTH_SLOTS), l.pick(texts::skyward_update::REBOOT_TO_USE)];
+    let destination = if cx.state.raphael_retrofit {
+        match l {
+            Lang::Hans => "更新将写入本机的 Recovery 分区。",
+            Lang::Hant => "更新將寫入本機的 Recovery 分割區。",
+            _ => "The update is written to this phone's recovery partition.",
+        }
+    } else {
+        l.pick(texts::skyward_update::BOTH_SLOTS)
+    };
+    let points = [l.pick(texts::skyward_update::FROM_GITHUB), destination, l.pick(texts::skyward_update::REBOOT_TO_USE)];
     let y = widgets::notes(&mut c, t, f, y + t.m.card_gap, l.pick(texts::common::NOTES), &points);
     Frame::new(t, fit(c, t, y), out, l.pick(texts::page::SKYWARD_UPDATE), top)
 }
@@ -2430,6 +2451,11 @@ fn skyward_online(c: &mut Canvas, cx: &Ctx, y: f32, out: &mut Vec<Hit>) -> f32 {
         }
         Some(SkywardJob { outcome: Some(SkywardEnd::Updated(slots)), .. }) => {
             let detail = match slots.as_slice() {
+                [] => match l {
+                    Lang::Hans => format!("已将 {version} 写入 Recovery 分区并校验。"),
+                    Lang::Hant => format!("已將 {version} 寫入 Recovery 分割區並驗證。"),
+                    _ => format!("Wrote and verified {version} in the recovery partition."),
+                },
                 [slot] => texts::skyward_update::in_one(l, version, slot.letter()),
                 [a, b] => texts::skyward_update::in_two(l, version, a.letter(), b.letter()),
                 other => unreachable!("a phone has two slots, and Skyward went into {other:?}"),
@@ -2450,6 +2476,11 @@ fn skyward_online(c: &mut Canvas, cx: &Ctx, y: f32, out: &mut Vec<Hit>) -> f32 {
                 }
                 Some(SkywardEnd::WriteFailed(slots, why)) => {
                     let warning = match slots.as_slice() {
+                        [] => match l {
+                            Lang::Hans => "Recovery 分区写入未完成。",
+                            Lang::Hant => "Recovery 分割區寫入未完成。",
+                            _ => "Writing the recovery partition did not finish.",
+                        }.to_string(),
                         [slot] => texts::skyward_update::partly_one(l, slot.letter()),
                         [a, b] => texts::skyward_update::partly_two(l, a.letter(), b.letter()),
                         other => unreachable!("a phone has two slots, and Skyward was written to {other:?}"),

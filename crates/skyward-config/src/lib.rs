@@ -317,6 +317,9 @@ pub struct Display {
     /// Use blocking DRM commits and the preferred panel mode.
     #[serde(default)]
     pub synchronous_kms: bool,
+    /// Keep the DRM pipeline active while the panel is black and its brightness is zero.
+    #[serde(default)]
+    pub keep_kms_active: bool,
     /// CPUs preferred while composing and presenting frames. Empty uses the scheduler's default.
     #[serde(default)]
     pub render_cpus: Vec<usize>,
@@ -647,9 +650,9 @@ impl DeviceConfig {
         }
         if let Some(wlan) = &cfg.wlan {
             if wlan.raphael_radio {
-                ensure!(cfg.device.codename == "raphael" && !cfg.device.ab && cfg.standalone_vendor
+                ensure!(cfg.device.codename == "raphael" && !cfg.device.ab && (cfg.standalone_vendor || cfg.raphael_retrofit)
                     && cfg.firmware.as_ref().is_some_and(|firmware| firmware.partition == "modem"),
-                    "[wlan] raphael_radio requires the standalone Raphael vendor and modem firmware");
+                    "[wlan] raphael_radio requires a single-slot Raphael vendor and modem firmware");
             }
             ensure!(wlan.probe.starts_with("http://"), "[wlan] probe: {} is not a plain HTTP address", wlan.probe);
             for file in &wlan.firmware {

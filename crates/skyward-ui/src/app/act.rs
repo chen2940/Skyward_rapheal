@@ -80,6 +80,10 @@ impl App {
                 }
                 let row = &self.state.mounts.as_ref().expect("a partition toggled is one the page lists")[i];
                 let base = row.base.clone();
+                if base == "data" && !row.mounted && self.state.raphael_retrofit {
+                    self.open(Screen::Decrypt);
+                    return self.arrive_at(Screen::Decrypt);
+                }
                 return vec![if row.mounted { Effect::Unmount(base) } else { Effect::Mount(base) }];
             }
             Action::RebootTarget(i) => {
@@ -268,7 +272,7 @@ impl App {
             // All a backup holds is ticked to restore at first.
             Action::OpenBackup(i) => {
                 let entry = self.state.backups[i].clone();
-                let parts = entry.restorable_parts(self.state.stock_backup);
+                let parts = entry.restorable_parts(self.state.stock_backup, self.state.raphael_retrofit);
                 self.state.restore = Some((entry, parts));
                 self.state.asking_delete = false;
                 self.open(Screen::RestoreBackup);
@@ -768,7 +772,7 @@ impl App {
                 // back into a data partition that is open: one erased is
                 // made again by the system, as it next starts.
                 let files = parts[DATA_PART] || parts[MEDIA_PART];
-                let allowed = entry.restorable_parts(self.state.stock_backup);
+                let allowed = entry.restorable_parts(self.state.stock_backup, self.state.raphael_retrofit);
                 if !allowed.contains(&true) || parts.iter().zip(allowed).any(|(&chosen, allowed)| chosen && !allowed) {
                     self.say(l.pick(texts::restore::STOCK_NOTE), now);
                 } else if !parts.contains(&true) {

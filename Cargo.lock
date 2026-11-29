@@ -2457,7 +2457,7 @@ checksum = "33f4fe9184a62d842c9ef383018f3306d8ba224fd9d836f56d7288308847c256"
 
 [[package]]
 name = "skyward"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -2486,13 +2486,13 @@ dependencies = [
  "skyward-vab",
  "tempfile",
  "ureq",
- "zip 8.6.0",
+ "zip",
  "zstd",
 ]
 
 [[package]]
 name = "skyward-backup"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "hex",
@@ -2507,7 +2507,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-binder"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "libc",
@@ -2516,7 +2516,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-block"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "hex",
@@ -2528,7 +2528,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-bootimg"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "abootimg-oxide",
  "anyhow",
@@ -2543,7 +2543,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-config"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "serde",
@@ -2552,7 +2552,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-crypto"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -2568,7 +2568,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-files"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "libc",
@@ -2576,7 +2576,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-info"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "libc",
@@ -2591,7 +2591,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-install"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "abootimg-oxide",
  "android-sparse-image",
@@ -2617,13 +2617,13 @@ dependencies = [
  "tempfile",
  "x509-cert",
  "zerocopy",
- "zip 8.6.0",
+ "zip",
  "zstd",
 ]
 
 [[package]]
 name = "skyward-lp"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "sha2 0.10.9",
@@ -2632,7 +2632,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-modules"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "libc",
@@ -2641,7 +2641,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-mtp"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "jiff",
@@ -2654,7 +2654,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-net"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "aes",
  "anyhow",
@@ -2676,7 +2676,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-omapi"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "skyward-binder",
@@ -2685,7 +2685,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-pack"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -2703,7 +2703,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-preview"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "png",
@@ -2720,7 +2720,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-programs"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "object",
@@ -2733,7 +2733,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-sys"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "libc",
@@ -2742,7 +2742,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-system-init"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "libc",
@@ -2755,7 +2755,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-systems"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "abootimg-oxide",
  "anyhow",
@@ -2769,12 +2769,12 @@ dependencies = [
  "skyward-vab",
  "tempfile",
  "toml",
- "zip 8.6.0",
+ "zip",
 ]
 
 [[package]]
 name = "skyward-ui"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "ab_glyph",
  "ab_glyph_rasterizer",
@@ -2809,7 +2809,7 @@ dependencies = [
 
 [[package]]
 name = "skyward-vab"
-version = "0.5.1"
+version = "0.5.2"
 dependencies = [
  "anyhow",
  "libc",
@@ -3126,12 +3126,6 @@ checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typed-path"
-version = "0.12.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e28f89b80c87b8fb0cf04ab448d5dd0dd0ade2f8891bae878de66a75a28600e"
-
-[[package]]
-name = "typed-path"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
@@ -3191,7 +3185,7 @@ dependencies = [
  "thiserror",
  "ureq",
  "zerocopy",
- "zip 9.1.0",
+ "zip",
  "zstd",
 ]
 
@@ -3629,19 +3623,6 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "8.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d04a6b5381502aa6087c94c669499eb1602eb9c5e8198e534de571f7154809b"
-dependencies = [
- "crc32fast",
- "flate2",
- "indexmap",
- "memchr",
- "typed-path 0.12.3",
-]
-
-[[package]]
-name = "zip"
 version = "9.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2886b00003a72c4ccee3f42cfc34908d33b2508a74d827dc2a4244706475c704"
@@ -3652,7 +3633,7 @@ dependencies = [
  "indexmap",
  "memchr",
  "nix 0.31.3",
- "typed-path 0.13.0",
+ "typed-path",
  "windows-sys 0.61.2",
 ]
 

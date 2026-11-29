@@ -11,16 +11,22 @@ use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 const PARTITION: &str = "recovery";
+const MAX_RELEASE_IMAGE: u64 = 128 << 20;
+const RAPHAEL_RECOVERY_SIZE: u64 = 64 << 20;
 
 /// The image the zip at `path` holds, its only entry, read whole.
 pub fn unzip(path: &Path) -> Result<Vec<u8>> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let mut zip = zip::ZipArchive::new(file).with_context(|| format!("read {} as a zip", path.display()))?;
     ensure!(zip.len() == 1, "{} holds {} entries, and a release's zip holds its image alone", path.display(), zip.len());
-    let mut entry = zip.by_index(0).context("open the image in the zip")?;
-    ensure!(entry.name().ends_with(".img"), "the zip holds {}, which is not an image", entry.name());
-    let mut image = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut image).context("unzip the image")?;
+    let entry = zip.by_index(0).context("open the image in the zip")?;
+    let name = entry.name().context("decode the recovery image name")?;
+    ensure!(name.ends_with(".img"), "the zip holds {name}, which is not an image");
+    let expected = entry.size();
+    ensure!(expected > 0 && expected <= MAX_RELEASE_IMAGE, "invalid release image size {expected}");
+    let mut image = Vec::with_capacity(expected as usize);
+    entry.take(expected + 1).read_to_end(&mut image).context("unzip the image")?;
+    ensure!(image.len() as u64 == expected, "release image did not match its declared size");
     Ok(image)
 }
 
@@ -31,6 +37,30 @@ pub fn check(image: &[u8], codename: &str) -> Result<()> {
     let named = skyward_config::codename(config).context("read the image's device configuration")?;
     ensure!(named == codename, "the image is Skyward for {named}, not for {codename}");
     Ok(())
+}
+
+/// Check the device profile separately from the codename shared with the static edition.
+pub fn check_raphael_retrofit(image: &[u8]) -> Result<()> {
+    let config = image::device_config(&mut Cursor::new(image)).context("look into the image")?.context("the image is not Skyward")?;
+    let config = skyward_config::DeviceConfig::parse(std::str::from_utf8(&config)?).context("read the image's device configuration")?;
+    ensure!(config.device.codename == "raphael" && !config.device.ab && config.raphael_retrofit,
+        "the image is not Skyward for single-slot Raphael retrofit");
+    Ok(())
+}
+
+pub fn write_raphael_retrofit(dir: &Path, image: &[u8], progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
+    use skyward_block::{devnum, mount, size_bytes};
+    ensure!(image.len() as u64 == RAPHAEL_RECOVERY_SIZE, "Raphael retrofit requires a full 64 MiB recovery image");
+    ensure!(skyward_vab::current_slot()?.is_none(), "Raphael retrofit requires an unslotted device");
+    for name in ["recovery_a", "recovery_b", "boot_a", "boot_b", "super"] {
+        ensure!(!dir.join(name).try_exists()?, "{name} indicates a different layout");
+    }
+    let device = dir.join(PARTITION);
+    let number = devnum(&device)?;
+    ensure!(size_bytes(&device)? == RAPHAEL_RECOVERY_SIZE, "Raphael retrofit requires a 64 MiB recovery partition");
+    ensure!(mount::points_of(number)?.is_empty() && !mount::holders()?.contains_key(&number),
+        "recovery is in use");
+    image::flash(&mut Cursor::new(image), image.len() as u64, &[device], progress)
 }
 
 /// The slots whose recovery partition, among the links in `dir`, the newer
@@ -59,7 +89,7 @@ pub fn write(dir: &Path, image: &[u8], slots: &[Slot], progress: &mut dyn FnMut(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image::samples::{recovery, skyward_for};
+    use crate::image::samples::{recovery, skyward_for, skyward_with_config};
     use std::io::Write;
 
     /// A zip of `entries`, each a name and what it holds.
@@ -95,6 +125,17 @@ mod tests {
         assert_eq!(e.to_string(), "the image is Skyward for nezha, not for ishtar");
         assert_eq!(check(&recovery(false), "ishtar").unwrap_err().to_string(), "the image is not Skyward");
         assert!(check(&recovery(true), "ishtar").is_err(), "a device configuration that names no phone");
+    }
+
+    #[test]
+    fn a_raphael_update_requires_the_single_slot_retrofit_profile() {
+        let retrofit = include_str!("../../../devices/local/raphael-dynamic.toml");
+        let stock = include_str!("../../../devices/local/raphael.toml");
+        assert!(check_raphael_retrofit(&skyward_with_config(retrofit)).is_ok());
+        assert!(check_raphael_retrofit(&skyward_with_config(stock)).is_err());
+        let slotted = retrofit.replace("ab = false", "ab = true");
+        assert!(check_raphael_retrofit(&skyward_with_config(&slotted)).is_err());
+        assert!(check_raphael_retrofit(&skyward_for("ishtar")).is_err());
     }
 
     /// Recovery partitions of `size` bytes holding `a` and `b`.

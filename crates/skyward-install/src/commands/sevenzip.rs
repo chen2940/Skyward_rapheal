@@ -249,7 +249,8 @@ fn extract(request: &Request, io: &mut Io) -> Result<()> {
     let reader = BufReader::with_capacity(CHUNK, file);
     let mut zip = ZipArchive::new(reader).with_context(|| format!("read {} as a zip archive", archive.display()))?;
     for index in 0..zip.len() {
-        let name = zip.name_for_index(index).with_context(|| format!("name file {index} of {}", archive.display()))?.to_string();
+        let name = zip.name_for_index(index).transpose().with_context(|| format!("decode the name of file {index} in {}", archive.display()))?
+            .with_context(|| format!("name file {index} of {}", archive.display()))?.into_owned();
         if !request.picks(&parts(&name), name.ends_with('/')) {
             continue;
         }
@@ -266,7 +267,7 @@ fn extract(request: &Request, io: &mut Io) -> Result<()> {
 /// Take `entry` out into `folder`, under the folders it is in inside the
 /// archive where the request keeps them.
 fn take_out<R: Read>(entry: &mut ZipFile<'_, R>, folder: &Path, request: &Request) -> Result<()> {
-    let name = entry.name().to_string();
+    let name = entry.name().context("decode the ZIP entry name")?.into_owned();
     let inside = entry.enclosed_name().with_context(|| format!("{name} leads out of the folder it would be taken out to"))?;
     let path = match (request.folders, entry.is_dir()) {
         (true, _) => folder.join(&inside),

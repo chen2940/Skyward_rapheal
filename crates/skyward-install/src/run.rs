@@ -433,6 +433,11 @@ fn install<S>(ctx: &mut Context, mount: &Mount<S>, size: u64, file_name: Option<
     let file = File::open(fuse::PACKAGE).context("open the package")?;
     let package = package::identify(BufReader::with_capacity(1 << 16, file))?;
     let _ = kmsg(&format!("install: {}", describe(&package)));
+    if ctx.options.raphael_retrofit && !matches!(package, Package::Script | Package::Image(_) | Package::Unknown) {
+        return Ok(Done::Decided(failed(anyhow!(
+            "Raphael retrofit supports compatible update-binary ZIPs and partition images. This update format is unsupported."
+        ))));
+    }
     match package {
         Package::Update(update) => update_system(ctx, mount, &update),
         // The system asks for packages that install themselves, as Android's
@@ -443,7 +448,13 @@ fn install<S>(ctx: &mut Context, mount: &Mount<S>, size: u64, file_name: Option<
             _ => Refusal::Image,
         }))),
         Package::Image(image) => flash_image(ctx, &image, file_name),
-        Package::Script => run_script(ctx, size),
+        Package::Script => {
+            if ctx.options.raphael_retrofit {
+                let file = File::open(fuse::PACKAGE).context("open the script package")?;
+                package::check_retrofit_script(BufReader::with_capacity(1 << 16, file))?;
+            }
+            run_script(ctx, size)
+        }
         Package::System(contents) => install_system(ctx, &contents),
         Package::Unknown => Ok(Done::Decided(Outcome::Refused(Refusal::Unknown))),
     }
@@ -491,7 +502,7 @@ fn install_system(ctx: &Context, contents: &skyward_systems::package::Contents) 
     ensure!(sizes.contains(&size), "{size} bytes is not among the sizes offered, {sizes:?}");
     let program = Path::new("/").join(skyward_config::ramdisk::SYSTEM_INIT);
     let program = fs::read(&program).with_context(|| format!("read {}", program.display()))?;
-    let mut zip = zip::ZipArchive::new(BufReader::with_capacity(1 << 20, File::open(fuse::PACKAGE).context("open the package")?)).context("read the package")?;
+    let mut zip = package::open_zip(BufReader::with_capacity(1 << 20, File::open(fuse::PACKAGE).context("open the package")?)).context("read the package")?;
     let mut told: Option<Instant> = None;
     skyward_systems::install::install(&mut zip, contents, size, &program, slot, &mut |step| {
         let stage = match step {
@@ -797,6 +808,9 @@ fn lines(from: impl Read, mut each: impl FnMut(&str) -> io::Result<()>) -> io::R
 /// system, and neither while an update is in flight, whose partitions
 /// they are.
 fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Result<Done> {
+    if ctx.options.raphael_retrofit {
+        return flash_raphael_image(ctx, image, file_name);
+    }
     let dir = Path::new(skyward_block::BY_NAME);
     let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
     // A super that does not read lists no partition to write into.
@@ -853,6 +867,98 @@ fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Res
         }
     }
     Ok(Done::Decided(Outcome::Flashed { partition, slots }))
+}
+
+fn flash_raphael_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Result<Done> {
+    ensure!(skyward_vab::current_slot()?.is_none(), "Raphael retrofit requires an unslotted device");
+    if let Some(refusal) = short_of_charge(ctx.origin)? {
+        return Ok(Done::Decided(Outcome::Refused(refusal)));
+    }
+    let dir = Path::new(skyward_block::BY_NAME);
+    ensure!(!dir.join("super").try_exists()?, "unexpected physical super on Raphael retrofit");
+    let layout = &image.layout;
+    let logical = matches!(image.kind, ImageKind::Filesystem(image::Filesystem::Ext4 | image::Filesystem::Erofs));
+    let mut fitting = Vec::new();
+    if logical {
+        let metadata = raphael_metadata(dir)?;
+        for name in RAPHAEL_LOGICAL {
+            if metadata.partition(name).is_some_and(|part| raphael_image_fits(part, layout.size)) {
+                fitting.push(Target { name: name.into(), place: Place::Single });
+            }
+        }
+        if let Some(index) = file_name.map(image::named).and_then(|name| fitting.iter().position(|target| target.name == name)) {
+            fitting[..=index].rotate_right(1);
+        }
+    } else {
+        for target in image::raphael_boot_targets(image.kind, file_name.map(image::named), dir)? {
+            if skyward_block::size_bytes(dir.join(&target.name))? >= layout.size {
+                fitting.push(target);
+            }
+        }
+    }
+    if fitting.is_empty() {
+        return Ok(Done::Decided(Outcome::Refused(Refusal::NoPartition)));
+    }
+    ctx.send(Event::Image { kind: image.kind, size: layout.size, partitions: fitting.clone() });
+    let (partition, slots) = match ctx.commands.recv() {
+        Ok(Command::Flash { partition, slots }) => (partition, slots),
+        Ok(Command::Cancel) | Err(_) => return Ok(Done::Decided(Outcome::Cancelled)),
+        Ok(other) => bail!("an image waiting for its partition was told {other:?}"),
+    };
+    ensure!(slots.is_empty() && fitting.iter().any(|target| target.name == partition), "invalid Raphael image target {partition}");
+    let mut file = BufReader::with_capacity(1 << 20, File::open(fuse::PACKAGE).context("open the partition image")?);
+    if logical {
+        detach_once(ctx)?;
+        write_raphael_logical(ctx, dir, &partition, &mut file, layout)?;
+    } else {
+        write_unmounted(ctx, &mut file, layout, &[dir.join(&partition)])?;
+    }
+    Ok(Done::Decided(Outcome::Flashed { partition, slots }))
+}
+
+const RAPHAEL_LOGICAL: [&str; 5] = ["system", "vendor", "product", "odm", "system_ext"];
+
+fn raphael_metadata(dir: &Path) -> Result<skyward_lp::Metadata> {
+    for dir in [dir, Path::new("/dev/block/bootdevice/by-name")] {
+        for name in ["super", "boot_a", "boot_b", "system_a", "system_b"] {
+            ensure!(!dir.join(name).try_exists()?, "{name} indicates a different layout");
+        }
+    }
+    let system = dir.join("system");
+    let vendor = dir.join("vendor");
+    let metadata = skyward_lp::read(&system, 0).context("read Raphael logical partition metadata")?;
+    skyward_lp::raphael::validate(&metadata, [skyward_block::size_bytes(&system)?, skyward_block::size_bytes(&vendor)?])?;
+    Ok(metadata)
+}
+
+fn raphael_image_fits(part: &skyward_lp::Partition, size: u64) -> bool {
+    size > 0 && part.bytes() >= size && part.extents.iter().all(|extent| matches!(extent, skyward_lp::Extent::Linear { .. }))
+}
+
+fn write_raphael_logical<R: Read + io::Seek>(ctx: &Context, dir: &Path, partition: &str, file: &mut R, layout: &Layout) -> Result<()> {
+    use skyward_block::{devnum, dm, mount};
+    let metadata = raphael_metadata(dir)?;
+    let part = metadata.partition(partition).context("the logical partition disappeared")?;
+    ensure!(raphael_image_fits(part, layout.size), "the logical partition no longer fits the image");
+    let devices = [devnum(dir.join("system"))?, devnum(dir.join("vendor"))?];
+    ensure!(devices[0] != devices[1], "Raphael backing devices must be distinct");
+    for number in devices {
+        let holders = format!("/sys/dev/block/{}:{}/holders", number.0, number.1);
+        ensure!(mount::points_of(number)?.is_empty() && fs::read_dir(holders)?.next().transpose()?.is_none(),
+            "Raphael backing device {}:{} is in use", number.0, number.1);
+    }
+    let targets: Vec<_> = part.extents.iter().map(|extent| match *extent {
+        skyward_lp::Extent::Linear { sectors, device, sector } => dm::Target::Linear { sectors, device: devices[device], offset: sector },
+        skyward_lp::Extent::Zero { .. } => unreachable!("checked for linear extents"),
+    }).collect();
+    let name = format!("skyward-flash-{partition}");
+    let node = dm::create(&name, &targets, false)?;
+    let written = write_image(ctx, file, layout, &[node], false);
+    match (written, dm::remove(&name)) {
+        (result, Ok(())) => result,
+        (Ok(()), Err(error)) => Err(error).context("close the writable logical mapping"),
+        (Err(error), Err(cleanup)) => Err(error.context(format!("closing the mapping also failed: {cleanup:#}"))),
+    }
 }
 
 /// Write the image `file` holds to `devices` as `layout` lays it out and
@@ -948,6 +1054,10 @@ fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
     }
     extract_script()?;
     shell_at_sbin()?;
+    if ctx.options.raphael_retrofit {
+        ensure!(slot.is_none(), "Raphael retrofit requires an unslotted device");
+        detach_once(ctx)?;
+    }
     let (code, wipe_cache) = match slot {
         Some(slot) => run_slotted_script(ctx, slot)?,
         // The script uses the unsuffixed physical partitions directly.
@@ -1005,7 +1115,7 @@ fn verify_signature(ctx: &Context, size: u64) -> Result<Verdict> {
 /// Put the zip's install script where it runs from, for anyone to run.
 fn extract_script() -> Result<()> {
     let zip = File::open(fuse::PACKAGE).context("open the package")?;
-    let mut zip = zip::ZipArchive::new(BufReader::new(zip)).context("read the zip directory")?;
+    let mut zip = package::open_zip(BufReader::with_capacity(1 << 16, zip)).context("read the zip directory")?;
     let mut script = zip.by_name(package::UPDATE_BINARY).context("open the install script")?;
     match fs::remove_file(BINARY) {
         Ok(()) => {}

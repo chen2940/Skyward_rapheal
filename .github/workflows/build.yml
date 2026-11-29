@@ -60,6 +60,7 @@ jobs:
 
   tools:
     name: Build the recovery service and the packer
+    if: github.repository != 'chen2940/Skyward_rapheal'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
@@ -168,7 +169,8 @@ jobs:
 
   release:
     name: Publish the release
-    if: github.ref_type == 'tag'
+    # The Raphael fork publishes its device build in raphael-dynamic.yml.
+    if: github.ref_type == 'tag' && github.repository != 'chen2940/Skyward_rapheal'
     needs: [tag, check, recovery]
     runs-on: ubuntu-24.04
     permissions:

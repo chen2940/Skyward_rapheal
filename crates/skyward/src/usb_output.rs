@@ -12,7 +12,7 @@ pub fn check(mount: &Path, into: &Path) -> Result<()> {
     direct_dirs(mount, into)
 }
 
-fn direct_dirs(mount: &Path, into: &Path) -> Result<()> {
+pub(crate) fn direct_dirs(mount: &Path, into: &Path) -> Result<()> {
     let relative = into.strip_prefix(mount).context("output is outside the USB mount")?;
     let mut path = mount.to_path_buf();
     for item in relative.components() {

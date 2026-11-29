@@ -159,6 +159,7 @@ pub struct Plan {
     /// The filesystem each partition is made afresh as, where the system
     /// asked for one.
     reformat: Option<String>,
+    retrofit: bool,
 }
 
 /// Find what a factory reset erases: the data partition, the cache
@@ -167,16 +168,28 @@ pub struct Plan {
 /// by one it cannot finish for the system. The data partition is erased
 /// only as one the system makes afresh as it starts, unless `reformat`
 /// names the filesystem the system asked for it to be made as here.
-pub fn factory_reset(reformat: Option<String>) -> Result<Plan, Stop> {
+pub fn factory_reset(reformat: Option<String>, retrofit: bool) -> Result<Plan, Stop> {
     let plan = (|| -> Result<Result<Plan, Refusal>> {
         if let Some(hold) = update_hold()? {
             return Ok(Err(Refusal::Update(hold)));
         }
-        let data = first(DATA)?;
+        let (data, cache, metadata) = if retrofit {
+            let candidates = crate::retrofit::physical_entries("data")?;
+            let data = match &reformat {
+                Some(filesystem) => candidates.into_iter().find(|entry| &entry.filesystem == filesystem),
+                None => candidates.into_iter().next(),
+            }.context("userdata filesystem is not listed in the Raphael fstab")?;
+            let cache = crate::retrofit::physical_entries("cache")?.into_iter().next();
+            let metadata = crate::retrofit::physical_entries("metadata")?.into_iter().next()
+                .context("missing physical metadata in the Raphael fstab")?;
+            (data, cache, metadata)
+        } else {
+            (first(DATA)?, cache()?, first(METADATA)?)
+        };
         if !skyward_crypto::encryption::made_afresh(&data) && reformat.is_none() {
             return Ok(Err(Refusal::NotRebuilt));
         }
-        Ok(Ok(Plan { data, cache: cache()?, metadata: first(METADATA)?, reformat }))
+        Ok(Ok(Plan { data, cache, metadata, reformat, retrofit }))
     })();
     match plan {
         Ok(Ok(plan)) => Ok(plan),
@@ -224,7 +237,7 @@ impl Plan {
         // partition and /metadata: the installed system's goes back into
         // the boot partitions first, while /metadata still tells where it
         // is kept. One that does not mount keeps track of none.
-        if mount::is_mount_point(Path::new(METADATA)).map_err(failed(Step::Data))? {
+        if !self.retrofit && mount::is_mount_point(Path::new(METADATA)).map_err(failed(Step::Data))? {
             skyward_systems::install::ensure_installed().map_err(failed(Step::Data))?;
         }
         release_data().map_err(failed(Step::Data))?;
@@ -234,7 +247,9 @@ impl Plan {
             None => erase::discard(Path::new(&device)),
         }
         .map_err(failed(Step::Data))?;
-        let made_as = |entry: &Entry| self.reformat.clone().unwrap_or_else(|| entry.filesystem.clone());
+        let made_as = |entry: &Entry| {
+            if self.retrofit { entry.filesystem.clone() } else { self.reformat.clone().unwrap_or_else(|| entry.filesystem.clone()) }
+        };
         if let Some(cache) = &self.cache {
             tell(Event::At(Step::Cache));
             remake_cache(cache, &made_as(cache)).map_err(failed(Step::Cache))?;
@@ -493,7 +508,11 @@ fn forget_cache_inodes(folders: &[PathBuf]) -> Result<()> {
 
 /// The cache partition, where the phone has one.
 pub fn cache() -> Result<Option<Entry>> {
-    Ok(fstab::read(CACHE)?.into_iter().next())
+    let entries = fstab::read(CACHE)?;
+    let Some(first) = entries.first() else { return Ok(None) };
+    let device = PathBuf::from(fstab::device(first)?);
+    let filesystem = skyward_block::probe::filesystem(&device)?;
+    Ok(entries.iter().find(|e| Some(e.filesystem.as_str()) == filesystem.as_deref()).or(Some(first)).cloned())
 }
 
 /// The first entry the phone's table has for `mount_point`: the one the
@@ -691,6 +710,13 @@ fn give(path: &Path, look: &Look) -> Result<()> {
 pub fn remake_cache(entry: &Entry, filesystem: &str) -> Result<()> {
     let at = Path::new(&entry.mount_point);
     let device = PathBuf::from(fstab::device(entry)?);
+    let number = skyward_block::devnum(&device)?;
+    if let Some(visible) = mount::visible(at)? {
+        ensure!(visible.device == number && visible.root == Path::new("/"), "unexpected mount at {}", at.display());
+    }
+    let canonical = at.canonicalize().unwrap_or_else(|_| at.to_path_buf());
+    ensure!(mount::points_of(number)?.iter().all(|point| *point == canonical), "cache is mounted elsewhere");
+    ensure!(!mount::holders()?.contains_key(&number), "cache is in use");
     let kept = read_logs(&device, at)?;
     remake(entry, filesystem)?;
     let Some((folder, logs)) = kept else { return Ok(()) };

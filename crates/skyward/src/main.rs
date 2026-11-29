@@ -580,7 +580,7 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     // there to ueventd, which looks in the recovery's firmware folders.
     std::fs::write(FIRMWARE_FALLBACK, "1").with_context(|| format!("write 1 to {FIRMWARE_FALLBACK}"))?;
     if let Some(firmware) = &cfg.firmware {
-        mount_firmware(&firmware.partition)?;
+        mount_firmware(&firmware.partition, false)?;
     }
     for name in &cfg.partitions.mounted {
         let at = skyward_block::fstab::mount(name)?;
@@ -737,12 +737,37 @@ const FIRMWARE_SHOWN: &str = "/firmware";
 /// world's apps look for theirs, and show it where the recovery's ueventd
 /// looks for the rest. Both stay when the recovery service starts again.
 #[cfg(target_os = "android")]
-fn mount_firmware(partition: &str) -> Result<()> {
+fn mount_firmware(partition: &str, raphael_retrofit: bool) -> Result<()> {
+    use anyhow::ensure;
+    use skyward_block::{fstab, mount};
     let shown = Path::new(FIRMWARE_SHOWN);
-    if skyward_block::mount::is_mount_point(shown)? {
+    if mount::is_mount_point(shown)? {
         return Ok(());
     }
-    let at = skyward_block::fstab::mount(partition)?;
+    let at = if raphael_retrofit {
+        // The retrofit kernel rejects the installed ROM's SELinux context
+        // on this VFAT mount. Keep the ROM's other filesystem options.
+        let entry = fstab::partition(partition)?.context("missing Raphael firmware in fstab")?;
+        ensure!(&entry.mount_point == "/vendor/firmware_mnt" && entry.filesystem == "vfat",
+            "unexpected Raphael firmware entry");
+        let expected = standalone::device(partition)?;
+        let found = fstab::device(&entry)?;
+        let number = skyward_block::devnum(&expected)?;
+        ensure!(skyward_block::devnum(Path::new(&found))? == number, "fstab points at the wrong firmware device");
+        let at = PathBuf::from(&entry.mount_point);
+        if let Some(visible) = mount::visible(&at)? {
+            ensure!(visible.device == number && visible.read_only && visible.root == Path::new("/"),
+                "unexpected mount at {}", at.display());
+        } else {
+            let mut options: Vec<String> = entry.options.into_iter()
+                .filter(|option| !option.starts_with("context=") && option != "rw").collect();
+            options.extend(["ro".into(), "nosuid".into(), "nodev".into(), "noexec".into()]);
+            mount::mount(&expected, &at, "vfat", &options)?;
+        }
+        at
+    } else {
+        fstab::mount(partition)?
+    };
     std::fs::create_dir_all(shown).with_context(|| format!("make {}", shown.display()))?;
     skyward_block::mount::bind(&at, shown)?;
     skyward_sys::kmsg(&format!("{partition} is mounted on {}, shown at {}", at.display(), shown.display()))
@@ -904,8 +929,9 @@ fn recovery() -> Result<()> {
 #[cfg(target_os = "android")]
 fn prepare_raphael_retrofit(cfg: &DeviceConfig) -> Result<()> {
     retrofit::prepare_fstab_partitions()?;
+    retrofit::prepare_info_partitions()?;
     if let Some(firmware) = &cfg.firmware {
-        mount_firmware(&firmware.partition)?;
+        mount_firmware(&firmware.partition, true)?;
     }
     Ok(())
 }
@@ -923,7 +949,7 @@ fn prepare_standalone_vendor(cfg: &DeviceConfig) -> Result<()> {
         mount::mount(vendor, at, "ext4", &["ro".into(), "noload".into()])?;
     }
     if let Some(firmware) = &cfg.firmware {
-        mount_firmware(&firmware.partition)?;
+        mount_firmware(&firmware.partition, false)?;
         if let Err(e) = std::fs::write(FIRMWARE_FALLBACK, "1") {
             skyward_sys::kmsg(&format!("firmware fallback switch unavailable: {e}"))?;
         }

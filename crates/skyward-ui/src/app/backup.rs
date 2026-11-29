@@ -30,10 +30,10 @@ pub struct BackupEntry {
 
 impl BackupEntry {
     /// Only-A backups can restore files from USB after userdata is initialized.
-    pub(crate) fn restorable_parts(&self, stock: bool) -> [bool; 5] {
+    pub(crate) fn restorable_parts(&self, stock: bool, retrofit: bool) -> [bool; 5] {
         let Ok(held) = &self.held else { return [false; 5] };
         match (stock, held.slot) {
-            (true, None) if self.place == Place::UsbDrive => [false, false, held.parts[DATA_PART], held.parts[MEDIA_PART], false],
+            (true, None) if self.place == Place::UsbDrive || retrofit => [false, false, held.parts[DATA_PART], held.parts[MEDIA_PART], false],
             (false, Some(_)) => held.parts,
             _ => [false; 5],
         }
@@ -129,6 +129,14 @@ impl App {
         self.state.backup_to = Place::UsbDrive;
         // The device identity and calibration are included only by opt-in.
         self.state.backup = [true, true, false, false, false];
+        self.refresh();
+    }
+
+    /// Use the Only-A partition groups while allowing a backup on userdata.
+    pub fn enable_retrofit_backup(&mut self) {
+        self.enable_stock_backup();
+        self.state.raphael_retrofit = true;
+        self.state.backup_to = Place::Storage;
         self.refresh();
     }
 

@@ -71,12 +71,12 @@ if ! $dynamic; then
     python3 scripts/pack-raphael-boot.py "$stock_boot" resources/fonts/MiSansVF.ttf \
         "$profile" "$stage/boot.img" "$stage/device.toml"
     profile="$stage/device.toml"
-    wlan_dir="$build_dir/raphael-wlan"
-    bash scripts/build-raphael-wlan.sh "$wlan_dir"
-    pack_options+=(--ramdisk-lzma --keep-boot-build-properties
-        --wlan-supplicant "$wlan_dir/wpa_supplicant" "$wlan_dir/licenses.txt")
+    pack_options+=(--ramdisk-lzma --keep-boot-build-properties)
     images=(boot.img recovery.img)
 fi
+wlan_dir="$build_dir/raphael-wlan"
+bash scripts/build-raphael-wlan.sh "$wlan_dir"
+pack_options+=(--wlan-supplicant "$wlan_dir/wpa_supplicant" "$wlan_dir/licenses.txt")
 cargo build --locked --release -p skyward-pack
 cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward
 "$build_dir/release/skyward-pack" recovery \

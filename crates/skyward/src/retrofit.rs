@@ -1,5 +1,7 @@
-//! Read-only views of the community Raphael single-slot retrofit.
+//! Recovery support for the community Raphael single-slot retrofit.
+#[cfg(target_os = "android")]
 use anyhow::{Context, Result, ensure};
+#[cfg(target_os = "android")]
 use skyward_lp::{Extent, Metadata};
 
 #[cfg(target_os = "android")]
@@ -10,36 +12,6 @@ const POINTS: [(&str, &str); 5] = [
     ("odm", "/odm"),
     ("system_ext", "/system_ext"),
 ];
-
-fn validate(md: &Metadata, capacities: [u64; 2]) -> Result<()> {
-    let [system, vendor] = md.block_devices.as_slice() else {
-        anyhow::bail!("Raphael retrofit requires exactly two LP backing devices");
-    };
-    ensure!(system.partition_name == "system" && vendor.partition_name == "vendor" && md.header_flags == 0,
-        "unexpected Raphael retrofit backing devices or LP flags");
-    for (device, capacity) in md.block_devices.iter().zip(capacities) {
-        // This community table can describe less space than the corresponding GPT entries.
-        ensure!(device.size <= capacity, "LP backing device {} exceeds its GPT capacity", device.partition_name);
-    }
-    let mut names = std::collections::BTreeSet::new();
-    for part in &md.partitions {
-        ensure!(names.insert(&part.name) && part.attributes & !skyward_lp::ATTR_READONLY == 0,
-            "unexpected LP attributes or duplicate name for {}", part.name);
-        for extent in &part.extents {
-            ensure!(extent.sectors() > 0, "empty extent for {}", part.name);
-            if let Extent::Linear { sectors, device, sector } = *extent {
-                let backing = md.block_devices.get(device).context("unknown LP backing device")?;
-                ensure!(sector >= backing.first_logical_sector
-                    && sector.checked_add(sectors).is_some_and(|end| end <= backing.size / 512),
-                    "{} has an extent outside {}", part.name, backing.partition_name);
-            }
-        }
-    }
-    for name in ["system", "vendor"] {
-        ensure!(md.partition(name).is_some_and(|part| !part.extents.is_empty()), "missing logical {name}");
-    }
-    Ok(())
-}
 
 #[cfg(target_os = "android")]
 mod android {
@@ -63,7 +35,7 @@ mod android {
         ensure!(devices[0] != devices[1], "Raphael retrofit backing devices must be distinct");
         // liblp reserves two metadata slots on this layout. Only slot 0 holds the installed system.
         let metadata = skyward_lp::read(&system, 0).context("read Raphael retrofit LP metadata from physical system")?;
-        validate(&metadata, [size_bytes(&system)?, size_bytes(&vendor)?])?;
+        skyward_lp::raphael::validate(&metadata, [size_bytes(&system)?, size_bytes(&vendor)?])?;
         Ok(Layout { metadata, devices })
     }
 
@@ -73,6 +45,36 @@ mod android {
 
     fn mapping(name: &str) -> String {
         format!("skyward-retrofit-{name}")
+    }
+
+    // Only these ordinary physical filesystems are valid here. In particular
+    // `system` and `vendor` are backing devices, not format targets.
+    pub const PHYSICAL: [(&str, &str, &str); 3] = [
+        ("data", "/data", "userdata"),
+        ("metadata", "/metadata", "metadata"),
+        ("cache", "/cache", "cache"),
+    ];
+
+    pub fn physical_entries(name: &str) -> Result<Vec<skyward_block::fstab::Entry>> {
+        use skyward_block::fstab;
+        let (_, point, partition) = PHYSICAL.iter().find(|(known, _, _)| *known == name)
+            .context("unknown Raphael physical filesystem")?;
+        let mut entries = fstab::read(point)?;
+        if entries.is_empty() && name == "metadata" {
+            // The reference recovery lists a physical ext4 metadata partition
+            // even if this ROM's vendor fstab omits it.
+            let table = std::fs::read_to_string("/system/etc/recovery.fstab").context("read the Raphael recovery fstab")?;
+            entries.extend(fstab::entries(&table).into_iter()
+                .filter(|entry| entry.mount_point == *point && entry.filesystem == "ext4"));
+        }
+        if !entries.is_empty() {
+            let expected = devnum(&crate::standalone::device(partition)?)?;
+            for entry in &entries {
+                ensure!(devnum(Path::new(&fstab::device(entry)?))? == expected,
+                    "fstab entry for {point} does not point to physical {partition}");
+            }
+        }
+        Ok(entries)
     }
 
     pub fn rows() -> Result<Vec<skyward_ui::app::MountRow>> {
@@ -94,7 +96,93 @@ mod android {
                 base: name.into(), point: point.into(), mounted: shown.is_some(), holders: using.into_iter().collect(),
             });
         }
+        for (name, point, _) in PHYSICAL {
+            if physical_entries(name)?.is_empty() {
+                continue;
+            }
+            let shown = mount::visible(Path::new(point))?;
+            let mut using = shown.as_ref().and_then(|visible| holders.get(&visible.device)).cloned().unwrap_or_default();
+            if shown.is_some() && name != "cache" {
+                using.insert("recovery".into());
+            }
+            rows.push(skyward_ui::app::MountRow {
+                base: name.into(), point: point.into(), mounted: shown.is_some(), holders: using.into_iter().collect(),
+            });
+        }
         Ok(rows)
+    }
+
+    pub fn backup_devices(boot: bool, system: bool, efs: bool) -> Result<Vec<(skyward_backup::Part, &'static str, PathBuf)>> {
+        layout()?;
+        // Copy the two backing partitions in full, including the LP metadata.
+        crate::standalone::physical_backup_devices(boot, system, efs)
+    }
+
+    pub fn release_for_install(firmware: Option<&str>) -> Result<()> {
+        layout()?;
+        let mount_ids = mount::mount_ids()?;
+        let firmware = firmware.map(skyward_block::fstab::partition).transpose()?.flatten();
+        let firmware_point = firmware.as_ref().map(|entry| Path::new(&entry.mount_point));
+        let mut mappings = Vec::new();
+        for (name, point) in POINTS {
+            let point = Path::new(point);
+            let name = mapping(name);
+            let device = dm::status(&name)?;
+            let visible = mount::visible(point)?;
+            if let Some(mount) = &visible {
+                ensure!(Some(mount.device) == device && mount.read_only && mount.root == Path::new("/"),
+                    "unexpected mount at {}", point.display());
+            }
+            if let Some(device) = device {
+                let points = mount::points_of(device)?;
+                ensure!(points.iter().all(|mounted| mounted == point) && points.len() <= 1,
+                    "{name} is mounted outside its expected directory or is stacked");
+                mappings.push((name, point, visible.is_some()));
+            }
+        }
+        // The modem filesystem can be mounted below /vendor, with a bind at /firmware.
+        // Refuse any other child mount before changing the recovery's mount table.
+        for (_, child) in &mount_ids {
+            if mappings.iter().any(|(_, point, mounted)| *mounted && child != point && child.starts_with(point)) {
+                ensure!(Some(child.as_path()) == firmware_point, "unexpected child mount at {}", child.display());
+            }
+        }
+        if let Some(entry) = firmware
+            && let Some(visible) = mount::visible(Path::new(&entry.mount_point))?
+        {
+            let point = Path::new(&entry.mount_point);
+            let shown = Path::new(crate::FIRMWARE_SHOWN);
+            let modem = devnum(Path::new(&skyward_block::fstab::device(&entry)?))?;
+            ensure!(visible.device == modem && visible.root == Path::new("/"), "unexpected mount at {}", point.display());
+            for target in [point, shown] {
+                ensure!(mount_ids.iter().filter(|(_, path)| path == target).count() <= 1, "stacked mount at {}", target.display());
+            }
+            if shown != point && let Some(bind) = mount::visible(shown)? {
+                ensure!(bind.device == modem && bind.root == visible.root, "unexpected mount at {}", shown.display());
+                mount::umount(shown)?;
+            }
+            mount::umount(point)?;
+        }
+        for (name, point, mounted) in mappings.into_iter().rev() {
+            if mounted {
+                mount::umount(point)?;
+            }
+            dm::remove(&name)?;
+        }
+        Ok(())
+    }
+
+    pub fn prepare_info_partitions() -> Result<()> {
+        let layout = layout()?;
+        for (name, point) in POINTS.into_iter().filter(|(name, _)| !pinned(name)) {
+            if layout.metadata.partition(name).is_some_and(|part| !part.extents.is_empty())
+                && mount::visible(Path::new(point))?.is_none()
+                && let Err(error) = change(name, true)
+            {
+                skyward_sys::kmsg(&format!("Raphael {name} is unavailable for system information: {error:#}"))?;
+            }
+        }
+        Ok(())
     }
 
     pub fn prepare_fstab_partitions() -> Result<()> {
@@ -116,7 +204,40 @@ mod android {
         Ok(())
     }
 
+    fn change_physical(name: &str, mounting: bool) -> Result<()> {
+        use skyward_block::{fstab, probe};
+        ensure!(name != "data", "open userdata through the decryption page");
+        let entries = physical_entries(name)?;
+        let first = entries.first().context("the ROM does not list this filesystem")?;
+        let point = Path::new(&first.mount_point);
+        let device = PathBuf::from(fstab::device(first)?);
+        let number = devnum(&device)?;
+        if let Some(visible) = mount::visible(point)? {
+            ensure!(visible.device == number && visible.root == Path::new("/")
+                && mount::points_of(number)? == [point], "unexpected mount at {}", point.display());
+            if mounting {
+                return Ok(());
+            }
+            ensure!(name == "cache", "{} is reserved for recovery", point.display());
+            return mount::umount(point);
+        }
+        ensure!(mounting, "partition is not mounted");
+        ensure!(mount::points_of(number)?.is_empty(), "{} is mounted elsewhere", device.display());
+        let filesystem = probe::filesystem(&device)?.context("no filesystem found")?;
+        let entry = entries.iter().find(|entry| entry.filesystem == filesystem)
+            .context("current filesystem is not listed in the ROM's fstab")?;
+        std::fs::create_dir_all(point).with_context(|| format!("make {}", point.display()))?;
+        if name == "metadata" && !fstab::read(first.mount_point.as_str())?.iter().any(|e| e.filesystem == filesystem) {
+            ensure!(filesystem == "ext4", "unsupported metadata filesystem");
+            return mount::mount(&device, point, &filesystem, &["ro".into(), "noload".into()]);
+        }
+        mount::mount(&device, point, &filesystem, &entry.options)
+    }
+
     pub fn change(name: &str, mounting: bool) -> Result<()> {
+        if PHYSICAL.iter().any(|(known, _, _)| *known == name) {
+            return change_physical(name, mounting);
+        }
         let (_, point) = POINTS.iter().find(|(part, _)| *part == name).context("unknown Raphael logical mount")?;
         let point = Path::new(point);
         let dm_name = mapping(name);
@@ -247,35 +368,4 @@ mod android {
 }
 
 #[cfg(target_os = "android")]
-pub use android::{change, prepare_fstab_partitions, rows};
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use skyward_lp::{ATTR_READONLY, BlockDevice, Geometry, Group, Partition};
-
-    #[test]
-    fn accepts_unslotted_metadata_under_gpt_capacity_but_rejects_out_of_range_extents() {
-        let mut metadata = Metadata {
-            geometry: Geometry { metadata_max_size: 65_536, metadata_slot_count: 2, logical_block_size: 4096 },
-            major_version: 10,
-            minor_version: 0,
-            header_flags: 0,
-            block_devices: ["system", "vendor"].into_iter().map(|name| BlockDevice {
-                partition_name: name.into(), first_logical_sector: 2048, alignment: 1_048_576,
-                alignment_offset: 0, size: 4 * 1_048_576,
-            }).collect(),
-            groups: vec![Group { name: "default".into(), maximum_size: 0 }],
-            partitions: ["system", "vendor"].into_iter().enumerate().map(|(device, name)| Partition {
-                name: name.into(), attributes: ATTR_READONLY, group: 0,
-                extents: vec![Extent::Linear { sectors: 2048, device, sector: 2048 }],
-            }).collect(),
-            damaged: Vec::new(),
-        };
-        let capacities = [6 * 1_048_576, 5 * 1_048_576];
-        assert!(validate(&metadata, capacities).is_ok());
-        assert!(validate(&metadata, [capacities[0], 2 * 1_048_576]).is_err());
-        metadata.partitions[1].extents[0] = Extent::Linear { sectors: 8, device: 1, sector: 8190 };
-        assert!(validate(&metadata, capacities).is_err());
-    }
-}
+pub use android::{backup_devices, change, prepare_fstab_partitions, prepare_info_partitions, release_for_install, rows, physical_entries};

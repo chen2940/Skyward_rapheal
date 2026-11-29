@@ -1,3 +1,5 @@
+pub mod raphael;
+
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use std::fs::{File, OpenOptions};

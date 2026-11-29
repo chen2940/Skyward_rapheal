@@ -41,12 +41,12 @@ pub enum Task {
     /// Ask GitHub for Skyward's newest release and its zip for the phone
     /// `codename` names; where that fails, `probe` says whether the network
     /// is why.
-    CheckSkyward { probe: String, codename: String },
+    CheckSkyward { probe: String, codename: String, retrofit: bool },
     /// Download `build` to `path`, check that its image is Skyward for the
     /// phone `codename` names, and write the image into the recovery
     /// partitions of the slot that starts next and of any other slot that
     /// holds Skyward.
-    UpdateSkyward { build: Build, codename: String, path: PathBuf },
+    UpdateSkyward { build: Build, codename: String, path: PathBuf, retrofit: bool },
 }
 
 pub enum Event {
@@ -135,17 +135,19 @@ impl Worker {
                     let end = fetch(&servers, release.urls.clone(), &sum, &release.name, &path, &stopping, &using, &tell, &mut refused);
                     tell(Event::Ended(end));
                 }
-                Task::CheckSkyward { probe, codename } => {
+                Task::CheckSkyward { probe, codename, retrofit } => {
                     let a = http::agent(servers.clone());
                     *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
-                    let answer = github::ask(&a, &codename, skyward_info::VERSION).map_err(|e| unanswered(&e, github::LATEST, &probe, &servers));
+                    let (latest, asset_device) = if retrofit { (github::RAPHAEL_LATEST, "raphael-dynamic") } else { (github::LATEST, codename.as_str()) };
+                    let answer = github::ask_at(&a, latest, asset_device, skyward_info::VERSION)
+                        .map_err(|e| unanswered(&e, latest, &probe, &servers));
                     tell(Event::SkywardChecked(answer));
                 }
                 // GitHub's API hands the zip out at a short-lived address
                 // of the file itself, which it gives again once one has
                 // run out and is turned down; the release's link on
                 // github.com is tried after it.
-                Task::UpdateSkyward { build, codename, path } => {
+                Task::UpdateSkyward { build, codename, path, retrofit } => {
                     let a = http::agent(servers.clone());
                     *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
                     let located = github::locate(&a, &build.url, skyward_info::VERSION)
@@ -172,7 +174,7 @@ impl Worker {
                         // Stopping asked for as the last of it came is
                         // stopping still: nothing is written.
                         End::Downloaded if stopping.load(Ordering::Relaxed) => End::Stopped,
-                        End::Downloaded => write(&path, &codename, &tell),
+                        End::Downloaded => write(&path, &codename, retrofit, &tell),
                         other => other,
                     };
                     // The zip is held in memory, and is done with once
@@ -330,10 +332,14 @@ fn fetch(
 /// `codename` names, into the recovery partitions of the slot that starts
 /// next and of any other slot that holds Skyward, telling how far that has
 /// come.
-fn write(path: &Path, codename: &str, tell: &dyn Fn(Event)) -> End {
+fn write(path: &Path, codename: &str, retrofit: bool, tell: &dyn Fn(Event)) -> End {
     let dir = Path::new(skyward_block::BY_NAME);
     let ready = || -> Result<(Vec<u8>, Vec<Slot>)> {
         let image = upgrade::unzip(path)?;
+        if retrofit {
+            upgrade::check_raphael_retrofit(&image)?;
+            return Ok((image, Vec::new()));
+        }
         upgrade::check(&image, codename)?;
         let next = skyward_vab::boot::next_slot().context("ask which slot starts next")?;
         Ok((image, upgrade::slots(dir, next)?))
@@ -343,13 +349,18 @@ fn write(path: &Path, codename: &str, tell: &dyn Fn(Event)) -> End {
         Err(e) => return End::NotWritten(format!("{e:#}")),
     };
     let mut told: Option<Instant> = None;
-    let written = upgrade::write(dir, &image, &slots, &mut |done, total| {
+    let mut progress = |done, total| {
         if done == total || told.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) {
             tell(Event::Writing { done, total });
             told = Some(Instant::now());
         }
-    });
-    let _ = skyward_sys::kmsg(&format!("Skyward's build written to {slots:?}: {written:?}"));
+    };
+    let written = if retrofit {
+        upgrade::write_raphael_retrofit(dir, &image, &mut progress)
+    } else {
+        upgrade::write(dir, &image, &slots, &mut progress)
+    };
+    let _ = skyward_sys::kmsg(&format!("Skyward's build written (retrofit={retrofit}, slots={slots:?}): {written:?}"));
     match written {
         Ok(()) => End::Updated(slots),
         // The first part written is told at once, so nothing told is
