@@ -18,7 +18,7 @@
 | Only-A 文件恢复 | r16 从内部存储的合成备份恢复单个文件，回读 SHA-256 和 `1023:1023:660` 一致。恢复范围为 userdata 和内部媒体文件。 | `r16-restore-result-small.png`、`r16-restore-verification.txt` |
 | 清除和切换文件系统 | r12 将实机 cache 从 ext4 切换到 F2FS，再挂载读写。单独清除 cache 后，测试文件消失且 recovery 日志摘要一致。切回 ext4 后再次挂载读写。Data 未清除或重新格式化。 | `r12-cache-wipe-verification.txt`、`r12-cache-ext4-verification.txt` |
 | Wi-Fi | r16 在 ICNSS 固件就绪后单次写入控制命令，`wlan0` 注册并完成扫描、WPA2 关联、DHCP 和外网探测。刷包前需要停止 WLAN 服务，因为其私有挂载命名空间持有 vendor 映射。 | `r16-wlan-status.txt`、`r16-connected-small.png` |
-| Recovery 在线更新 | r16 通过 HTTPS 请求 `chen2940/Skyward_rapheal` 的 `/releases/latest`，收到 404。r17 使用更新程序的解包、布局校验和写入函数，在实机拒绝了模拟的 `super` 布局，从本地 ZIP 写入并完整回读 `recovery`。重启后显示、解密、五个逻辑映射和 WLAN 默认路由通过。test19 连上 WLAN 后，匿名查询私有仓库依然收到 404。需给 Recovery 提供可读的发布渠道，才能验收更新界面的发现、HTTPS 下载和刷写。 | `r16-skyward-release.txt`、`r17-ota-device-write.txt`、`r17-ota-after-reboot.txt`、`r17-post-boot-small.png` |
+| Recovery 在线更新 | r16 通过 HTTPS 请求 `chen2940/Skyward_rapheal` 的 `/releases/latest`，收到 404。r17 使用更新程序的解包、布局校验和写入函数，在实机拒绝了模拟的 `super` 布局，从本地 ZIP 写入并完整回读 `recovery`。重启后显示、解密、五个逻辑映射和 WLAN 默认路由通过。test19 连上 WLAN 后，匿名查询私有仓库依然收到 404。test22 加入私有 Release 认证后，用户通过 Recovery 在线更新到 r2。ADB 确认 r2 已启动，整分区摘要与本仓库发布镜像一致。 | `r16-skyward-release.txt`、`r17-ota-device-write.txt`、`r17-ota-after-reboot.txt`、`r17-post-boot-small.png`、`test21-data-rollback/current-device.txt` |
 
 排查期间，旧截图工具曾误删一张用户截图，已按原字节、所有者和时间恢复。早期 WLAN 临时探测的挂载传播曾覆盖 Recovery 主 `/dev`，重启后恢复。正式 WLAN 进程在递归私有挂载命名空间中运行。
 
@@ -35,14 +35,14 @@
 - `0.5.1.raphael.test21` 修复恢复出厂设置选择 Data fstab 的逻辑。当前 ROM 在 F2FS 前面列出 ext4，两条记录均指向同一 userdata，只有 F2FS 标记为 `formattable`。默认恢复出厂设置选择可由 Android 自动重建的条目。用户显式选择文件系统时按 fstab 匹配。
 - test21 已从 Recovery 写入并重启。Recovery 回读 SHA-256 为 `189e742e101efad1f4f1d340f6f8722d8dc85033ad3f88d22d884f3732f2086c`，ZIP SHA-256 为 `b70e262ebd19f0ceadbf72811c212eb52d8ebc940ecadab5f909623436dda0c1`。Android ARM64 Clippy 和 967 项本地工作区测试通过。K20 Pro 使用私有挂载命名空间和临时 ext4 镜像执行了 8 项清除测试，覆盖 Data 文件系统选择、用户密钥状态、应用数据、应用缓存、日志目录及 cache 的格式化和日志保留。真实 Data 仍为 F2FS 并可读，boot 摘要一致。证据为 `test21-flash.txt`、`test21-verification.txt` 和 `test21-loop-wipe.txt`。
 - 另用 256 MiB 临时 loop 镜像，调用 Skyward 的格式化和挂载代码，按当前 ROM 的 Data fstab 完成 ext4 → F2FS → ext4。每轮均识别到所选文件系统，挂载后写入并读回测试文件，卸载成功。日志为 `test21-loop-filesystem.txt`。
-- 真实 Data 格式化与回滚后的 Android 启动，以及 Recovery 从 GitHub 在线发现和下载更新仍待验收。test21 的 WLAN 探测成功，私有 Release 的匿名查询依然返回 404。
+- test21 的 WLAN 探测成功，私有 Release 的匿名查询返回 404。真实 Data 清除与回滚后的 Android 启动仍待验收。
 
 ## 本地 test22 回归
 
 - `0.5.1.raphael.test22` 加入 Raphael 私有 Release 认证。回归测试覆盖 GitHub 直接返回 ZIP、通过 HTTPS 重定向到资产、断点续传及服务端从头发送。重定向后的请求只携带下载所需的请求头。
-- 使用同一客户端在电脑上从 `chen2940/Skyward_rapheal` 查到 `0.5.1.raphael.r2`，下载 43,352,007 字节，校验 SHA-256 为 `5bef1ac0e366eb4c64a4804dee6a228605eca3037ae22ad1278833606639ac00`。证据见 `test22-ota-host.txt`。手机上的在线发现、下载、写入和重启待验收。
+- 使用同一客户端在电脑上从 `chen2940/Skyward_rapheal` 查到 `0.5.1.raphael.r2`，下载 43,352,007 字节，校验 SHA-256 为 `5bef1ac0e366eb4c64a4804dee6a228605eca3037ae22ad1278833606639ac00`。证据见 `test22-ota-host.txt`。用户在 K20 Pro 上通过在线更新安装了 r2。实机启动日志显示 `0.5.1.raphael.r2`，recovery 回读 SHA-256 为 `2cee2ea9fda0f91a6833c5cc46a4ef6f8ab4657060ffb154bdddcebb198d64bd`，与发布镜像一致。随后从 Recovery 刷回 test22 继续 Data 验收。
 - 本地 ZIP SHA-256 为 `cb60377e132256142a330394093e92fca70870023cdae55344854b1bb493b963`。Android ARM64 Clippy 和 969 项本地工作区测试通过。
-- 实机 Data 格式化前已完成 `metadata`、`cache` 备份校验，并在 Recovery 临时镜像验证了恢复管道。备份 userdata 时 USB 断开，归档完整性检查失败，格式化尚未执行。续测先在同一次 Recovery 启动内分段备份和校验三份分区镜像。
+- 实机清除前先备份 `metadata`、`cache` 和 `userdata`。USB 中断后在同一次 Recovery 启动内续传已校验的分段。Recovery 临时镜像已通过分段写回、逐段 SHA-256 和整镜像回读校验，证据见 `test21-data-rollback/range-restore-device-check.txt`。
 
 ## 在本仓库构建和发布更新
 
