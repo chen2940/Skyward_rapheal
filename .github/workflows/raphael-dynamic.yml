@@ -2,6 +2,7 @@ name: Raphael dynamic Recovery
 
 on:
   push:
+    branches: ['codex/raphael-dynamic']
     tags: ['v*']
   workflow_dispatch:
 
@@ -43,9 +44,13 @@ jobs:
             --connect-timeout 15 --max-time 180 --retry 2 --output "$RUNNER_TEMP/helium-recovery.img" -- "$BASE_URL"
           printf '%s  %s\n' 4161f9f59b510d5dac34d1e21138e9f904aab0f9ad4b86664ff908ec8e84b8bf \
             "$RUNNER_TEMP/helium-recovery.img" | sha256sum --check
+      - name: Install host build and test tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bison flex lz4 xz-utils
       - uses: ./.github/actions/setup
-      - name: Test the dynamic Recovery crates
-        run: cargo test --locked -p skyward-install -p skyward-ui -p skyward-net -p skyward-lp -p skyward-backup
+      - name: Test the workspace
+        run: cargo test --locked --workspace
       - name: Build and package the Recovery from this checkout
         shell: bash
         run: |
