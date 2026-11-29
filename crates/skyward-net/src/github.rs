@@ -3,13 +3,93 @@
 
 use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::Path;
+use ureq::http::header::{AUTHORIZATION, LOCATION, RANGE};
+use ureq::http::{HeaderValue, Response, Uri};
 
 /// Where GitHub answers which release of Skyward is the newest.
 pub const LATEST: &str = "https://api.github.com/repos/kirklin/skyward/releases/latest";
 pub const RAPHAEL_LATEST: &str = "https://api.github.com/repos/chen2940/Skyward_rapheal/releases/latest";
 
+const RAPHAEL_ASSET_API: &str = "https://api.github.com/repos/chen2940/Skyward_rapheal/releases/assets/";
+
 /// The version of GitHub's API the answer is read as.
 const API_VERSION: &str = "2022-11-28";
+
+/// A temporary Contents: read credential for the Raphael release repository.
+/// The value must never appear in worker errors or logs.
+pub struct RaphaelToken(HeaderValue);
+
+impl RaphaelToken {
+    pub fn read(path: &Path) -> Result<Option<Self>> {
+        let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).context("open the temporary Raphael GitHub token"),
+        };
+        let meta = file.metadata().context("inspect the temporary Raphael GitHub token")?;
+        ensure!(meta.is_file() && meta.uid() == 0 && meta.mode() & 0o777 == 0o600, "the Raphael GitHub token must be a root-owned regular file with mode 0600");
+        let mut value = String::new();
+        file.take(513).read_to_string(&mut value).context("read the temporary Raphael GitHub token")?;
+        ensure!(value.len() <= 512, "the Raphael GitHub token is too long");
+        Self::parse(value.trim()).map(Some)
+    }
+
+    fn parse(value: &str) -> Result<Self> {
+        ensure!(!value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'), "the Raphael GitHub token has an invalid format");
+        let mut header = HeaderValue::from_str(&format!("Bearer {value}")).context("invalid Raphael GitHub token header")?;
+        header.set_sensitive(true);
+        Ok(Self(header))
+    }
+
+    pub fn latest(&self, agent: &ureq::Agent, running: &str) -> Result<Newest> {
+        let mut response = agent.get(RAPHAEL_LATEST)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", API_VERSION)
+            .header("User-Agent", format!("Skyward/{running}"))
+            .header(AUTHORIZATION, self.0.clone())
+            .config().max_redirects(0).build().call()
+            .context("ask GitHub for the latest Raphael release")?;
+        ensure!(response.status().is_success(), "Raphael release lookup returned {}", response.status());
+        let body = response.body_mut().read_to_string().context("read GitHub's Raphael release")?;
+        newest(&body, "raphael-dynamic", running)
+    }
+
+    /// GitHub sends the bytes directly or gives a short-lived HTTPS URL.
+    /// In both cases use GET, preserving the offset without forwarding the token.
+    pub fn open_asset(&self, agent: &ureq::Agent, url: &str, running: &str, have: u64) -> Result<Response<ureq::Body>> {
+        ensure!(raphael_asset_api(url), "GitHub returned an asset outside the Raphael release API");
+        let get = |url: &str| {
+            let mut request = agent.get(url).header("User-Agent", format!("Skyward/{running}"));
+            if have > 0 {
+                request = request.header(RANGE, format!("bytes={have}-"));
+            }
+            request
+        };
+        let response = get(url)
+            .header("Accept", "application/octet-stream")
+            .header("X-GitHub-Api-Version", API_VERSION)
+            .header(AUTHORIZATION, self.0.clone())
+            .config().max_redirects(0).build().call()
+            .context("ask GitHub for the Raphael release asset")?;
+        if !response.status().is_redirection() {
+            return Ok(response);
+        }
+        let location = response.headers().get(LOCATION).and_then(|value| value.to_str().ok())
+            .context("GitHub did not give an address for its Raphael release asset")?;
+        let target: Uri = location.parse().context("GitHub gave an invalid Raphael asset address")?;
+        ensure!(target.scheme_str() == Some("https") && target.host().is_some(), "GitHub gave a non-HTTPS Raphael asset address");
+        get(location).config().https_only(true).build().call()
+            .map_err(|_| anyhow::anyhow!("connect to GitHub's asset download server"))
+    }
+}
+
+fn raphael_asset_api(url: &str) -> bool {
+    url.strip_prefix(RAPHAEL_ASSET_API).is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+}
 
 /// The newest release, as the build of Skyward that asked sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +261,49 @@ fn refusal(status: ureq::http::StatusCode, body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_private_raphael_download_keeps_the_token_on_the_release_api() {
+        use ureq::http::Request;
+        use ureq::middleware::{Middleware, MiddlewareNext};
+        use ureq::{Agent, Body, SendBody};
+
+        const ASSET: &str = "https://api.github.com/repos/chen2940/Skyward_rapheal/releases/assets/42";
+        const SIGNED: &str = "https://release-assets.githubusercontent.com/file?signature=test";
+        const TOKEN: &str = "github_pat_test";
+
+        struct ReleaseApi(bool);
+        impl Middleware for ReleaseApi {
+            fn handle(&self, request: Request<SendBody>, _: MiddlewareNext<'_>) -> Result<Response<Body>, ureq::Error> {
+                assert_eq!(request.method(), "GET");
+                assert_eq!(request.headers()[RANGE], "bytes=2-");
+                if request.uri() == ASSET {
+                    assert_eq!(request.headers()[AUTHORIZATION], format!("Bearer {TOKEN}"));
+                    assert!(request.headers()[AUTHORIZATION].is_sensitive());
+                    assert_eq!(request.headers()["accept"], "application/octet-stream");
+                    if self.0 {
+                        return Ok(Response::builder().status(302).header(LOCATION, SIGNED).body(Body::builder().data("")).unwrap());
+                    }
+                    return Ok(Response::builder().status(200).body(Body::builder().data("PK1234")).unwrap());
+                }
+                assert!(self.0);
+                assert_eq!(request.uri(), SIGNED);
+                assert!(!request.headers().contains_key(AUTHORIZATION));
+                Ok(Response::builder().status(206).body(Body::builder().data("1234")).unwrap())
+            }
+        }
+
+        let token = RaphaelToken::parse(TOKEN).unwrap();
+        for (redirect, status, body) in [(true, 206, "1234"), (false, 200, "PK1234")] {
+            let agent: Agent = Agent::config_builder().middleware(ReleaseApi(redirect)).build().into();
+            for unrelated in [SIGNED, "https://api.github.com/repos/kirklin/skyward/releases/assets/42", "https://api.github.com/repos/chen2940/Skyward_rapheal/releases/assets/42?token=x"] {
+                assert!(token.open_asset(&agent, unrelated, "test", 2).is_err());
+            }
+            let mut response = token.open_asset(&agent, ASSET, "test", 2).unwrap();
+            assert_eq!(response.status(), status);
+            assert_eq!(response.body_mut().read_to_string().unwrap(), body);
+        }
+    }
 
     #[test]
     fn raphael_asset_selection_keeps_static_and_retrofit_separate() {

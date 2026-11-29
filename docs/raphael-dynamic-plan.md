@@ -12,7 +12,7 @@
 | 解密 | r16 的 F2FS 检查返回 0。物理 userdata 读写挂载，已解锁用户的内部存储和备份索引可读。 | `r16-home-after-advanced-small.png` |
 | HyperOS 刷机包 | r10 从安装页识别并执行原始 5.2 GB `Raphael_HyperOS4.0.0.16_V2.5_KameYuki.zip`。脚本退出 0，五个逻辑分区重新只读挂载，boot 整分区与 dtbo 镜像范围的摘要一致。重启 Android 17 后 `sys.boot_completed=1`。ROM 自带 backuptool 对 EROFS 的 ext4 挂载失败，附加组件迁移未验收。 | `r10-hyperos-install-script.log`、`r10-post-rom-partitions.txt`、`r10-hyperos-boot.txt` |
 | 脚本包 | r4 执行 Zundamon 内核 ZIP，随后重建 LP 映射。r13 通过 `adb sideload` 执行测试 `update-binary`，退出 0，读回 `/tmp` 标记。刷写脚本前会释放本 Recovery 的逻辑映射，完成后重建。已识别的静态块 OTA 与 A/B payload 会被拒绝。r16 将动态布局检查接入系统请求的安装、sideload 和 rescue 入口。 | `r13-sideload-and-wlan.txt` |
-| Magisk 与模块 | 在 K20 Pro 的 Recovery 中通过 Skyward 安装器执行 Magisk 31.1 和测试模块。Magisk 通过私有挂载命名空间访问只读逻辑 system，成功修补 boot 副本。测试模块通过 Magisk 的安装入口在临时 userdata 中写入标记，并已回读确认。真实 boot 的 SHA-256 前后一致。当前 ROM 使用 KernelSU，实际切换至 Magisk 后的 Android 启动和双扬声器模块运行仍待验收。 | `magisk-v31.1/integrated.log` |
+| Magisk 与模块 | 在 K20 Pro 的 Recovery 中通过 Skyward 安装器执行 Magisk 31.1 和测试模块。Magisk 通过私有挂载命名空间访问只读逻辑 system，成功修补 boot 副本。测试模块通过 Magisk 的安装入口在临时 userdata 中写入标记，并已回读确认。随后通过 Recovery 写入修补的 boot，Android 启动完成，Magisk 31.1 运行正常，测试模块服务以 UID 0 写入标记。已恢复并回读原 boot，原内部存储可读。指定双扬声器模块的 ZIP 未提供。 | `magisk-v31.1/integrated.log`、`test21-boot-acceptance/` |
 | 镜像刷写与挂载 | r8 通过 UI 原样回写物理 recovery，r12 通过 UI 原样回写 16 KiB 逻辑 odm 并回读 SHA-256，随后重新只读挂载。五个系统逻辑分区为 EROFS，metadata 实测只读挂载。 | `r8-flash-result-small.png`、`r10-post-rom-partitions.txt` |
 | 内部存储与 OTG 备份 | r5 完成内部存储启动组和系统组备份及校验，r4 完成 OTG 备份。系统组备份包含物理 `system`、`vendor` 和 LP 元数据。13 个文件另存到电脑的 `target/tmp/raphael-r8-roll-back/20261129-142105`。 | `r5-backup-small.png`、`raphael-r8-roll-back/20261129-142105/backup.toml` |
 | Only-A 文件恢复 | r16 从内部存储的合成备份恢复单个文件，回读 SHA-256 和 `1023:1023:660` 一致。恢复范围为 userdata 和内部媒体文件。 | `r16-restore-result-small.png`、`r16-restore-verification.txt` |
@@ -35,7 +35,14 @@
 - `0.5.1.raphael.test21` 修复恢复出厂设置选择 Data fstab 的逻辑。当前 ROM 在 F2FS 前面列出 ext4，两条记录均指向同一 userdata，只有 F2FS 标记为 `formattable`。默认恢复出厂设置选择可由 Android 自动重建的条目。用户显式选择文件系统时按 fstab 匹配。
 - test21 已从 Recovery 写入并重启。Recovery 回读 SHA-256 为 `189e742e101efad1f4f1d340f6f8722d8dc85033ad3f88d22d884f3732f2086c`，ZIP SHA-256 为 `b70e262ebd19f0ceadbf72811c212eb52d8ebc940ecadab5f909623436dda0c1`。Android ARM64 Clippy 和 967 项本地工作区测试通过。K20 Pro 使用私有挂载命名空间和临时 ext4 镜像执行了 8 项清除测试，覆盖 Data 文件系统选择、用户密钥状态、应用数据、应用缓存、日志目录及 cache 的格式化和日志保留。真实 Data 仍为 F2FS 并可读，boot 摘要一致。证据为 `test21-flash.txt`、`test21-verification.txt` 和 `test21-loop-wipe.txt`。
 - 另用 256 MiB 临时 loop 镜像，调用 Skyward 的格式化和挂载代码，按当前 ROM 的 Data fstab 完成 ext4 → F2FS → ext4。每轮均识别到所选文件系统，挂载后写入并读回测试文件，卸载成功。日志为 `test21-loop-filesystem.txt`。
-- 真实 Data 格式化及其后的 Android 启动、Magisk 环境下的 Android 启动和模块运行、以及 Recovery 从 GitHub 在线发现和下载更新仍待验收。test21 的 WLAN 探测成功，私有 Release 的匿名查询依然返回 404。
+- 真实 Data 格式化与回滚后的 Android 启动，以及 Recovery 从 GitHub 在线发现和下载更新仍待验收。test21 的 WLAN 探测成功，私有 Release 的匿名查询依然返回 404。
+
+## 本地 test22 回归
+
+- `0.5.1.raphael.test22` 加入 Raphael 私有 Release 认证。回归测试覆盖 GitHub 直接返回 ZIP、通过 HTTPS 重定向到资产、断点续传及服务端从头发送。重定向后的请求只携带下载所需的请求头。
+- 使用同一客户端在电脑上从 `chen2940/Skyward_rapheal` 查到 `0.5.1.raphael.r2`，下载 43,352,007 字节，校验 SHA-256 为 `5bef1ac0e366eb4c64a4804dee6a228605eca3037ae22ad1278833606639ac00`。证据见 `test22-ota-host.txt`。手机上的在线发现、下载、写入和重启待验收。
+- 本地 ZIP SHA-256 为 `cb60377e132256142a330394093e92fca70870023cdae55344854b1bb493b963`。Android ARM64 Clippy 和 969 项本地工作区测试通过。
+- 实机 Data 格式化前已完成 `metadata`、`cache` 备份校验，并在 Recovery 临时镜像验证了恢复管道。备份 userdata 时 USB 断开，归档完整性检查失败，格式化尚未执行。续测先在同一次 Recovery 启动内分段备份和校验三份分区镜像。
 
 ## 在本仓库构建和发布更新
 
@@ -43,7 +50,19 @@
 
 1. 本仓库从 `raphael-build-inputs` 私有草稿 Release 读取 Helium Studio 底包。Actions 变量 `RAPHAEL_DYNAMIC_BASE_ASSET_ID` 指定该资产。自托管下载地址也可通过 `RAPHAEL_DYNAMIC_BASE_URL` 配置。原始镜像的 SHA-256 为 `4161f9f59b510d5dac34d1e21138e9f904aab0f9ad4b86664ff908ec8e84b8bf`。
 2. 推送 `codex/raphael-dynamic` 会验证底包并运行工作区测试。Cargo 版本跟随上游，当前为 `0.5.1`。将 `v0.5.1.raphael.r1` 标签推送到本仓库会触发发布构建。之后按发布顺序递增 `r` 后的数字。本地测试使用 `test` 和独立递增编号。
-3. 工作流发布 `skyward-v<版本>-raphael-dynamic-helium.zip` 和 `SHA256SUMS`。Recovery 使用匿名 GitHub API，因此 Release 及其资产须公开可读。在手机进入「设置 → Skyward 更新」，下载后会验证 GitHub 提供的资产 SHA-256 以及镜像内的 `raphael_retrofit` 配置，再写入并回读单槽 `recovery`。
+3. 工作流发布 `skyward-v<版本>-raphael-dynamic-helium.zip` 和 `SHA256SUMS`。公开 Release 可匿名读取。私有 Release 可在 `0.5.1.raphael.test22` 及包含此改动的后续构建中使用下述临时凭据。在手机进入「设置 → Skyward 更新」，下载后会验证 GitHub 提供的资产 SHA-256 以及镜像内的 `raphael_retrofit` 配置，再写入并回读单槽 `recovery`。
+
+### 私有 Release
+
+在 GitHub 创建 fine-grained personal access token。仓库访问仅选择 `chen2940/Skyward_rapheal`，仓库权限设置 `Contents: Read-only`，有效期按测试需要设置。手机在 Recovery 且 ADB 已连接时，将令牌写到 Recovery 的临时文件。例如，在 PowerShell 将 `<令牌文件路径>` 换成本地令牌文件路径。
+
+```powershell
+Get-Content -Raw -LiteralPath '<令牌文件路径>' | adb shell -T 'umask 077; cat > /tmp/skyward-github-token && chmod 600 /tmp/skyward-github-token'
+```
+
+连上 Wi-Fi 后在「设置 → Skyward 更新」检查并安装。文件只在当前 Recovery 会话使用，重启后清除。客户端只向本仓库的 GitHub API 发送令牌。如果 GitHub 返回限时资产地址，客户端通过 HTTPS 下载，按 Release 提供的长度和 SHA-256 校验。
+
+### 本地构建
 
 本地复现使用 WSL 或 Linux 的 Rust 和 Android NDK 环境。构建目录需为新目录。
 

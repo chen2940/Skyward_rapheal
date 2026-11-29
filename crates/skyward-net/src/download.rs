@@ -115,23 +115,47 @@ fn hash_of<D: Digest>(file: &mut File, total: u64, stop: &AtomicBool, progress: 
 /// as the package is only checked; a server that will not send from the
 /// middle sends it all again.
 pub fn fetch(agent: &ureq::Agent, url: &str, path: &Path, sum: &Sum, stop: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<()> {
+    let head = agent.head(url).call().context("ask the server about the package")?;
+    if head.status().as_u16() != 200 {
+        bail!(Refused(head.status().as_u16()));
+    }
+    let total = content_length(head.headers()).context("the server does not say how long the package is")?;
+    fetch_known(path, sum, total, stop, progress, |have| {
+        let mut asked = agent.get(url);
+        if have > 0 {
+            asked = asked.header("Range", format!("bytes={have}-"));
+        }
+        asked.call().context("start the download")
+    })
+}
+
+/// Download a package of known length. The source starts at `have` when it
+/// can resume, or sends the whole package again with status 200.
+pub fn fetch_known(
+    path: &Path,
+    sum: &Sum,
+    total: u64,
+    stop: &AtomicBool,
+    progress: &mut dyn FnMut(Progress),
+    open: impl FnOnce(u64) -> Result<ureq::http::Response<ureq::Body>>,
+) -> Result<()> {
     match sum {
-        Sum::Md5(hex) => fetch_as::<Md5>(agent, url, path, hex, stop, progress),
-        Sum::Sha256(hex) => fetch_as::<Sha256>(agent, url, path, hex, stop, progress),
+        Sum::Md5(hex) => fetch_as::<Md5>(path, hex, total, stop, progress, open),
+        Sum::Sha256(hex) => fetch_as::<Sha256>(path, hex, total, stop, progress, open),
     }
 }
 
-/// [`fetch`], with the digest by `D` in hex.
-fn fetch_as<D: Digest>(agent: &ureq::Agent, url: &str, path: &Path, sum: &str, stop: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<()> {
+fn fetch_as<D: Digest>(
+    path: &Path,
+    sum: &str,
+    total: u64,
+    stop: &AtomicBool,
+    progress: &mut dyn FnMut(Progress),
+    open: impl FnOnce(u64) -> Result<ureq::http::Response<ureq::Body>>,
+) -> Result<()> {
     let part = partial(path);
     let dir = path.parent().context("a package's path is in a folder")?;
     fs::create_dir_all(dir).with_context(|| format!("make {}", dir.display()))?;
-    let head = agent.head(url).call().context("ask the server about the package")?;
-    match head.status().as_u16() {
-        200 => {}
-        status => bail!(Refused(status)),
-    }
-    let total = content_length(head.headers()).context("the server does not say how long the package is")?;
     let mut file = OpenOptions::new().create(true).read(true).append(true).open(&part).with_context(|| format!("open {}", part.display()))?;
     let mut have = file.metadata().with_context(|| format!("read {}", part.display()))?.len();
     if have > total {
@@ -144,11 +168,7 @@ fn fetch_as<D: Digest>(agent: &ureq::Agent, url: &str, path: &Path, sum: &str, s
     }
     let mut hash = hash_of::<D>(&mut file, have, stop, progress)?;
     if have < total {
-        let mut asked = agent.get(url);
-        if have > 0 {
-            asked = asked.header("Range", format!("bytes={have}-"));
-        }
-        let mut response = asked.call().context("start the download")?;
+        let mut response = open(have)?;
         match response.status().as_u16() {
             206 if have > 0 => {}
             200 => {
@@ -200,6 +220,24 @@ mod tests {
     #[test]
     fn a_part_is_named_after_its_package() {
         assert_eq!(partial(Path::new("/sdcard/downloaded_rom/a.zip")), Path::new("/sdcard/downloaded_rom/a.zip.part"));
+    }
+
+    #[test]
+    fn a_known_length_download_can_resume_or_restart() {
+        let dir = std::env::temp_dir().join(format!("skyward-net-known-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("recovery.zip");
+        let bytes = b"PK1234";
+        let sum = Sum::Sha256(hex::encode(Sha256::digest(bytes)));
+        for (status, body) in [(206, "1234"), (200, "PK1234")] {
+            fs::write(partial(&path), b"PK").unwrap();
+            fetch_known(&path, &sum, bytes.len() as u64, &AtomicBool::new(false), &mut |_| {}, |have| {
+                assert_eq!(have, 2);
+                Ok(ureq::http::Response::builder().status(status).body(ureq::Body::builder().data(body)).unwrap())
+            }).unwrap();
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -7,7 +7,7 @@
 use anyhow::{Context, Result};
 use skyward_install::upgrade;
 use skyward_net::download::{self, Damaged, Failure, NoRoom, Progress, Refused, Sum};
-use skyward_net::github::{self, Build, Newest};
+use skyward_net::github::{self, Build, Newest, RaphaelToken};
 use skyward_net::http::{self, Servers};
 use skyward_net::reach::{self, Reach};
 use skyward_net::release::{self, Installed, Release, Unanswered};
@@ -29,6 +29,8 @@ const RATE_OVER: Duration = Duration::from_secs(3);
 /// the download gives up, and how long it waits between them.
 const TRIES: u32 = 5;
 const BETWEEN: Duration = Duration::from_secs(3);
+
+const RAPHAEL_TOKEN_PATH: &str = "/tmp/skyward-github-token";
 
 pub enum Task {
     /// Ask `server` for the newest system for `installed`. Where that
@@ -132,15 +134,18 @@ impl Worker {
                         }
                     };
                     let sum = Sum::Md5(release.md5.clone());
-                    let end = fetch(&servers, release.urls.clone(), &sum, &release.name, &path, &stopping, &using, &tell, &mut refused);
+                    let open = |a: &_, url: &str, progress: &mut dyn FnMut(Progress)| download::fetch(a, url, &path, &sum, &stopping, progress);
+                    let end = fetch(&servers, release.urls.clone(), &release.name, &stopping, &using, &tell, &open, &mut refused);
                     tell(Event::Ended(end));
                 }
                 Task::CheckSkyward { probe, codename, retrofit } => {
                     let a = http::agent(servers.clone());
                     *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
                     let (latest, asset_device) = if retrofit { (github::RAPHAEL_LATEST, "raphael-dynamic") } else { (github::LATEST, codename.as_str()) };
-                    let answer = github::ask_at(&a, latest, asset_device, skyward_info::VERSION)
-                        .map_err(|e| unanswered(&e, latest, &probe, &servers));
+                    let answer = raphael_token(retrofit).and_then(|token| match token {
+                        Some(token) => token.latest(&a, skyward_info::VERSION),
+                        None => github::ask_at(&a, latest, asset_device, skyward_info::VERSION),
+                    }).map_err(|e| unanswered(&e, latest, &probe, &servers));
                     tell(Event::SkywardChecked(answer));
                 }
                 // GitHub's API hands the zip out at a short-lived address
@@ -148,29 +153,44 @@ impl Worker {
                 // run out and is turned down; the release's link on
                 // github.com is tried after it.
                 Task::UpdateSkyward { build, codename, path, retrofit } => {
-                    let a = http::agent(servers.clone());
-                    *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
-                    let located = github::locate(&a, &build.url, skyward_info::VERSION)
-                        .inspect_err(|e| {
-                            let _ = skyward_sys::kmsg(&format!("asking GitHub where {} is: {e:#}", build.name));
-                        })
-                        .ok();
-                    let mut located_again = false;
-                    let mut refused = |a: &ureq::Agent| {
-                        if located_again {
-                            return Again::Retry;
+                    let sum = Sum::Sha256(build.sha256.clone());
+                    let downloaded = match raphael_token(retrofit) {
+                        Err(e) => End::Failed(Failure::Other(format!("{e:#}"))),
+                        Ok(Some(token)) => {
+                            let open = |a: &_, url: &str, progress: &mut dyn FnMut(Progress)| {
+                                download::fetch_known(&path, &sum, build.size, &stopping, progress, |have| {
+                                    token.open_asset(a, url, skyward_info::VERSION, have)
+                                })
+                            };
+                            fetch(&servers, vec![build.url.clone()], &build.name, &stopping, &using, &tell, &open, &mut |_| Again::Retry)
                         }
-                        located_again = true;
-                        match github::locate(a, &build.url, skyward_info::VERSION) {
-                            Ok(fresh) => Again::From(build.sources(Some(fresh))),
-                            Err(e) => {
-                                let _ = skyward_sys::kmsg(&format!("asking GitHub again where {} is: {e:#}", build.name));
-                                Again::Retry
-                            }
+                        Ok(None) => {
+                            let a = http::agent(servers.clone());
+                            *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
+                            let located = github::locate(&a, &build.url, skyward_info::VERSION)
+                                .inspect_err(|e| {
+                                    let _ = skyward_sys::kmsg(&format!("asking GitHub where {} is: {e:#}", build.name));
+                                })
+                                .ok();
+                            let mut located_again = false;
+                            let mut refused = |a: &ureq::Agent| {
+                                if located_again {
+                                    return Again::Retry;
+                                }
+                                located_again = true;
+                                match github::locate(a, &build.url, skyward_info::VERSION) {
+                                    Ok(fresh) => Again::From(build.sources(Some(fresh))),
+                                    Err(e) => {
+                                        let _ = skyward_sys::kmsg(&format!("asking GitHub again where {} is: {e:#}", build.name));
+                                        Again::Retry
+                                    }
+                                }
+                            };
+                            let open = |a: &_, url: &str, progress: &mut dyn FnMut(Progress)| download::fetch(a, url, &path, &sum, &stopping, progress);
+                            fetch(&servers, build.sources(located), &build.name, &stopping, &using, &tell, &open, &mut refused)
                         }
                     };
-                    let sum = Sum::Sha256(build.sha256.clone());
-                    let end = match fetch(&servers, build.sources(located), &sum, &build.name, &path, &stopping, &using, &tell, &mut refused) {
+                    let end = match downloaded {
                         // Stopping asked for as the last of it came is
                         // stopping still: nothing is written.
                         End::Downloaded if stopping.load(Ordering::Relaxed) => End::Stopped,
@@ -211,6 +231,10 @@ impl Worker {
     }
 }
 
+fn raphael_token(retrofit: bool) -> Result<Option<RaphaelToken>> {
+    if retrofit { RaphaelToken::read(Path::new(RAPHAEL_TOKEN_PATH)) } else { Ok(None) }
+}
+
 /// Why `server` gave no answer: that the network joined wants a login
 /// first, or reaches nothing, where `probe` shows it, rather than how
 /// asking failed through such a network.
@@ -238,16 +262,17 @@ enum Again {
 /// `urls` in turn, trying again while the connection fails and something
 /// more comes each time; `refused` says what a server turning it down leads
 /// to.
+type DownloadAttempt<'a> = dyn Fn(&ureq::Agent, &str, &mut dyn FnMut(Progress)) -> Result<()> + 'a;
+
 #[allow(clippy::too_many_arguments)]
 fn fetch(
     servers: &Servers,
     mut urls: Vec<String>,
-    sum: &Sum,
     name: &str,
-    path: &Path,
     stop: &AtomicBool,
     using: &Mutex<Option<ureq::Agent>>,
     tell: &dyn Fn(Event),
+    open: &DownloadAttempt<'_>,
     refused: &mut dyn FnMut(&ureq::Agent) -> Again,
 ) -> End {
     let mut url = 0;
@@ -274,7 +299,7 @@ fn fetch(
                 samples.retain(|(at, _)| now.duration_since(*at) <= RATE_OVER);
             }
             let rate = match (samples.first(), samples.last()) {
-                (Some((t0, d0)), Some((t1, d1))) if t1 > t0 => ((d1 - d0) as f64 / t1.duration_since(*t0).as_secs_f64()) as u64,
+                (Some((t0, d0)), Some((t1, d1))) if t1 > t0 => (d1.saturating_sub(*d0) as f64 / t1.duration_since(*t0).as_secs_f64()) as u64,
                 _ => 0,
             };
             if told.elapsed() >= PROGRESS_EVERY {
@@ -283,7 +308,7 @@ fn fetch(
             }
             last = Some((p, rate));
         };
-        let result = download::fetch(&a, &urls[url], path, sum, stop, &mut progress);
+        let result = open(&a, &urls[url], &mut progress);
         // How far it came shows in the end, whatever stopped it.
         if let Some((p, rate)) = last {
             tell(Event::Progress(p, rate));
