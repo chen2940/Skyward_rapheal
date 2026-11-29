@@ -67,6 +67,10 @@ mod android {
         Ok(Layout { metadata, devices })
     }
 
+    fn pinned(name: &str) -> bool {
+        matches!(name, "vendor" | "odm")
+    }
+
     fn mapping(name: &str) -> String {
         format!("skyward-retrofit-{name}")
     }
@@ -82,7 +86,7 @@ mod android {
             let shown = mount::visible(Path::new(point))?;
             let mut using = shown.as_ref().and_then(|visible| holders.get(&visible.device)).cloned().unwrap_or_default();
             if let Some(visible) = &shown
-                && (name == "vendor" || dm::status(&mapping(name))? != Some(visible.device) || !visible.read_only)
+                && (pinned(name) || dm::status(&mapping(name))? != Some(visible.device) || !visible.read_only)
             {
                 using.insert("recovery".into());
             }
@@ -93,14 +97,23 @@ mod android {
         Ok(rows)
     }
 
-    pub fn prepare_vendor() -> Result<()> {
-        if let Some(visible) = mount::visible(Path::new("/vendor"))? {
-            ensure!(dm::status(&mapping("vendor"))? == Some(visible.device)
-                && visible.read_only && visible.root == Path::new("/"),
-                "unexpected mount on /vendor");
-            return Ok(());
+    pub fn prepare_fstab_partitions() -> Result<()> {
+        let layout = layout()?;
+        // The ramdisk's /odm/etc points into /vendor/odm. Some vendors point
+        // back to /odm, so mount its logical partition before reading fstab.
+        for (name, point) in POINTS.into_iter().filter(|(name, _)| pinned(name)) {
+            if !layout.metadata.partition(name).is_some_and(|part| !part.extents.is_empty()) {
+                continue;
+            }
+            if let Some(visible) = mount::visible(Path::new(point))? {
+                ensure!(dm::status(&mapping(name))? == Some(visible.device)
+                    && visible.read_only && visible.root == Path::new("/"),
+                    "unexpected mount on {point}");
+            } else {
+                change(name, true)?;
+            }
         }
-        change("vendor", true)
+        Ok(())
     }
 
     pub fn change(name: &str, mounting: bool) -> Result<()> {
@@ -109,7 +122,7 @@ mod android {
         let dm_name = mapping(name);
         let visible = mount::visible(point)?;
         if !mounting {
-            ensure!(name != "vendor", "/vendor is reserved for recovery");
+            ensure!(!pinned(name), "{} is reserved for recovery", point.display());
             let visible = visible.context("partition is not mounted")?;
             ensure!(dm::status(&dm_name)? == Some(visible.device) && visible.read_only && visible.root == Path::new("/"),
                 "partition is not a Skyward read-only logical mount");
@@ -144,9 +157,8 @@ mod android {
         }
     }
 
-    #[test]
-    #[ignore = "run through unshare -m as root on Raphael hardware"]
-    fn live_read_only_mounts() -> Result<()> {
+    #[cfg(test)]
+    fn isolate_test_mounts() -> Result<()> {
         // Every thread must inherit the namespace: the mount reader uses /proc/self/mountinfo.
         ensure!(std::fs::read_link("/proc/self/ns/mnt")? != std::fs::read_link("/proc/1/ns/mnt")?,
             "the test needs a private mount namespace (unshare -m)");
@@ -154,13 +166,23 @@ mod android {
         if unsafe { libc::mount(std::ptr::null(), c"/".as_ptr(), std::ptr::null(), flags, std::ptr::null()) } != 0 {
             return Err(std::io::Error::last_os_error()).context("stop propagating test mounts");
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "run through unshare -m as root on Raphael hardware"]
+    fn live_read_only_mounts() -> Result<()> {
+        isolate_test_mounts()?;
         let metadata = layout()?.metadata;
         for (name, point) in POINTS {
             if !metadata.partition(name).is_some_and(|part| !part.extents.is_empty()) {
                 continue;
             }
-            change(name, true).with_context(|| format!("mount logical {name}"))?;
             let point = Path::new(point);
+            let already_mounted = mount::visible(point)?.is_some();
+            if !already_mounted {
+                change(name, true).with_context(|| format!("mount logical {name}"))?;
+            }
             let check = (|| -> Result<()> {
                 let shown = mount::visible(point)?.context("the mount is missing")?;
                 ensure!(shown.read_only && dm::readonly(&mapping(name))?, "{name} is writable");
@@ -168,21 +190,64 @@ mod android {
                 std::fs::read_dir(point)?.next().transpose()?;
                 Ok(())
             })();
-            if name == "vendor" {
-                mount::umount(point)?;
-                dm::remove(&mapping(name))?;
-            } else {
-                change(name, false)?;
+            if !already_mounted {
+                if pinned(name) {
+                    mount::umount(point)?;
+                    dm::remove(&mapping(name))?;
+                } else {
+                    change(name, false)?;
+                }
             }
             check?;
         }
         Ok(())
     }
 
+    #[test]
+    #[ignore = "run through unshare -m as root on the Raphael retrofit with unencrypted userdata"]
+    fn live_open_plain_storage() -> Result<()> {
+        isolate_test_mounts()?;
+        let pinned_mounts: Vec<_> = POINTS.into_iter().filter(|(name, _)| pinned(name))
+            .filter_map(|(name, point)| match mount::visible(Path::new(point)) {
+                Ok(None) => Some(Ok((name, Path::new(point)))),
+                Ok(Some(_)) => None,
+                Err(error) => Some(Err(error)),
+            }).collect::<Result<_>>()?;
+        let result = (|| -> Result<()> {
+            prepare_fstab_partitions()?;
+            let entry = skyward_block::fstab::read("/data")?.into_iter()
+                .find(|entry| entry.filesystem == "f2fs").context("missing F2FS userdata in fstab")?;
+            ensure!(!skyward_crypto::data::keyed()?, "this test requires unencrypted userdata");
+            let point = Path::new("/data");
+            ensure!(mount::visible(point)?.is_none(), "the test requires unmounted userdata");
+            let source = skyward_block::fstab::device(&entry)?;
+            let mut options = entry.options;
+            options.retain(|option| option != "rw");
+            options.extend(["ro".into(), "norecovery".into()]);
+            mount::mount(Path::new(&source), point, "f2fs", &options)?;
+            let opening = crate::decrypt::open_data(false).map_err(anyhow::Error::msg)?;
+            ensure!(opening.closed.is_empty(), "some users remain locked");
+            ensure!(mount::visible(Path::new("/sdcard"))?.is_some_and(|visible| visible.read_only),
+                "shared storage is not mounted read-only");
+            Ok(())
+        })();
+        for point in [Path::new("/sdcard"), Path::new("/data")] {
+            if mount::visible(point)?.is_some_and(|visible| visible.read_only) {
+                mount::umount(point)?;
+            }
+        }
+        for (name, point) in pinned_mounts.into_iter().rev() {
+            if mount::visible(point)?.is_some() {
+                mount::umount(point)?;
+                dm::remove(&mapping(name))?;
+            }
+        }
+        result
+    }
 }
 
 #[cfg(target_os = "android")]
-pub use android::{change, prepare_vendor, rows};
+pub use android::{change, prepare_fstab_partitions, rows};
 
 #[cfg(test)]
 mod tests {

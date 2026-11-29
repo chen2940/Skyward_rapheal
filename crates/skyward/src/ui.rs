@@ -3192,7 +3192,7 @@ impl Pages<'_> {
         skyward_sys::usb::switch(skyward_sys::usb::resting(), USB_TIMEOUT)?;
         if self.cfg.raphael_retrofit {
             if let Err(e) = crate::prepare_raphael_retrofit(self.cfg) {
-                skyward_sys::kmsg(&format!("Raphael retrofit vendor not prepared: {e:#}"))?;
+                skyward_sys::kmsg(&format!("Raphael retrofit fstab partitions not prepared: {e:#}"))?;
             }
         } else {
             let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;

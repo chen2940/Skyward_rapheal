@@ -865,7 +865,7 @@ fn recovery() -> Result<()> {
                 programs.extend(prepare(&cfg, booted_slot()?)?);
             } else if cfg.raphael_retrofit && !matches!(request.work, bcb::Work::Fastboot) {
                 if let Err(e) = prepare_raphael_retrofit(&cfg) {
-                    skyward_sys::kmsg(&format!("Raphael retrofit vendor not prepared: {e:#}"))?;
+                    skyward_sys::kmsg(&format!("Raphael retrofit fstab partitions not prepared: {e:#}"))?;
                 }
             } else if !cfg.device.ab && cfg.standalone_vendor {
                 if let Err(e) = prepare_standalone_vendor(&cfg) {
@@ -903,7 +903,7 @@ fn recovery() -> Result<()> {
 
 #[cfg(target_os = "android")]
 fn prepare_raphael_retrofit(cfg: &DeviceConfig) -> Result<()> {
-    retrofit::prepare_vendor()?;
+    retrofit::prepare_fstab_partitions()?;
     if let Some(firmware) = &cfg.firmware {
         mount_firmware(&firmware.partition)?;
     }
