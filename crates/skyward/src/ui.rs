@@ -2930,8 +2930,8 @@ impl Pages<'_> {
 
     fn installer_options(&self) -> (Detach, Options) {
         let mut options = install_options(&self.app);
-        options.raphael_retrofit = self.cfg.raphael_retrofit;
-        let detach = if options.raphael_retrofit {
+        let detach = if self.cfg.raphael_retrofit {
+            options.prepare_raphael_system = Some(crate::retrofit::prepare_script_system);
             let firmware = self.cfg.firmware.as_ref().map(|entry| entry.partition.clone());
             Box::new(move || crate::retrofit::release_for_install(firmware.as_deref()))
         } else {

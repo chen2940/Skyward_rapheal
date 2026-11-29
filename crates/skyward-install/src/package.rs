@@ -19,15 +19,25 @@ const PROPERTIES: &str = "payload_properties.txt";
 const METADATA: &str = "META-INF/com/android/metadata";
 /// The install script of a zip that installs itself.
 pub const UPDATE_BINARY: &str = "META-INF/com/google/android/update-binary";
+#[cfg(any(target_os = "android", test))]
 const UPDATER_SCRIPT: &str = "META-INF/com/google/android/updater-script";
+#[cfg(any(target_os = "android", test))]
 const MAX_UPDATER_SCRIPT: u64 = 1 << 20;
+
+#[cfg(any(target_os = "android", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetrofitScript {
+    Ordinary,
+    Magisk,
+}
 
 /// A stock block OTA would address the physical backing devices as if
 /// they each held a filesystem. Keep those packages away from retrofit.
-pub fn check_retrofit_script<R: Read + Seek>(file: R) -> Result<()> {
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn check_retrofit_script<R: Read + Seek>(file: R) -> Result<RetrofitScript> {
     let mut zip = open_zip(file).context("read the installer ZIP directory")?;
     let Some(index) = zip.index_for_name(UPDATER_SCRIPT) else {
-        return Ok(()); // Shell installers such as AnyKernel and Magisk.
+        return Ok(RetrofitScript::Ordinary);
     };
     let mut entry = zip.by_index(index).context("open updater-script")?;
     anyhow::ensure!(entry.size() <= MAX_UPDATER_SCRIPT, "updater-script is too large to check");
@@ -46,7 +56,11 @@ pub fn check_retrofit_script<R: Read + Seek>(file: R) -> Result<()> {
         block_ota |= name.ends_with("system.transfer.list") || name.ends_with("system.img");
     }
     anyhow::ensure!(!block_ota || dynamic, "This block OTA is not for the Raphael dynamic partition layout");
-    Ok(())
+    let magisk = !dynamic && script.lines().next().is_some_and(|line| line.trim() == "#MAGISK")
+        && (zip.index_for_name("module.prop").is_some()
+            || (zip.index_for_name("assets/boot_patch.sh").is_some()
+                && zip.index_for_name("assets/util_functions.sh").is_some()));
+    Ok(if magisk { RetrofitScript::Magisk } else { RetrofitScript::Ordinary })
 }
 
 /// What a zip starts with.
@@ -385,6 +399,24 @@ METADATA_SIZE=1024
             (vec![binary, dynamic, table], true),
         ] {
             assert_eq!(check_retrofit_script(Cursor::new(zip_with(&entries))).is_ok(), accepted);
+        }
+    }
+
+    #[test]
+    fn retrofit_preserves_the_logical_system_for_magisk_and_its_modules() {
+        let stored = CompressionMethod::Stored;
+        let binary = (UPDATE_BINARY, &b"#!/sbin/sh"[..], stored);
+        let marker = (UPDATER_SCRIPT, &b"#MAGISK\r\n"[..], stored);
+        let patcher = ("assets/boot_patch.sh", &b""[..], stored);
+        let helpers = ("assets/util_functions.sh", &b""[..], stored);
+        let module = ("module.prop", &b"id=test\n"[..], stored);
+        for (entries, expected) in [
+            (vec![binary, marker, patcher, helpers], RetrofitScript::Magisk),
+            (vec![binary, marker, module], RetrofitScript::Magisk),
+            (vec![binary, marker], RetrofitScript::Ordinary),
+            (vec![binary, module], RetrofitScript::Ordinary),
+        ] {
+            assert_eq!(check_retrofit_script(Cursor::new(zip_with(&entries))).unwrap(), expected);
         }
     }
 

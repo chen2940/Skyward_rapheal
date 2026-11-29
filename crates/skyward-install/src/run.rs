@@ -12,15 +12,16 @@ use crate::fuse::{self, Fault, LocalFile, Mount};
 use crate::image::{self, Image, ImageKind, Layout, Place, Target};
 use crate::keep::Kept;
 use crate::ota::{self, Log, Status};
-use crate::package::{self, Build, Package, Phone, Update};
+use crate::package::{self, Build, Package, Phone, RetrofitScript, Update};
 use crate::script::{self, Bar, Request};
 use crate::signature::{self, Verdict};
-use crate::{Command, Event, Failure, Options, Outcome, Reflash, Refusal, Stage, ENGINE_LOG, SCRIPT_LOG};
+use crate::{Command, Event, Failure, Options, Outcome, RaphaelSystem, Reflash, Refusal, Stage, ENGINE_LOG, SCRIPT_LOG};
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use skyward_sys::worker::{Teller, Worker};
 use skyward_sys::{kmsg, prop};
 use skyward_vab::{Slot, SlotMaps, SnapshotState};
 use std::collections::HashSet;
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -36,7 +37,7 @@ use std::time::{Duration, Instant};
 /// What runs right before update_engine or an install script starts
 /// writing. Either may write over the installed system's partitions, so
 /// whatever still runs from them has to move off first.
-pub type Detach = Box<dyn FnOnce() -> Result<()> + Send>;
+pub type Detach = Box<dyn Fn() -> Result<()> + Send>;
 
 const METADATA: &str = "/metadata";
 const DATA: &str = "/data";
@@ -433,7 +434,7 @@ fn install<S>(ctx: &mut Context, mount: &Mount<S>, size: u64, file_name: Option<
     let file = File::open(fuse::PACKAGE).context("open the package")?;
     let package = package::identify(BufReader::with_capacity(1 << 16, file))?;
     let _ = kmsg(&format!("install: {}", describe(&package)));
-    if ctx.options.raphael_retrofit && !matches!(package, Package::Script | Package::Image(_) | Package::Unknown) {
+    if ctx.options.prepare_raphael_system.is_some() && !matches!(package, Package::Script | Package::Image(_) | Package::Unknown) {
         return Ok(Done::Decided(failed(anyhow!(
             "Raphael retrofit supports compatible update-binary ZIPs and partition images. This update format is unsupported."
         ))));
@@ -449,11 +450,13 @@ fn install<S>(ctx: &mut Context, mount: &Mount<S>, size: u64, file_name: Option<
         }))),
         Package::Image(image) => flash_image(ctx, &image, file_name),
         Package::Script => {
-            if ctx.options.raphael_retrofit {
+            let script = if ctx.options.prepare_raphael_system.is_some() {
                 let file = File::open(fuse::PACKAGE).context("open the script package")?;
-                package::check_retrofit_script(BufReader::with_capacity(1 << 16, file))?;
-            }
-            run_script(ctx, size)
+                package::check_retrofit_script(BufReader::with_capacity(1 << 16, file))?
+            } else {
+                RetrofitScript::Ordinary
+            };
+            run_script(ctx, size, script)
         }
         Package::System(contents) => install_system(ctx, &contents),
         Package::Unknown => Ok(Done::Decided(Outcome::Refused(Refusal::Unknown))),
@@ -553,9 +556,16 @@ fn installed_boot_set() -> Result<()> {
     Ok(())
 }
 
-/// Move off the installed system before the first write, where nothing has
-/// yet: rescue may install one package after another.
-fn detach_once(ctx: &mut Context) -> Result<()> {
+/// Move off the installed system before any write that needs it released.
+/// On retrofit, a Magisk package in a rescue session can remount system
+/// between two writes, so its release callback must remain available.
+fn detach_system(ctx: &mut Context) -> Result<()> {
+    if ctx.options.prepare_raphael_system.is_some() {
+        if let Some(detach) = &ctx.detach {
+            detach().context("move off the installed system")?;
+        }
+        return Ok(());
+    }
     match ctx.detach.take() {
         Some(detach) => detach().context("move off the installed system"),
         None => Ok(()),
@@ -602,7 +612,7 @@ fn update_system<S>(ctx: &mut Context, mount: &Mount<S>, update: &Update) -> Res
     ctx.send(Event::Installing { version });
     let kept = hold(ctx, slot)?;
     installed_boot_set()?;
-    detach_once(ctx)?;
+    detach_system(ctx)?;
     // update_engine mounts /metadata itself, as in the stock recovery, keeps
     // the update's state there, and unmounts it when done. The recovery
     // reads the state from it read-only again afterwards.
@@ -808,7 +818,7 @@ fn lines(from: impl Read, mut each: impl FnMut(&str) -> io::Result<()>) -> io::R
 /// system, and neither while an update is in flight, whose partitions
 /// they are.
 fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Result<Done> {
-    if ctx.options.raphael_retrofit {
+    if ctx.options.prepare_raphael_system.is_some() {
         return flash_raphael_image(ctx, image, file_name);
     }
     let dir = Path::new(skyward_block::BY_NAME);
@@ -851,13 +861,13 @@ fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Res
             ensure!(slots.is_empty(), "{partition} is in no slot, and was sent to {slots:?}");
             let device = dir.join(&partition);
             image::check_super(&mut image::Expanded::new(&mut file, layout), skyward_block::size_bytes(&device)?)?;
-            detach_once(ctx)?;
+            detach_system(ctx)?;
             write_image(ctx, &mut file, layout, &[device], false)?;
         }
         Place::Logical => {
             ensure!(slots == [slot], "{partition} is a logical partition of slot {slot:?}, and was sent to {slots:?}");
             skyward_vab::can_remake(slot, &partition, layout.size)?;
-            detach_once(ctx)?;
+            detach_system(ctx)?;
             ctx.send(Event::Progress(Stage::Resizing));
             let remade = skyward_vab::remake(slot, &partition, layout.size)?;
             let written = write_image(ctx, &mut file, layout, std::slice::from_ref(&remade.device), false);
@@ -908,7 +918,7 @@ fn flash_raphael_image(ctx: &mut Context, image: &Image, file_name: Option<&str>
     ensure!(slots.is_empty() && fitting.iter().any(|target| target.name == partition), "invalid Raphael image target {partition}");
     let mut file = BufReader::with_capacity(1 << 20, File::open(fuse::PACKAGE).context("open the partition image")?);
     if logical {
-        detach_once(ctx)?;
+        detach_system(ctx)?;
         write_raphael_logical(ctx, dir, &partition, &mut file, layout)?;
     } else {
         write_unmounted(ctx, &mut file, layout, &[dir.join(&partition)])?;
@@ -1020,7 +1030,7 @@ fn write_unmounted<R: Read + io::Seek>(ctx: &Context, file: &mut R, layout: &Lay
 /// for give them: their shell at /sbin and the phone's block devices.
 /// Where the screen asked for it, the zip is first checked to be signed
 /// with one of the phone's update keys.
-fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
+fn run_script(ctx: &mut Context, size: u64, script: RetrofitScript) -> Result<Done> {
     if let Some(refusal) = short_of_charge(ctx.origin)? {
         return Ok(Done::Decided(Outcome::Refused(refusal)));
     }
@@ -1054,14 +1064,21 @@ fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
     }
     extract_script()?;
     shell_at_sbin()?;
-    if ctx.options.raphael_retrofit {
+    let system = if let Some(prepare) = ctx.options.prepare_raphael_system {
         ensure!(slot.is_none(), "Raphael retrofit requires an unslotted device");
-        detach_once(ctx)?;
-    }
+        match script {
+            RetrofitScript::Magisk => Some(prepare().context("prepare Raphael's logical system for Magisk")?),
+            RetrofitScript::Ordinary => {
+                detach_system(ctx)?;
+                None
+            }
+        }
+    } else {
+        None
+    };
     let (code, wipe_cache) = match slot {
         Some(slot) => run_slotted_script(ctx, slot)?,
-        // The script uses the unsuffixed physical partitions directly.
-        None => run_binary(ctx, true)?,
+        None => run_binary(ctx, true, system)?,
     };
     Ok(Done::Script { code, wipe_cache })
 }
@@ -1069,7 +1086,7 @@ fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
 fn run_slotted_script(ctx: &mut Context, slot: Slot) -> Result<(i32, bool)> {
     let kept = hold(ctx, slot)?;
     installed_boot_set()?;
-    detach_once(ctx)?;
+    detach_system(ctx)?;
     // While an update is in flight, the slot's partitions in super are its
     // and stay unmapped.
     let mapped = match skyward_vab::snapshot_state()? {
@@ -1080,7 +1097,7 @@ fn run_slotted_script(ctx: &mut Context, slot: Slot) -> Result<(i32, bool)> {
         }
     };
     let mounted = skyward_block::mount::mount_ids()?;
-    let ran = run_binary(ctx, false);
+    let ran = run_binary(ctx, false, None);
     if let Err(e) = clean_up(&mounted, &mapped) {
         let _ = kmsg(&format!("install: not all the script left behind was taken away: {e:#}"));
     }
@@ -1163,7 +1180,12 @@ impl Drop for Group {
 /// keep all it asks for and writes in the log, and give how it ended and
 /// whether it asked for the cache partition to be erased after. What it
 /// leaves running is ended with it.
-fn run_binary(ctx: &Context, private_mounts: bool) -> Result<(i32, bool)> {
+fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>) -> Result<(i32, bool)> {
+    let system = system.map(|system| -> Result<_> {
+        let logical = CString::new(system.logical.as_os_str().as_encoded_bytes())?;
+        let backing = CString::new(system.backing.as_os_str().as_encoded_bytes())?;
+        Ok((logical, backing))
+    }).transpose()?;
     let mut log = File::create(SCRIPT_LOG).with_context(|| format!("create {SCRIPT_LOG}"))?;
     let (requests_read, requests_write) = pipe()?;
     let (output_read, output_write) = pipe()?;
@@ -1204,6 +1226,13 @@ fn run_binary(ctx: &Context, private_mounts: bool) -> Result<(i32, bool)> {
                     libc::MS_REC | libc::MS_PRIVATE,
                     std::ptr::null(),
                 ) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                // Magisk finds system through the unsuffixed by-name links.
+                // Bind over their common target inside this namespace only.
+                if let Some((logical, backing)) = &system
+                    && libc::mount(logical.as_ptr(), backing.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) == -1
+                {
                     return Err(io::Error::last_os_error());
                 }
             }

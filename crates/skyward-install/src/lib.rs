@@ -59,8 +59,15 @@ pub const ENGINE_LOG: &str = "/skyward/run/update_engine.log";
 /// recovery service's own folder.
 pub const SCRIPT_LOG: &str = "/skyward/run/install-script.log";
 
+/// The read-only logical system that can stand in for the backing device
+/// in the private mount namespace of a Magisk installer.
+pub struct RaphaelSystem {
+    pub logical: std::path::PathBuf,
+    pub backing: std::path::PathBuf,
+}
+
 /// What the screen asks of an install besides the package.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Options {
     /// This recovery goes back into the recovery partitions an install
     /// writes over.
@@ -68,8 +75,9 @@ pub struct Options {
     /// A zip with an install script runs only if it was signed with one of
     /// the keys the phone's updates are signed with.
     pub signed: bool,
-    /// Raphael retrofit can run a legacy ZIP updater after releasing its logical mounts.
-    pub raphael_retrofit: bool,
+    /// Prepare the read-only system alias for Magisk on Raphael retrofit.
+    /// Presence of this callback also enables retrofit package and image handling.
+    pub prepare_raphael_system: Option<fn() -> anyhow::Result<RaphaelSystem>>,
 }
 
 /// What the installer tells the screen, in the order it happens.

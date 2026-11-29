@@ -172,6 +172,22 @@ mod android {
         Ok(())
     }
 
+    pub fn prepare_script_system() -> Result<skyward_install::RaphaelSystem> {
+        let point = Path::new("/system_root");
+        if mount::visible(point)?.is_none() {
+            change("system", true)?;
+        }
+        let visible = mount::visible(point)?.context("logical system is not mounted")?;
+        let name = mapping("system");
+        let logical = Path::new("/dev/block/mapper").join(&name);
+        let backing = std::fs::canonicalize(crate::standalone::device("system")?)?;
+        let number = devnum(&logical)?;
+        ensure!(visible.device == number && visible.read_only && visible.root == Path::new("/")
+            && dm::status(&name)? == Some(number) && devnum(&backing)? != number && skyward_block::read_only(&logical)?,
+            "system is not a Raphael read-only logical partition");
+        Ok(skyward_install::RaphaelSystem { logical, backing })
+    }
+
     pub fn prepare_info_partitions() -> Result<()> {
         let layout = layout()?;
         for (name, point) in POINTS.into_iter().filter(|(name, _)| !pinned(name)) {
@@ -368,4 +384,4 @@ mod android {
 }
 
 #[cfg(target_os = "android")]
-pub use android::{backup_devices, change, prepare_fstab_partitions, prepare_info_partitions, release_for_install, rows, physical_entries};
+pub use android::{backup_devices, change, prepare_fstab_partitions, prepare_info_partitions, prepare_script_system, release_for_install, rows, physical_entries};
