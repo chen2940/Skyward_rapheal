@@ -36,6 +36,8 @@ pub enum Data {
     Locked { user: u32, keys: Keys, checking: bool },
     /// Open, every user's own files with it.
     Open,
+    /// Mounted, with internal storage still to be initialized by Android.
+    Mounted,
     /// Not opened, and why.
     Failed(String),
     /// Erased whole: nothing opens until the system makes it afresh, as it
@@ -70,6 +72,14 @@ impl App {
         if was_open != is_open {
             self.state.file_transfer = is_open;
         }
+        self.state.code.clear();
+        self.refresh();
+    }
+
+    /// Data is mounted, but there is no internal storage to offer yet.
+    pub fn data_mounted(&mut self) {
+        self.state.data = Data::Mounted;
+        self.state.file_transfer = false;
         self.state.code.clear();
         self.refresh();
     }

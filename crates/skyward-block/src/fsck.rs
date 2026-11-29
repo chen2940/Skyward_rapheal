@@ -3,7 +3,7 @@
 //! to be repaired.
 
 use crate::tools::{self, Ran, Tool};
-use anyhow::{bail, Result};
+use anyhow::{bail, ensure, Result};
 use std::path::Path;
 
 /// The programs that check each filesystem: the recovery's own, or the
@@ -17,6 +17,9 @@ pub const E2FSCK: &str = "e2fsck";
 /// once a month, timed by a clock the filesystem keeps, is left to them:
 /// made here, it would move their mark.
 const CHECK_F2FS: [&str; 5] = ["-a", "--no-kernel-check", "-c", "10000", "--debug-cache"];
+
+/// Check ext4 without a forced scan and automatically apply safe repairs.
+const CHECK_EXT: [&str; 1] = ["-p"];
 
 /// What repairs f2fs: every part of the partition checked, and all that is
 /// found fixed.
@@ -47,13 +50,17 @@ pub struct Checked {
 /// Check `device`, which holds `filesystem`, as the phone's fs_mgr does
 /// before it mounts one, and fix what the kernel marked as needing it.
 pub fn check(device: &Path, filesystem: &str) -> Result<Checked> {
-    match filesystem {
-        "f2fs" => {
-            let ran = tools::find(FSCK_F2FS)?.run(&arguments(&CHECK_F2FS, device)?)?;
-            Ok(Checked { status: ran.status, said: ran.said })
+    let ran = match filesystem {
+        "f2fs" => tools::find(FSCK_F2FS)?.run(&arguments(&CHECK_F2FS, device)?)?,
+        "ext4" => {
+            let ran = tools::find(E2FSCK)?.run(&arguments(&CHECK_EXT, device)?)?;
+            ensure!(matches!(ran.status, 0 | 1), "e2fsck could not clear {} for a writable mount (exit {}): {}",
+                device.display(), ran.status, ran.said.trim());
+            ran
         }
         other => bail!("{} holds {other}, which the recovery does not check before writing to it", device.display()),
-    }
+    };
+    Ok(Checked { status: ran.status, said: ran.said })
 }
 
 /// How a repair left the filesystem.
@@ -115,6 +122,12 @@ mod tests {
     }
 
     #[test]
+    fn ext4_is_checked_in_preen_mode_before_writable_mounts() {
+        let args = arguments(&CHECK_EXT, Path::new("/dev/block/dm-9")).unwrap();
+        assert_eq!(args, ["-p", "/dev/block/dm-9"]);
+    }
+
+    #[test]
     fn a_repair_goes_through_the_whole_partition_and_fixes_without_asking() {
         let f2fs = arguments(&REPAIR_F2FS, Path::new("/dev/block/dm-8")).unwrap();
         assert_eq!(f2fs, ["-f", "-y", "--no-kernel-check", "-c", "10000", "--debug-cache", "/dev/block/dm-8"]);
@@ -126,7 +139,7 @@ mod tests {
 
     #[test]
     fn a_filesystem_the_recovery_does_not_check_or_repair_is_refused() {
-        assert!(check(Path::new("/dev/x"), "ext4").is_err(), "only f2fs is checked before mounting");
+        assert!(check(Path::new("/dev/x"), "erofs").is_err());
         assert!(repair(Path::new("/dev/x"), "erofs").is_err());
     }
 

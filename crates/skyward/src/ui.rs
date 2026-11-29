@@ -747,10 +747,11 @@ fn rescue_wipe(app: &mut App) -> Result<Eraser> {
 /// where the system asked for that filesystem; `logs` are the phone's own
 /// log folders. `asked` when the system asked for it.
 fn parts_wipe(app: &mut App, steps: Vec<Step>, logs: &[String], asked: bool, reformat: Option<String>) -> Result<Eraser> {
+    let retrofit = app.state.raphael_retrofit;
     match wipe::parts(steps, logs, reformat) {
         Ok(parts) => {
             app.erase_started(false, asked, parts.steps().into_iter().map(part).collect());
-            Eraser::start(move |tell| parts.carry_out(tell))
+            Eraser::start(move |tell| parts.carry_out(retrofit, tell))
         }
         Err(stop) => {
             app.erase_started(false, asked, Vec::new());
@@ -968,7 +969,11 @@ fn show_closed(app: &mut App, closed: &[Closed]) -> Result<()> {
         };
         (c.user, keys)
     });
-    app.data_waiting(waiting);
+    if app.state.raphael_retrofit && waiting.is_none() && !mount::is_mount_point(Path::new(skyward_crypto::data::SDCARD))? {
+        app.data_mounted();
+    } else {
+        app.data_waiting(waiting);
+    }
     Ok(())
 }
 
@@ -1624,7 +1629,9 @@ impl<'a> Pages<'a> {
                     match needs {
                         Needs::Data | Needs::User(_) => {
                             self.app.asked_opening();
-                            self.decryptor = Some(Decryptor::start(decrypt::Job::Open { allow_old_userdata: false })?);
+                            self.decryptor = Some(Decryptor::start(decrypt::Job::Open {
+                                allow_old_userdata: false, raphael_retrofit: self.cfg.raphael_retrofit,
+                            })?);
                             self.pending = Some(wanted);
                         }
                         Needs::Nothing | Needs::Cache => {
@@ -2124,6 +2131,10 @@ impl Pages<'_> {
                     }
                     self.rescue_erasing = false;
                     erased = true;
+                }
+                wipe::Event::DataReset { reopenable } => {
+                    self.closed.clear();
+                    self.app.data_reset(reopenable);
                 }
                 wipe::Event::Opened(opening) => {
                     if let Some(mounted) = &opening.mounted {
@@ -2739,6 +2750,7 @@ impl Pages<'_> {
             Effect::OpenData => {
                 ensure!(self.decryptor.is_none(), "the data partition is being opened already");
                 self.decryptor = Some(Decryptor::start(decrypt::Job::Open {
+                    raphael_retrofit: cfg.raphael_retrofit,
                     allow_old_userdata: self.installer.is_none() && self.eraser.is_none() && self.part_worker.is_none() && !self.fastboot,
                 })?);
             }

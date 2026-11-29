@@ -5,7 +5,7 @@ use anyhow::{ensure, Context, Result};
 use skyward_block::fstab::{self, Entry};
 use skyward_block::{erase, mount};
 use skyward_crypto::data::{self, Opening};
-use skyward_crypto::encryption::made_afresh;
+use skyward_crypto::encryption::{self, made_afresh};
 use skyward_sys::bcb;
 use skyward_sys::worker::Worker;
 use skyward_vab::Hold;
@@ -161,6 +161,8 @@ pub struct Plan {
     /// asked for one.
     reformat: Option<String>,
     retrofit: bool,
+    /// Recovery may prepare and reopen this filesystem without Android's keys.
+    plain_raphael_data: bool,
 }
 
 /// Raphael ROMs can list a mountable fallback filesystem ahead of the
@@ -173,32 +175,39 @@ fn raphael_reset_entry(entries: &[Entry], reformat: Option<&str>) -> Option<Entr
     entry.cloned()
 }
 
+fn plain_raphael_data(entry: &Entry, entries: &[Entry]) -> Result<bool> {
+    Ok(matches!(entry.filesystem.as_str(), "ext4" | "f2fs")
+        && encryption::plain_data(entries)?)
+}
+
 /// Find what a factory reset erases: the data partition, the cache
 /// partition where the phone has one, and /metadata. An update the system
 /// has still to finish holds it back, as Android's own recovery is held back
 /// by one it cannot finish for the system. The data partition is erased
 /// only as one the system makes afresh as it starts, unless `reformat`
-/// names the filesystem the system asked for it to be made as here.
+/// names the filesystem to make here. A plain Raphael userdata filesystem
+/// can also be prepared by recovery as part of a default reset.
 pub fn factory_reset(reformat: Option<String>, retrofit: bool) -> Result<Plan, Stop> {
     let plan = (|| -> Result<Result<Plan, Refusal>> {
         if let Some(hold) = update_hold()? {
             return Ok(Err(Refusal::Update(hold)));
         }
-        let (data, cache, metadata) = if retrofit {
+        let (data, cache, metadata, plain_raphael_data) = if retrofit {
             let candidates = crate::retrofit::physical_entries("data")?;
             let data = raphael_reset_entry(&candidates, reformat.as_deref())
                 .context("userdata filesystem is not listed in the Raphael fstab")?;
             let cache = crate::retrofit::physical_entries("cache")?.into_iter().next();
             let metadata = crate::retrofit::physical_entries("metadata")?.into_iter().next()
                 .context("missing physical metadata in the Raphael fstab")?;
-            (data, cache, metadata)
+            let plain = plain_raphael_data(&data, &candidates)?;
+            (data, cache, metadata, plain)
         } else {
-            (first(DATA)?, cache()?, first(METADATA)?)
+            (first(DATA)?, cache()?, first(METADATA)?, false)
         };
         if !made_afresh(&data) && reformat.is_none() {
             return Ok(Err(Refusal::NotRebuilt));
         }
-        Ok(Ok(Plan { data, cache, metadata, reformat, retrofit }))
+        Ok(Ok(Plan { data, cache, metadata, reformat, retrofit, plain_raphael_data }))
     })();
     match plan {
         Ok(Ok(plan)) => Ok(plan),
@@ -238,8 +247,10 @@ impl Plan {
     /// filesystem, every part is made afresh as it here instead, as
     /// Android's own recovery makes them: the data partition on the
     /// partition itself, which a system that encrypts it whole encrypts
-    /// again as it next starts. Unless `keep_memtag_mode`, the memory
-    /// tagging asked of the bootloader is forgotten too.
+    /// again as it next starts. On a plain Raphael layout, a default reset
+    /// formats userdata after discard so it can be mounted in recovery.
+    /// Unless `keep_memtag_mode`, the memory tagging asked of the bootloader
+    /// is forgotten too.
     pub fn carry_out(self, keep_memtag_mode: bool, tell: &mut dyn FnMut(Event)) -> Result<(), Stop> {
         tell(Event::At(Step::Data));
         // The second system's boot set, and what keeps it, go with the data
@@ -251,11 +262,17 @@ impl Plan {
         }
         release_data().map_err(failed(Step::Data))?;
         let device = fstab::device(&self.data).map_err(failed(Step::Data))?;
-        match &self.reformat {
-            Some(filesystem) => erase::make(Path::new(&device), filesystem, &self.data.extras, casefolds(&self.data)),
-            None => erase::discard(Path::new(&device)),
+        let device = Path::new(&device);
+        if self.reformat.is_none() {
+            erase::discard(device).map_err(failed(Step::Data))?;
+            tell(Event::DataReset { reopenable: false });
         }
-        .map_err(failed(Step::Data))?;
+        if self.reformat.is_some() || self.plain_raphael_data {
+            let filesystem = self.reformat.as_deref().unwrap_or(&self.data.filesystem);
+            let casefold = casefolds(&self.data, self.plain_raphael_data, skyward_sys::bool_prop(CASEFOLD, false));
+            erase::make(device, filesystem, &self.data.extras, casefold).map_err(failed(Step::Data))?;
+            tell(Event::DataReset { reopenable: self.plain_raphael_data });
+        }
         let made_as = |entry: &Entry| {
             if self.retrofit { entry.filesystem.clone() } else { self.reformat.clone().unwrap_or_else(|| entry.filesystem.clone()) }
         };
@@ -312,10 +329,11 @@ impl Parts {
     /// themselves is deleted under the names it shows without their keys;
     /// the parts found only by name in users' own files wait for every
     /// user's files to be open, and until they are, nothing is erased.
-    pub fn carry_out(self, tell: &mut dyn FnMut(Event)) -> Result<(), Stop> {
+    pub fn carry_out(self, retrofit: bool, tell: &mut dyn FnMut(Event)) -> Result<(), Stop> {
         let in_data = self.steps.iter().any(|&s| s != Step::Cache);
         if in_data && !mount::is_mount_point(Path::new(DATA)).map_err(|e| Stop::Closed(format!("{e:#}")))? {
-            let opening = crate::decrypt::with_data_keys(data::open_without_credential).map_err(Stop::Closed)?;
+            let opening = crate::decrypt::with_data_keys(|keys| data::open_without_credential(keys, retrofit))
+                .map_err(Stop::Closed)?;
             tell(Event::Opened(opening));
         }
         let users = Users::of_the_phone();
@@ -537,14 +555,15 @@ pub fn remake(entry: &Entry, filesystem: &str) -> Result<()> {
     if mount::is_mount_point(at)? {
         mount::umount(at)?;
     }
-    erase::make(Path::new(&fstab::device(entry)?), filesystem, &entry.extras, casefolds(entry))
+    let casefold = casefolds(entry, false, skyward_sys::bool_prop(CASEFOLD, false));
+    erase::make(Path::new(&fstab::device(entry)?), filesystem, &entry.extras, casefold)
 }
 
-/// Whether the filesystem made for an entry looks names up without regard
-/// to case: the data partition's, where the system's shared storage asks
-/// for it, as Android's own recovery makes it.
-fn casefolds(entry: &Entry) -> bool {
-    entry.mount_point == DATA && skyward_sys::bool_prop(CASEFOLD, false)
+/// The plain Raphael retrofit layout must also mount in the installed
+/// Android kernel. The Recovery base enables casefold, but the tested ROM
+/// kernel rejects that F2FS feature because it has no Unicode support.
+fn casefolds(entry: &Entry, plain_raphael_data: bool, enabled: bool) -> bool {
+    entry.mount_point == DATA && !plain_raphael_data && enabled
 }
 
 /// Let go of the data partition: every program but this one holding what is
@@ -790,6 +809,8 @@ pub enum Event {
     At(Step),
     /// How far the part under way has come: entries done, of how many.
     Progress(u64, u64),
+    /// The old userdata is gone. A ready filesystem can reopen before Android starts.
+    DataReset { reopenable: bool },
     /// Erasing opened the data partition, as far as it opens without any
     /// user's credential.
     Opened(Opening),
@@ -967,6 +988,16 @@ mod tests {
         assert_eq!(raphael_reset_entry(&entries, Some("ext4")).unwrap().filesystem, "ext4");
         assert!(raphael_reset_entry(&entries, Some("erofs")).is_none());
         assert!(!made_afresh(&raphael_reset_entry(&entries[..1], None).unwrap()));
+        let plain = plain_raphael_data(&default, &entries).unwrap();
+        assert!(plain);
+        assert!(!casefolds(&default, plain, true), "Recovery's property must not enable casefold for plain Raphael userdata");
+        assert!(casefolds(&default, false, true));
+        let mut encrypted = entries;
+        encrypted[1].extras.push("fileencryption=ice".into());
+        assert!(!plain_raphael_data(&encrypted[0], &encrypted).unwrap());
+        encrypted[1].extras.pop();
+        encrypted[1].extras.push("metadata_encryption=aes-256-xts".into());
+        assert!(!plain_raphael_data(&default, &encrypted).unwrap());
     }
 
     fn quiet(_: Event) {}

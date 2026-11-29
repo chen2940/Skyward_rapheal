@@ -172,6 +172,10 @@ fn main() -> Result<()> {
                 ensure!(text.lines().filter(|line| line.trim() == "symlink /data/cache /cache").count() == 1,
                     "unexpected Raphael cache initialization");
                 rd.replace(INIT_RC, text.replace("symlink /data/cache /cache", "mkdir /cache 0770 system cache").into_bytes())?;
+                const USB_RC: &str = "init.recovery.usb.rc";
+                let usb = rd.find(USB_RC).context("the Raphael ramdisk has no recovery USB rules")?;
+                let text = std::str::from_utf8(&usb.data).context("read Raphael recovery USB rules")?;
+                rd.replace(USB_RC, raphael_usb_rules(text)?.into_bytes())?;
             } else if let Some(e) = rd.entries.iter().find(|e| e.name == "FFiles" || e.name.starts_with("twres")) {
                 anyhow::bail!("{} holds {}, which is not a stock recovery", stock.display(), e.name);
             }
@@ -341,6 +345,35 @@ const TASK_PROFILES: &[u8] = include_bytes!("task_profiles.json");
 /// stock recovery does not offer.
 const MTP_RC: &[u8] = include_bytes!("mtp.rc");
 
+/// Keep Helium's adbd startup, which has no `sys.usb.config_disable`
+/// condition. Remove its gadget binding action so Skyward can bind
+/// `ffs.mtp` once both sets of descriptors are ready.
+fn raphael_usb_rules(text: &str) -> Result<String> {
+    let mut kept = String::with_capacity(text.len());
+    let mut skip_action = false;
+    let mut removed = 0;
+    for line in text.split_inclusive('\n') {
+        // An init section starts with an unindented directive. Keep the
+        // other actions, services and imports even without blank lines.
+        if line.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+            let mut words = line.split_ascii_whitespace();
+            let action = words.next() == Some("on");
+            let (mut mtp_adb, mut adb_ready) = (false, false);
+            for word in words {
+                mtp_adb |= word == "property:sys.usb.config=mtp,adb";
+                adb_ready |= word == "property:sys.usb.ffs.ready=1";
+            }
+            skip_action = action && mtp_adb && adb_ready;
+            removed += usize::from(skip_action);
+        }
+        if !skip_action {
+            kept.push_str(line);
+        }
+    }
+    ensure!(removed == 1, "expected one Helium mtp,adb binding action, found {removed}");
+    Ok(kept)
+}
+
 /// A property file without the lines that set any of `names`.
 fn without(props: &[u8], names: &[&str]) -> Vec<u8> {
     let mut out = Vec::with_capacity(props.len());
@@ -389,6 +422,29 @@ fn list(image: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raphael_starts_adbd_but_leaves_mtp_binding_to_skyward() {
+        let text = concat!(
+            "on property:sys.usb.config=mtp,adb && property:sys.usb.configfs=1\n",
+            "    start adbd\n\n",
+            "on property:sys.usb.config=adb && property:sys.usb.configfs=1\n",
+            "    start adbd\n",
+            "on property:sys.usb.ffs.ready=1 && property:sys.usb.config=mtp,adb && property:sys.usb.configfs=1\n",
+            "    symlink /config/usb_gadget/g1/functions/mtp.gs0 /config/usb_gadget/g1/configs/b.1/f1\n",
+            "on property:sys.usb.config=none && property:sys.usb.configfs=1\n",
+            "    stop adbd\n",
+        );
+        assert_eq!(raphael_usb_rules(text).unwrap(), concat!(
+            "on property:sys.usb.config=mtp,adb && property:sys.usb.configfs=1\n",
+            "    start adbd\n\n",
+            "on property:sys.usb.config=adb && property:sys.usb.configfs=1\n",
+            "    start adbd\n",
+            "on property:sys.usb.config=none && property:sys.usb.configfs=1\n",
+            "    stop adbd\n",
+        ));
+        assert!(raphael_usb_rules("").is_err());
+    }
 
     #[test]
     fn the_lines_that_set_a_name_are_the_only_ones_left_out() {

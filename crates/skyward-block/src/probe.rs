@@ -1,12 +1,12 @@
 //! What a partition holds now: the filesystem on it, which need not be the
 //! one the phone's own table names for it. blkid names the filesystems it
-//! knows; erofs, which the ramdisk's blkid does not know, is read by the
-//! erofs tools the ramdisk carries.
+//! knows. For EROFS, read the superblock signature directly because some
+//! recovery ramdisks carry neither EROFS-aware blkid nor dump.erofs.
 
 use crate::tools;
 use anyhow::{Context, Result, ensure};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 /// blkid is one of the commands in the ramdisk's box of them, which takes
@@ -14,20 +14,29 @@ use std::path::Path;
 const BOX: &str = "toybox";
 const BLKID: &str = "blkid";
 
-/// What reads an erofs superblock, ending well only on one.
-const DUMP_EROFS: &str = "dump.erofs";
-const EROFS: &str = "erofs";
+const EROFS_SUPER_OFFSET: u64 = 1024;
+const EROFS_SUPER_MAGIC: [u8; 4] = [0xe2, 0xe1, 0xf5, 0xe0];
 
 /// The filesystem on `device`; none where it holds nothing known, which is
 /// how a partition reads after it has been discarded.
 pub fn filesystem(device: &Path) -> Result<Option<String>> {
-    let path = tools::path(device)?;
-    let ran = tools::find(BOX)?.run(&[BLKID.to_string(), path.clone()])?;
+    let ran = tools::find(BOX)?.run(&[BLKID.to_string(), tools::path(device)?])?;
     if let Some(named) = named(&ran.said) {
         return Ok(Some(named));
     }
-    let erofs = tools::find(DUMP_EROFS)?.run(&[path])?;
-    Ok((erofs.status == 0).then(|| EROFS.to_string()))
+    let file = File::open(device).with_context(|| format!("open {}", device.display()))?;
+    let erofs = has_erofs_signature(file).with_context(|| format!("read the EROFS signature on {}", device.display()))?;
+    Ok(erofs.then(|| "erofs".to_string()))
+}
+
+fn has_erofs_signature(mut device: impl Read + Seek) -> io::Result<bool> {
+    device.seek(SeekFrom::Start(EROFS_SUPER_OFFSET))?;
+    let mut signature = [0; EROFS_SUPER_MAGIC.len()];
+    match device.read_exact(&mut signature) {
+        Ok(()) => Ok(signature == EROFS_SUPER_MAGIC),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Read the size declared by the primary ext4 superblock without mounting.
@@ -83,6 +92,15 @@ mod tests {
         assert_eq!(ext4_size_from_superblock(&sb).unwrap(), Some(((1 << 32) + 17) * 4096));
         sb[0x18] = 7;
         assert!(ext4_size_from_superblock(&sb).is_err());
+    }
+
+    #[test]
+    fn erofs_probe_distinguishes_discarded_devices_and_truncated_signatures() {
+        let mut image = [0; 4096];
+        assert!(!has_erofs_signature(io::Cursor::new(image)).unwrap());
+        image[1024..1028].copy_from_slice(&[0xe2, 0xe1, 0xf5, 0xe0]);
+        assert!(has_erofs_signature(io::Cursor::new(image)).unwrap());
+        assert!(!has_erofs_signature(io::Cursor::new(&image[..1027])).unwrap());
     }
 
     #[test]

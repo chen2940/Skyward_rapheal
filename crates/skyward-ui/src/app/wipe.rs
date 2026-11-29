@@ -53,6 +53,7 @@ pub struct Erase {
     /// The system asked for it before the recovery started; once it is
     /// done, the phone leaves on its own.
     pub asked: bool,
+    pub(crate) data_reopenable: bool,
     pub parts: Vec<Part>,
     /// How many of `parts` are erased; the one after them is under way.
     pub done: usize,
@@ -90,7 +91,7 @@ impl App {
     /// until it ends. `reset` for a factory reset, `asked` when the system
     /// asked for it before the recovery started.
     pub fn erase_started(&mut self, reset: bool, asked: bool, parts: Vec<Part>) {
-        self.state.erase = Erase { reset, asked, parts, done: 0, progress: None, outcome: None };
+        self.state.erase = Erase { reset, asked, parts, ..Erase::default() };
         self.stack = vec![(Screen::Erase, 0.0, Focus::Unset)];
         self.settle_page();
         self.refresh();
@@ -110,17 +111,25 @@ impl App {
         self.refresh();
     }
 
+    /// Forget the old users and allow opening a filesystem prepared in recovery.
+    pub fn data_reset(&mut self, reopenable: bool) {
+        self.state.erase.data_reopenable = reopenable;
+        self.state.data = if reopenable { Data::Closed } else { Data::Erased };
+        self.state.file_transfer = false;
+        self.refresh();
+    }
+
     /// Erasing has ended. What comes next is the user's to choose and the
     /// panel lights for it, unless the system asked for the erasing and it
     /// went well: the phone then leaves on its own. A data partition
-    /// erased whole opens no more until the system makes it afresh.
+    /// erased whole stays closed until a new filesystem is ready.
     pub fn erase_ended(&mut self, outcome: Result<(), EraseStop>, now: u64) {
         let erase = &mut self.state.erase;
         if outcome.is_ok() {
             erase.done = erase.parts.len();
         }
         erase.progress = None;
-        let data_gone = erase.parts.iter().position(|&p| p == Part::Data).is_some_and(|k| k < erase.done);
+        let data_gone = !erase.data_reopenable && erase.parts.iter().position(|&p| p == Part::Data).is_some_and(|k| k < erase.done);
         if outcome.is_err() || !erase.asked {
             self.wake(now);
         }
@@ -136,6 +145,25 @@ impl App {
 mod tests {
     use super::*;
     use crate::app::testing::*;
+
+    #[test]
+    fn a_filesystem_prepared_by_reset_can_be_opened_again_in_recovery() {
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        app.state.data = Data::Open;
+        app.state.file_transfer = true;
+        app.erase_started(true, false, vec![Part::Data, Part::Metadata]);
+        app.data_reset(false);
+        assert_eq!(app.state.data, Data::Erased);
+        app.data_reset(true);
+        app.erase_at(Part::Metadata);
+        app.erase_ended(Ok(()), 0);
+        assert_eq!(app.state.data, Data::Closed);
+        assert!(!app.state.file_transfer);
+        assert_eq!(app.arrive_at(Screen::Decrypt), vec![Effect::OpenData]);
+        app.data_mounted();
+        assert!(!app.state.place_open(Place::Storage));
+        assert!(!app.state.file_transfer_on());
+    }
 
     #[test]
     fn the_cant_start_page_retries_looks_around_or_erases() {

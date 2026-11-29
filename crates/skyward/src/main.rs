@@ -447,7 +447,7 @@ fn main() -> Result<()> {
                 true => Some(skyward_crypto::keymint::KeyMint::open(&binder)?),
                 false => None,
             };
-            let opening = data::open_without_credential(service.as_ref())?;
+            let opening = data::open_without_credential(service.as_ref(), false)?;
             match &opening.mounted {
                 Some(mounted) => {
                     if let Some(checked) = &mounted.checked {

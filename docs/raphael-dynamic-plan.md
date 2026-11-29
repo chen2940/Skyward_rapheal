@@ -8,12 +8,12 @@
 
 | 项目 | 结果 | 本地证据（位于 `target/tmp/`） |
 | --- | --- | --- |
-| 显示与关于本机 | 保持 KMS 扫描输出，Recovery 正常显示并能唤醒。读取五个逻辑分区的系统属性，显示 `OS4.0.0.16.XPCCNXM`。 | `r16-home-after-advanced-small.png` |
+| 显示与关于本机 | 保持 KMS 扫描输出，Recovery 正常显示并能唤醒。读取逻辑分区提供的系统属性。「关于本机」显示 Redmi K20 Pro、512 GB 存储、`OS4.0.0.16.XPCCNXM` 和 Android 17。 | `r5-about-small.png`、`r16-home-after-advanced-small.png` |
 | 解密 | r16 的 F2FS 检查返回 0。物理 userdata 读写挂载，已解锁用户的内部存储和备份索引可读。 | `r16-home-after-advanced-small.png` |
 | HyperOS 刷机包 | r10 从安装页识别并执行原始 5.2 GB `Raphael_HyperOS4.0.0.16_V2.5_KameYuki.zip`。脚本退出 0，五个逻辑分区重新只读挂载，boot 整分区与 dtbo 镜像范围的摘要一致。重启 Android 17 后 `sys.boot_completed=1`。ROM 自带 backuptool 对 EROFS 的 ext4 挂载失败，附加组件迁移未验收。 | `r10-hyperos-install-script.log`、`r10-post-rom-partitions.txt`、`r10-hyperos-boot.txt` |
 | 脚本包 | r4 执行 Zundamon 内核 ZIP，随后重建 LP 映射。r13 通过 `adb sideload` 执行测试 `update-binary`，退出 0，读回 `/tmp` 标记。刷写脚本前会释放本 Recovery 的逻辑映射，完成后重建。已识别的静态块 OTA 与 A/B payload 会被拒绝。r16 将动态布局检查接入系统请求的安装、sideload 和 rescue 入口。 | `r13-sideload-and-wlan.txt` |
 | Magisk 与模块 | 在 K20 Pro 的 Recovery 中通过 Skyward 安装器执行 Magisk 31.1 和测试模块。Magisk 通过私有挂载命名空间访问只读逻辑 system，成功修补 boot 副本。测试模块通过 Magisk 的安装入口在临时 userdata 中写入标记，并已回读确认。随后通过 Recovery 写入修补的 boot，Android 启动完成，Magisk 31.1 运行正常，测试模块服务以 UID 0 写入标记。已恢复并回读原 boot，原内部存储可读。指定双扬声器模块的 ZIP 未提供。 | `magisk-v31.1/integrated.log`、`test21-boot-acceptance/` |
-| 镜像刷写与挂载 | r8 通过 UI 原样回写物理 recovery，r12 通过 UI 原样回写 16 KiB 逻辑 odm 并回读 SHA-256，随后重新只读挂载。五个系统逻辑分区为 EROFS，metadata 实测只读挂载。 | `r8-flash-result-small.png`、`r10-post-rom-partitions.txt` |
+| 镜像刷写与挂载 | r8 通过 UI 原样回写物理 recovery，r12 通过 UI 原样回写 16 KiB 逻辑 odm 并回读 SHA-256，随后重新只读挂载。对照 Helium Studio 底包 fstab，test22 实机确认 `system`、`vendor`、`system_ext`、`product` 和 `odm` 均以 EROFS 只读挂载。`metadata` 已在早期实测中验证只读挂载。 | `r8-flash-result-small.png`、`r10-post-rom-partitions.txt` |
 | 内部存储与 OTG 备份 | r5 完成内部存储启动组和系统组备份及校验，r4 完成 OTG 备份。系统组备份包含物理 `system`、`vendor` 和 LP 元数据。13 个文件另存到电脑的 `target/tmp/raphael-r8-roll-back/20261129-142105`。 | `r5-backup-small.png`、`raphael-r8-roll-back/20261129-142105/backup.toml` |
 | Only-A 文件恢复 | r16 从内部存储的合成备份恢复单个文件，回读 SHA-256 和 `1023:1023:660` 一致。恢复范围为 userdata 和内部媒体文件。 | `r16-restore-result-small.png`、`r16-restore-verification.txt` |
 | 清除和切换文件系统 | r12 将实机 cache 从 ext4 切换到 F2FS，再挂载读写。单独清除 cache 后，测试文件消失且 recovery 日志摘要一致。切回 ext4 后再次挂载读写。Data 未清除或重新格式化。 | `r12-cache-wipe-verification.txt`、`r12-cache-ext4-verification.txt` |
@@ -42,7 +42,19 @@
 - `0.5.1.raphael.test22` 加入 Raphael 私有 Release 认证。回归测试覆盖 GitHub 直接返回 ZIP、通过 HTTPS 重定向到资产、断点续传及服务端从头发送。重定向后的请求只携带下载所需的请求头。
 - 使用同一客户端在电脑上从 `chen2940/Skyward_rapheal` 查到 `0.5.1.raphael.r2`，下载 43,352,007 字节，校验 SHA-256 为 `5bef1ac0e366eb4c64a4804dee6a228605eca3037ae22ad1278833606639ac00`。证据见 `test22-ota-host.txt`。用户在 K20 Pro 上通过在线更新安装了 r2。实机启动日志显示 `0.5.1.raphael.r2`，recovery 回读 SHA-256 为 `2cee2ea9fda0f91a6833c5cc46a4ef6f8ab4657060ffb154bdddcebb198d64bd`，与发布镜像一致。随后从 Recovery 刷回 test22 继续 Data 验收。
 - 本地 ZIP SHA-256 为 `cb60377e132256142a330394093e92fca70870023cdae55344854b1bb493b963`。Android ARM64 Clippy 和 969 项本地工作区测试通过。
-- 实机清除前先备份 `metadata`、`cache` 和 `userdata`。USB 中断后在同一次 Recovery 启动内续传已校验的分段。Recovery 临时镜像已通过分段写回、逐段 SHA-256 和整镜像回读校验，证据见 `test21-data-rollback/range-restore-device-check.txt`。
+- 通过 ADB 启动日志确认手机当前运行 `0.5.1.raphael.test22`。完整 recovery 分区和本地镜像的 SHA-256 均为 `9648ad55f35ab27cd632ab0c96d7dd7e29e1deff2e33c9c9ff043d0bade2a84d`。
+- `metadata` 和 `cache` 的完整备份已在电脑上重新解压并核对 SHA-256。`userdata` 备份已按用户要求停止，保留 117 个连续的 1 GiB 分段，约占 463 GiB 分区的四分之一，整分区回滚需要完整备份。分段写回与 SHA-256 回读使用了临时镜像，证据见 `test21-data-rollback/range-restore-device-check.txt`。
+
+## 本地 test24 回归
+
+- 用户手动清除 Data 后，test22 的 `blkid` 无法识别 `userdata` 的文件系统。通用探测继续调用底包未提供的 `dump.erofs`，导致 Data 挂载和文件系统页面报错。手机的五个逻辑系统分区保持 EROFS 只读挂载。证据见 `test22-after-manual-data-wipe.txt`。
+- `0.5.1.raphael.test24` 直接读取 EROFS 签名，让空白分区在文件系统页面保留可选格式。对当前 ROM 的未加密 userdata，默认全清后按 fstab 创建 F2FS，显式转换使用所选格式。格式化后可在「挂载」中重新打开 Data。首次启动 Android 后才能访问由系统初始化的内部存储。
+- 本地镜像 SHA-256 为 `30dd4066c7556e3ddaf0692e46690111ccf3642d5d02969571ee45aa4c6b317a`，ZIP SHA-256 为 `5f9b07151cb2ba970113d7ee6e5146a613ce27335fa91e812777a2fb7d037c7d`。ZIP 中只有一个 `.img`，其 SHA-256 与单独提供的 `recovery.img` 一致。手动刷入时在镜像安装页选择 `recovery.img`，目标分区选 `recovery`。Android ARM64 Clippy 和 971 项工作区测试通过。实机等待手动复测。
+
+## 待验收
+
+- 实机 Data 由用户手动测试。需用 test24 复测空白 Data 的格式切换、挂载，以及 Android 启动后访问新建的内部存储。
+- 指定的双扬声器模块仍需取得 ZIP，并验证该包能通过 Skyward 安装及重启后生效。通用模块的安装和运行已单独通过。
 
 ## 在本仓库构建和发布更新
 

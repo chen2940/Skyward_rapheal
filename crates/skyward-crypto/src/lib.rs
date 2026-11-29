@@ -6,6 +6,8 @@ pub mod keystore;
 mod legacy_keystore;
 pub mod locksettings;
 pub mod sharedsecret;
+#[cfg(any(target_os = "android", all(test, unix)))]
+mod shared_storage;
 pub mod token;
 pub mod user;
 pub mod weaver;

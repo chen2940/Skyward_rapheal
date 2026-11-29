@@ -362,7 +362,7 @@ mod android {
             options.retain(|option| option != "rw");
             options.extend(["ro".into(), "norecovery".into()]);
             mount::mount(Path::new(&source), point, "f2fs", &options)?;
-            let opening = crate::decrypt::open_data(false).map_err(anyhow::Error::msg)?;
+            let opening = crate::decrypt::open_data(false, true).map_err(anyhow::Error::msg)?;
             ensure!(opening.closed.is_empty(), "some users remain locked");
             ensure!(mount::visible(Path::new("/sdcard"))?.is_some_and(|visible| visible.read_only),
                 "shared storage is not mounted read-only");

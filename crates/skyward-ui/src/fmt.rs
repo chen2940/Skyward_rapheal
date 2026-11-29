@@ -349,6 +349,7 @@ pub fn data(l: Lang, d: &Data) -> &'static str {
         Data::Closed | Data::Opening | Data::Failed(_) => texts::data::NOT_MOUNTED,
         Data::Locked { .. } => texts::data::LOCKED,
         Data::Open => texts::data::DECRYPTED,
+        Data::Mounted => return l.among("\u{5df2}\u{6302}\u{8f7d}", "\u{5df2}\u{639b}\u{8f09}", "Mounted"),
         Data::Erased => texts::data::WIPED,
     })
 }

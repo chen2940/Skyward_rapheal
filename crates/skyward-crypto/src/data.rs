@@ -10,6 +10,7 @@ use crate::encryption::{self, key_dir, target, Encryption};
 use crate::gatekeeper::Gatekeeper;
 use crate::keymint::KeyMint;
 use crate::keystore::{StoredKey, Unwrap};
+use crate::shared_storage::{direct_directory, prepare_shared_dirs};
 use crate::token::Token;
 use crate::user::Bound;
 use crate::weaver::Weaver;
@@ -101,10 +102,8 @@ pub struct Opened {
 fn open(keys: Option<&KeyMint>, entries: &[Entry]) -> Result<Opened> {
     let reached = reach(keys, entries)?;
     let mounted = (|| -> Result<(Option<Checked>, String)> {
-        // A phone that names the partition once per filesystem it might
-        // hold mounts it with the entry of the one it holds.
         let holds = skyward_block::probe::filesystem(&reached.device)?;
-        let entry = entries.iter().find(|e| holds.as_ref() == Some(&e.filesystem)).unwrap_or(&entries[0]);
+        let entry = mount_entry(entries, &reached.device, holds.as_deref())?;
         let checked = match entry.extras.iter().any(|e| e == "check") {
             true => Some(skyward_block::fsck::check(&reached.device, &entry.filesystem)?),
             false => None,
@@ -120,6 +119,14 @@ fn open(keys: Option<&KeyMint>, entries: &[Entry]) -> Result<Opened> {
             Err(r) => Err(e.context(format!("removing {MAPPED} afterwards failed too: {r:#}"))),
         },
     }
+}
+
+/// Only select a filesystem the device actually holds. The first fstab
+/// entry may describe a different filesystem or the partition may be blank.
+fn mount_entry<'a>(entries: &'a [Entry], device: &Path, holds: Option<&str>) -> Result<&'a Entry> {
+    let filesystem = holds.with_context(|| format!("{} has no recognized filesystem", device.display()))?;
+    entries.iter().find(|e| e.filesystem == filesystem)
+        .with_context(|| format!("{} holds {filesystem}, which the phone's table does not list for {MOUNT}", device.display()))
 }
 
 /// The device the data partition's filesystem is read and written through,
@@ -174,6 +181,40 @@ pub(crate) fn show_owner_storage() -> Result<()> {
     mount::bind(&Path::new(SHARED_STORAGE).join(OWNER.to_string()), at)
 }
 
+/// Open the owner storage on physical userdata and prepare it on first use
+/// where the filesystem is writable.
+fn prepare_raphael_storage(entries: &[Entry]) -> Result<()> {
+    let point = Path::new(MOUNT);
+    let userdata = Path::new(skyward_block::BY_NAME).join("userdata");
+    let number = skyward_block::devnum(userdata)?;
+    let mounted = mount::visible(point)?.context("userdata is not mounted")?;
+    anyhow::ensure!(mounted.device == number && mounted.root == Path::new("/"),
+        "{MOUNT} is not the root of the physical userdata filesystem");
+    anyhow::ensure!(matches!(mounted.filesystem.as_str(), "ext4" | "f2fs")
+        && entries.iter().any(|entry| entry.filesystem == mounted.filesystem),
+        "{MOUNT} is not a userdata filesystem listed in the ROM's table");
+
+    let media = Path::new(SHARED_STORAGE);
+    let owner = media.join(OWNER.to_string());
+    let sdcard = Path::new(SDCARD);
+    anyhow::ensure!(!mount::is_mount_point(media)? && !mount::is_mount_point(&owner)?,
+        "another filesystem is mounted over shared storage");
+    if let Some(shown) = mount::visible(sdcard)? {
+        anyhow::ensure!(shown.device == number && shown.root == Path::new("/media/0"),
+            "{SDCARD} is occupied by another mount");
+    } else {
+        anyhow::ensure!(direct_directory(sdcard)?, "{SDCARD} is not a direct directory");
+    }
+    if mounted.read_only {
+        if !direct_directory(media)? || !direct_directory(&owner)? {
+            return Ok(());
+        }
+    } else {
+        prepare_shared_dirs(media, &owner, (1023, 1023))?;
+    }
+    show_owner_storage()
+}
+
 /// Close what opening the partition opened, where the recovery opened it:
 /// /sdcard, the partition's mount, and the device it is read through.
 pub fn close() -> Result<()> {
@@ -217,8 +258,9 @@ pub struct Opening {
 /// sign in, and open the own files of every user who set no screen lock
 /// and, behind the owner's, of those whose credential the phone made up.
 /// `keys` is the phone's key service, which a partition the phone's table
-/// has encrypted in neither way is opened without.
-pub fn open_without_credential(keys: Option<&KeyMint>) -> Result<Opening> {
+/// has encrypted in neither way is opened without. A plain Raphael
+/// retrofit can populate empty internal storage as part of opening.
+pub fn open_without_credential(keys: Option<&KeyMint>, raphael_retrofit: bool) -> Result<Opening> {
     let entries = table()?;
     let mounted = match mount::is_mount_point(Path::new(MOUNT))? {
         true => None,
@@ -227,10 +269,12 @@ pub fn open_without_credential(keys: Option<&KeyMint>) -> Result<Opening> {
     // A phone whose table has no file of the partition encrypted reads
     // every name and every file as it is: there is no key to let in, and
     // nobody's own files stay closed. The owner's shared storage shows
-    // once the system has made it, which it has not on a partition made
-    // afresh that the phone has not started from yet.
+    // once the system has made it. Plain Raphael retrofit userdata can
+    // share files before the first Android start as well.
     if !encryption::files(&entries) {
-        if Path::new(SHARED_STORAGE).join(OWNER.to_string()).is_dir() {
+        if raphael_retrofit && encryption::plain_data(&entries)? {
+            prepare_raphael_storage(&entries)?;
+        } else if Path::new(SHARED_STORAGE).join(OWNER.to_string()).is_dir() {
             show_owner_storage()?;
         }
         return Ok(Opening { mounted, closed: Vec::new() });
@@ -594,4 +638,22 @@ fn secret_note(user: u32, version: crate::user::PasswordVersion, synthetic_passw
         Ok(token) => Note { token: Some(token), refused: None },
         Err(e) => Note { token: None, refused: Some(format!("{e:#}")) },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_mount_uses_the_detected_filesystem_without_guessing() {
+        let entries = skyward_block::fstab::entries(concat!(
+            "/dev/userdata /data ext4 rw check\n",
+            "/dev/userdata /data f2fs rw check,formattable\n",
+        ));
+        let device = Path::new("/dev/userdata");
+        assert_eq!(mount_entry(&entries, device, Some("f2fs")).unwrap(), &entries[1]);
+        assert_eq!(mount_entry(&entries, device, Some("ext4")).unwrap(), &entries[0]);
+        assert!(mount_entry(&entries, device, None).unwrap_err().to_string().contains("no recognized filesystem"));
+        assert!(mount_entry(&entries, device, Some("erofs")).unwrap_err().to_string().contains("does not list"));
+    }
 }

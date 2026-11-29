@@ -16,7 +16,7 @@ impl App {
             wlan: self.wlan_mark(),
             data: match self.state.data {
                 Data::Erased => None,
-                Data::Open => Some(true),
+                Data::Open | Data::Mounted => Some(true),
                 Data::Closed | Data::Opening | Data::Failed(_) | Data::Locked { .. } => Some(false),
             },
             slot: info.slot.map(Slot::letter),

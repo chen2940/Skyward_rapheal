@@ -62,6 +62,15 @@ pub fn files(entries: &[Entry]) -> bool {
     entries.iter().any(|e| e.extra("fileencryption").is_some())
 }
 
+/// Whether the table explicitly describes userdata without encryption.
+/// Legacy footer/key-location flags are also reason to leave it alone.
+pub fn plain_data(entries: &[Entry]) -> Result<bool> {
+    Ok(!entries.is_empty() && !files(entries) && whole(entries)?.is_none()
+        && !entries.iter().flat_map(|entry| &entry.extras).any(|flag| {
+            matches!(flag.split('=').next(), Some("encryptable" | "forceencrypt" | "forcefdeorfbe" | "keydirectory"))
+        }))
+}
+
 pub fn legacy_qti_ice(entries: &[Entry]) -> bool {
     entries.iter().any(|entry| entry.extra("fileencryption") == Some("ice") && entry.extras.iter().any(|flag| flag == "wrappedkey"))
 }

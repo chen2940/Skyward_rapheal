@@ -651,6 +651,16 @@ pub fn decrypt(cx: &Ctx) -> Frame {
             None,
         ),
         Data::Open => data_status(cx, c, Icon::Folder, l.pick(texts::decrypt::DECRYPTED), Some(l.pick(texts::decrypt::SEE_FILES)), None),
+        Data::Mounted => data_status(
+            cx, c, Icon::Folder,
+            l.among("\u{5df2}\u{6302}\u{8f7d} Data", "\u{5df2}\u{639b}\u{8f09} Data", "Data mounted"),
+            Some(l.among(
+                "\u{542f}\u{52a8} Android \u{4ee5}\u{521d}\u{59cb}\u{5316}\u{5185}\u{90e8}\u{5b58}\u{50a8}",
+                "\u{555f}\u{52d5} Android \u{4ee5}\u{521d}\u{59cb}\u{5316}\u{5167}\u{90e8}\u{5132}\u{5b58}\u{7a7a}\u{9593}",
+                "Start Android to initialize internal storage",
+            )),
+            None,
+        ),
         Data::Failed(why) => data_status(cx, c, Icon::Lock, l.pick(texts::decrypt::FAILED), None, Some(why)),
         Data::Erased => data_status(cx, c, Icon::Wipe, l.pick(texts::data::ERASED), Some(l.pick(texts::decrypt::MADE_ANEW)), None),
     }
@@ -682,7 +692,7 @@ fn data_status(cx: &Ctx, mut c: Canvas, icon: Icon, title: &str, note: Option<&s
         out.push(Hit { rect: again, action: Action::OpenData });
     }
     let leave_cy = m.h as f32 - m.dp(64.0);
-    let leave = l.pick(if matches!(cx.state.data, Data::Open | Data::Erased) { texts::common::DONE } else { texts::decrypt::NOT_NOW });
+    let leave = l.pick(if matches!(cx.state.data, Data::Open | Data::Mounted | Data::Erased) { texts::common::DONE } else { texts::decrypt::NOT_NOW });
     c.text_center(&f.heading, leave, x, leave_cy, m.row_title_px, t.pal.accent);
     out.push(Hit { rect: Rect::new(x - m.dp(80.0), leave_cy - m.dp(24.0), m.dp(160.0), m.dp(48.0)), action: Action::Skip });
     Frame { header: false, ..Frame::new(t, c, out, l.pick(texts::page::DECRYPT), 0.0) }
@@ -1232,7 +1242,8 @@ pub fn installing(cx: &Ctx) -> Frame {
         }
         Install::Wiped(Ok(())) => {
             let made_anew = l.pick(texts::installing::DATA_MADE_ANEW);
-            let y = widgets::list(&mut c, t, f, top, &[standing(l.pick(texts::wipe::WIPED), GREEN, Icon::Wipe, made_anew)]).bottom;
+            let note = if s.erase.data_reopenable { "" } else { made_anew };
+            let y = widgets::list(&mut c, t, f, top, &[standing(l.pick(texts::wipe::WIPED), GREEN, Icon::Wipe, note)]).bottom;
             widgets::footnote(&mut c, t, f, y, l.pick(texts::installing::MORE_COMMANDS))
         }
         Install::Wiped(Err(stop)) => {
@@ -1956,7 +1967,7 @@ pub fn relabel(cx: &Ctx) -> Frame {
     let Some(job) = &s.relabel else {
         let mut y = widgets::paragraph(&mut c, t, f, top, l.pick(texts::relabel::WHAT));
         let note = match s.data {
-            Data::Open | Data::Locked { .. } => None,
+            Data::Open | Data::Mounted | Data::Locked { .. } => None,
             Data::Erased => Some(texts::relabel::DATA_ERASED),
             Data::Closed | Data::Opening | Data::Failed(_) => Some(texts::relabel::OPEN_FIRST),
         };
@@ -3446,8 +3457,8 @@ pub fn erase(cx: &Ctx) -> Frame {
         }
         (_, true, false) => vec![l.pick(if s.asked.shutdown_after { texts::parts::leaving::POWER_OFF } else { texts::parts::leaving::REBOOT }).into()],
         (None, false, _) => vec![l.pick(texts::wipe::KEEP_POWER).into()],
-        (Some(Ok(())), false, true) => vec![l.pick(texts::erase::MADE_ANEW).into()],
-        (Some(Ok(())), false, false) => Vec::new(),
+        (Some(Ok(())), false, true) if !e.data_reopenable => vec![l.pick(texts::erase::MADE_ANEW).into()],
+        (Some(Ok(())), false, _) => Vec::new(),
     };
     for note in &notes {
         y = widgets::footnote(&mut c, t, f, y, note);

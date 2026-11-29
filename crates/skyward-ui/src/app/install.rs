@@ -171,14 +171,15 @@ impl App {
     /// In rescue, the computer asked for all user data to be erased, and it
     /// is being erased.
     pub fn rescue_wiping(&mut self) {
+        self.state.erase.data_reopenable = false;
         self.state.install = Install::Wiping;
         self.refresh();
     }
 
     /// In rescue, erasing all user data has ended; a data partition erased
-    /// whole opens no more until the system makes it afresh.
+    /// whole stays closed until a new filesystem is ready.
     pub fn rescue_wiped(&mut self, outcome: Result<(), EraseStop>, now: u64) {
-        if outcome.is_ok() {
+        if outcome.is_ok() && !self.state.erase.data_reopenable {
             self.state.data = Data::Erased;
         }
         self.state.install = Install::Wiped(outcome);
