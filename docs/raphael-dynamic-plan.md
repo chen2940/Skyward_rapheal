@@ -22,10 +22,12 @@
 
 排查期间，旧截图工具曾误删一张用户截图，已按原字节、所有者和时间恢复。早期 WLAN 临时探测的挂载传播曾覆盖 Recovery 主 `/dev`，重启后恢复。正式 WLAN 进程在递归私有挂载命名空间中运行。
 
-## 发布包与 test19 回归
+## r1、test19 和 r2 回归
 
 - 本仓库发布的 `0.5.1.raphael.r1` ZIP 通过 GitHub 资产摘要和 `SHA256SUMS` 双重校验。从 Recovery 写入后，完整回读与镜像的 SHA-256 同为 `5985729c437948351c223e11867f16b434d90173b4ed402fac26e26f4e057ad4`。重启后界面显示 `OS4.0.0.16.XPCCNXM`，用户存储解密成功。证据为 `r1-flash.txt`、`r1-after-flash-small.png` 和 `r1-unlocked-small.png`。
 - `0.5.1.raphael.test19` 已从 Recovery 写入并重启。完整回读 SHA-256 为 `ad27fc2602c7b39fb3649c2e97b0de45d5c578e85b0e3bde4d5e325e553b0515`。五个逻辑映射存在，F2FS userdata 已解密，`wlan0` 获得默认路由并通过互联网探测。证据为 `test19-flash.txt` 和 `test19-boot-verification.txt`。
+
+- 本仓库发布的 `0.5.1.raphael.r2` 包含 Magisk 兼容修复。GitHub Actions 运行 `46252586107` 通过主机和 Android Clippy 检查及工作区测试，发布运行 `46252772673` 成功上传刷机包。ZIP SHA-256 为 `5bef1ac0e366eb4c64a4804dee6a228605eca3037ae22ad1278833606639ac00`。写入和重启后，64 MiB Recovery 分区 SHA-256 均为 `2cee2ea9fda0f91a6833c5cc46a4ef6f8ab4657060ffb154bdddcebb198d64bd`。实机确认显示、Data 解密、五个逻辑分区以及 WLAN 互联网连通。匿名查询私有 GitHub Release 返回 404。证据为 `r2-flash.txt` 和 `r2-final-verification.txt`。
 
 ## 在本仓库构建和发布更新
 
