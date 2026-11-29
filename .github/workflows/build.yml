@@ -33,7 +33,7 @@ jobs:
   # the very build it runs. Such a tag publishes nothing.
   tag:
     name: Check that the tag names the version built
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' && github.repository != 'chen2940/Skyward_rapheal'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7

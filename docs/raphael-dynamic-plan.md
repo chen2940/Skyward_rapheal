@@ -4,7 +4,7 @@
 
 ## 实机验收
 
-2026 年 11 月 29 日在 Redmi K20 Pro 上完成以下测试。实机当前运行 r17（`0.5.2`），重启后回读完整 Recovery 分区的 SHA-256 为 `7a0e973e22afd7606e04c683e5e0f971ccb0c2835a38dca57988de16eebc4de3`。
+2026 年 11 月 29 日在 Redmi K20 Pro 上完成以下测试。r17 实测时使用了临时版本号 `0.5.2`，重启后回读完整 Recovery 分区的 SHA-256 为 `7a0e973e22afd7606e04c683e5e0f971ccb0c2835a38dca57988de16eebc4de3`。
 
 | 项目 | 结果 | 本地证据（位于 `target/tmp/`） |
 | --- | --- | --- |
@@ -27,14 +27,14 @@
 动态版的构建和发布由 `chen2940/Skyward_rapheal` 中的 **Raphael dynamic Recovery** 工作流负责。它检出触发运行的分支或标签，使用该提交的代码和 `devices/local/raphael-dynamic.toml` 构建。Release 发布作业与手机查询使用同一仓库。
 
 1. 本仓库从 `raphael-build-inputs` 私有草稿 Release 读取 Helium Studio 底包。Actions 变量 `RAPHAEL_DYNAMIC_BASE_ASSET_ID` 指定该资产。自托管下载地址也可通过 `RAPHAEL_DYNAMIC_BASE_URL` 配置。原始镜像的 SHA-256 为 `4161f9f59b510d5dac34d1e21138e9f904aab0f9ad4b86664ff908ec8e84b8bf`。
-2. 推送 `codex/raphael-dynamic` 会验证分支构建。工作流合入默认分支后，也可以手动运行。准备发布时，将工作区版本与 `v<版本>` 标签对齐，再将标签推送到本仓库。首个候选标签是 `v0.5.2`。实机当前也为 `0.5.2`，首发后可先用已验证的 r16（`0.5.1`）启动 Recovery，再测试发现并安装 `v0.5.2`。
+2. 推送 `codex/raphael-dynamic` 会验证底包并运行工作区测试。Cargo 版本跟随上游，当前为 `0.5.1`。将 `v0.5.1.raphael.r1` 标签推送到本仓库会触发发布构建。之后按发布顺序递增 `r` 后的数字。本地测试使用 `test` 和独立递增编号。
 3. 工作流发布 `skyward-v<版本>-raphael-dynamic-helium.zip` 和 `SHA256SUMS`。Recovery 使用匿名 GitHub API，因此 Release 及其资产须公开可读。在手机进入「设置 → Skyward 更新」，下载后会验证 GitHub 提供的资产 SHA-256 以及镜像内的 `raphael_retrofit` 配置，再写入并回读单槽 `recovery`。
 
 本地复现使用 WSL 或 Linux 的 Rust 和 Android NDK 环境。构建目录需为新目录。
 
 ```bash
-bash scripts/build-raphael.sh --dynamic /path/to/twrp_d_3_By_Helium_Studio.img target/raphael-dynamic
-bash scripts/package-raphael-dynamic.sh target/raphael-dynamic
+SKYWARD_RAPHAEL_BUILD=test18 bash scripts/build-raphael.sh --dynamic /path/to/twrp_d_3_By_Helium_Studio.img target/raphael-dynamic-test18
+bash scripts/package-raphael-dynamic.sh target/raphael-dynamic-test18
 ```
 
 本地 r17 ZIP 的 SHA-256 为 `2c07ae885c8c836e3fceb2b235c6d708be70821055abd3006b1682f0d8b837f5`，Rust 工作区测试 965 项通过。`codex/raphael-dynamic` 已推送。经身份验证的 GitHub API 确认仓库为私有，手机的匿名查询返回 404。

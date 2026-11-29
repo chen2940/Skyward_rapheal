@@ -12,6 +12,7 @@ test -x "$packer"
 
 python3 - "$root" "$out" "$packer" <<'PYTHON'
 import hashlib
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -29,7 +30,10 @@ if (out / "SHA256SUMS").read_text().splitlines() != [f"{digest}  recovery.img"]:
 config = tomllib.loads(subprocess.check_output([packer, "cat", image, "skyward/device.toml"], text=True, encoding="utf-8"))
 if config["device"]["codename"] != "raphael" or config["device"]["ab"] or not config.get("raphael_retrofit"):
     raise SystemExit("Expected a single-slot Raphael retrofit image")
-version = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+upstream = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+version = (out / "VERSION").read_text(encoding="utf-8").strip()
+if not re.fullmatch(rf"{re.escape(upstream)}\.raphael\.(?:r|test)[1-9][0-9]{{0,9}}", version):
+    raise SystemExit("Invalid Raphael build version")
 name = f"skyward-v{version}-raphael-dynamic-helium"
 asset = out / f"{name}.zip"
 with zipfile.ZipFile(asset, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:

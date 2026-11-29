@@ -14,10 +14,18 @@ stock=$(realpath "$1")
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 profile=devices/local/raphael.toml
 default_out=raphael-V12.5.6.0.RFKCNXM-split
+unset SKYWARD_BUILD_VERSION
 base_hash=4f75a633c527229d5b71603429880a595bbdb1b90ebb2eb5f94f834dd0a2a90d
 if $dynamic; then
     profile=devices/local/raphael-dynamic.toml
-    default_out=raphael-dynamic
+    revision=${SKYWARD_RAPHAEL_BUILD:-}
+    if [[ ! "$revision" =~ ^(r|test)[1-9][0-9]{0,9}$ ]]; then
+        echo 'Set SKYWARD_RAPHAEL_BUILD to a numbered revision, for example test18 or r1' >&2
+        exit 2
+    fi
+    upstream=$(python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["workspace"]["package"]["version"])' "$root/Cargo.toml")
+    export SKYWARD_BUILD_VERSION="${upstream}.raphael.$revision"
+    default_out="raphael-dynamic-$revision"
     base_hash=4161f9f59b510d5dac34d1e21138e9f904aab0f9ad4b86664ff908ec8e84b8bf
 fi
 out=$(realpath -m "${2:-$root/target/$default_out}")
@@ -60,7 +68,7 @@ fi
 stage=$(mktemp -d "$(dirname -- "$out")/.raphael.XXXXXXXX")
 clean_stage() {
     if [[ -d "$stage" ]]; then
-        rm -f -- "$stage/boot.img" "$stage/recovery.img" "$stage/device.toml" "$stage/SHA256SUMS"
+        rm -f -- "$stage/boot.img" "$stage/recovery.img" "$stage/device.toml" "$stage/SHA256SUMS" "$stage/VERSION"
         rmdir -- "$stage"
     fi
 }
@@ -84,7 +92,9 @@ cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward
     --config "$profile" --font "$font" "${pack_options[@]}" \
     --mono resources/fonts/KirkMono-Regular.ttf \
     --mono-license resources/fonts/KirkMono-OFL.txt --out "$stage/recovery.img"
-if ! $dynamic; then
+if $dynamic; then
+    printf '%s\n' "$SKYWARD_BUILD_VERSION" > "$stage/VERSION"
+else
     rm -- "$stage/device.toml"
 fi
 (cd -- "$stage" && sha256sum "${images[@]}" > SHA256SUMS)

@@ -3,7 +3,7 @@ name: Raphael dynamic Recovery
 on:
   push:
     branches: ['codex/raphael-dynamic']
-    tags: ['v*']
+    tags: ['v*.raphael.r*']
   workflow_dispatch:
 
 permissions:
@@ -14,33 +14,25 @@ concurrency:
   cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
-  build:
+  base:
+    name: Prepare the pinned Recovery base
     if: github.repository == 'chen2940/Skyward_rapheal'
     runs-on: ubuntu-24.04
+    # GitHub requires write access to read a draft release's assets.
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - name: Read the build version
-        id: version
-        shell: bash
-        run: |
-          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "::error::Tag $GITHUB_REF_NAME does not match the workspace version v$version"
-            exit 1
-          fi
-          echo "tag=v$version" >> "$GITHUB_OUTPUT"
       - name: Download the pinned Helium Studio base
         env:
           BASE_ASSET_ID: ${{ vars.RAPHAEL_DYNAMIC_BASE_ASSET_ID }}
           BASE_URL: ${{ vars.RAPHAEL_DYNAMIC_BASE_URL }}
           GH_TOKEN: ${{ github.token }}
+          PRIVATE_REPO: ${{ github.event.repository.private }}
         shell: bash
         run: |
           flags=(--proto '=https' --proto-redir '=https' --fail --silent --show-error --location
                  --connect-timeout 15 --max-time 180 --retry 2 --output "$RUNNER_TEMP/helium-recovery.img")
-          if [[ "$BASE_ASSET_ID" =~ ^[0-9]+$ ]]; then
+          if [[ "$PRIVATE_REPO" == true && "$BASE_ASSET_ID" =~ ^[0-9]+$ ]]; then
             curl "${flags[@]}" --header "Authorization: Bearer $GH_TOKEN" --header 'Accept: application/octet-stream' \
               --header 'X-GitHub-Api-Version: 2022-11-28' \
               -- "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/releases/assets/$BASE_ASSET_ID"
@@ -52,6 +44,34 @@ jobs:
           fi
           printf '%s  %s\n' 4161f9f59b510d5dac34d1e21138e9f904aab0f9ad4b86664ff908ec8e84b8bf \
             "$RUNNER_TEMP/helium-recovery.img" | sha256sum --check
+      - uses: actions/upload-artifact@v7
+        with:
+          name: raphael-build-input
+          path: ${{ runner.temp }}/helium-recovery.img
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    needs: base
+    if: github.repository == 'chen2940/Skyward_rapheal'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Read the Raphael release revision
+        if: github.ref_type == 'tag'
+        id: version
+        shell: bash
+        run: |
+          upstream=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          prefix="v$upstream.raphael."
+          revision=${GITHUB_REF_NAME#"$prefix"}
+          if [[ "$GITHUB_REF_NAME" != "$prefix"* || ! "$revision" =~ ^r[1-9][0-9]{0,9}$ ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME must use ${prefix}r followed by a positive release number"
+            exit 1
+          fi
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
       - name: Install host build and test tools
         run: |
           sudo apt-get update
@@ -59,15 +79,24 @@ jobs:
       - uses: ./.github/actions/setup
       - name: Test the workspace
         run: cargo test --locked --workspace
+      - uses: actions/download-artifact@v8
+        if: github.ref_type == 'tag'
+        with:
+          name: raphael-build-input
+          path: ${{ runner.temp }}
       - name: Build and package the Recovery from this checkout
+        if: github.ref_type == 'tag'
+        env:
+          SKYWARD_RAPHAEL_BUILD: ${{ steps.version.outputs.revision }}
         shell: bash
         run: |
           bash scripts/build-raphael.sh --dynamic "$RUNNER_TEMP/helium-recovery.img" "$RUNNER_TEMP/raphael-out"
           bash scripts/package-raphael-dynamic.sh "$RUNNER_TEMP/raphael-out"
       - uses: actions/upload-artifact@v7
+        if: github.ref_type == 'tag'
         with:
           name: raphael-dynamic-recovery
-          path: ${{ runner.temp }}/raphael-out/skyward-${{ steps.version.outputs.tag }}-raphael-dynamic-helium.zip
+          path: ${{ runner.temp }}/raphael-out/skyward-${{ github.ref_name }}-raphael-dynamic-helium.zip
           if-no-files-found: error
 
   release:

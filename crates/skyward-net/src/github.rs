@@ -70,6 +70,24 @@ struct Message {
     message: String,
 }
 
+/// A Raphael version carries the upstream version followed by the local
+/// revision. Test builds and older unadorned images can update to releases.
+fn raphael_version(version: &str) -> Result<(semver::Version, Option<u64>)> {
+    let Some((upstream, revision)) = version.split_once(".raphael.") else {
+        return Ok((semver::Version::parse(version)?, None));
+    };
+    let (published, number) = if let Some(number) = revision.strip_prefix('r') {
+        (true, number)
+    } else if let Some(number) = revision.strip_prefix("test") {
+        (false, number)
+    } else {
+        bail!("invalid Raphael revision {revision}");
+    };
+    ensure!(!number.is_empty() && number.len() <= 10 && !number.starts_with('0') && number.bytes().all(|b| b.is_ascii_digit()),
+        "invalid Raphael revision {revision}");
+    Ok((semver::Version::parse(upstream)?, published.then_some(number.parse()?)))
+}
+
 /// The newest release that `answer`, GitHub's answer at [`LATEST`], tells
 /// of, and its zip for the phone `codename` names, as the build of version
 /// `running` sees it.
@@ -77,8 +95,16 @@ pub fn newest(answer: &str, codename: &str, running: &str) -> Result<Newest> {
     let release: Release = serde_json::from_str(answer).context("read GitHub's answer")?;
     let tag = release.tag_name;
     let version = tag.strip_prefix('v').with_context(|| format!("the newest release is tagged {tag}, which is not v and a version"))?;
-    let newest = semver::Version::parse(version).with_context(|| format!("the newest release is tagged {tag}"))?;
-    let this = semver::Version::parse(running).with_context(|| format!("this build's version is {running}"))?;
+    let newer = if codename == "raphael-dynamic" {
+        let published = raphael_version(version).with_context(|| format!("the newest release is tagged {tag}"))?;
+        ensure!(published.1.is_some(), "the newest release {tag} does not name a Raphael release revision");
+        let installed = raphael_version(running).with_context(|| format!("this build's version is {running}"))?;
+        published > installed
+    } else {
+        let published = semver::Version::parse(version).with_context(|| format!("the newest release is tagged {tag}"))?;
+        let installed = semver::Version::parse(running).with_context(|| format!("this build's version is {running}"))?;
+        published > installed
+    };
     // Each zip is named skyward-, the tag, the phone's codename, and the
     // stock build the image is made on.
     let start = format!("skyward-{tag}-{codename}-");
@@ -94,7 +120,7 @@ pub fn newest(answer: &str, codename: &str, running: &str) -> Result<Newest> {
             Some(Build { sha256: sha256.to_lowercase(), name: a.name, url: a.url, link: a.browser_download_url, size: a.size })
         }
     };
-    Ok(Newest { version: version.to_string(), newer: newest > this, build })
+    Ok(Newest { version: version.to_string(), newer, build })
 }
 
 /// Ask GitHub for Skyward's newest release, and its zip for the phone
@@ -163,15 +189,34 @@ mod tests {
             "name": name, "size": 2048, "url": "https://api.github.com/asset",
             "browser_download_url": "https://github.com/asset", "digest": format!("sha256:{}", "a".repeat(64)),
         });
-        let dynamic = "skyward-v0.6.0-raphael-dynamic-helium.zip";
+        let dynamic = "skyward-v0.6.0.raphael.r2-raphael-dynamic-helium.zip";
         let stock = "skyward-v0.6.0-raphael-V12.5.6.0.RFKCNXM.zip";
-        let release = json!({"tag_name": "v0.6.0", "assets": [asset(dynamic), asset(stock)]}).to_string();
+        let release = json!({"tag_name": "v0.6.0.raphael.r2", "assets": [asset(dynamic), asset(stock)]}).to_string();
         let retrofit = newest(&release, "raphael-dynamic", "0.5.1").unwrap();
         assert!(retrofit.newer);
         assert_eq!(retrofit.build.unwrap().name, dynamic);
-        assert_eq!(newest(&release, "raphael", "0.5.1").unwrap().build.unwrap().name, stock);
-        let static_only = json!({"tag_name": "v0.6.0", "assets": [asset(stock)]}).to_string();
-        assert!(newest(&static_only, "raphael-dynamic", "0.5.1").unwrap().build.is_none());
+        let static_release = json!({"tag_name": "v0.6.0", "assets": [asset("skyward-v0.6.0-raphael-dynamic-helium.zip"), asset(stock)]}).to_string();
+        assert_eq!(newest(&static_release, "raphael", "0.5.1").unwrap().build.unwrap().name, stock);
+        assert!(newest(&static_release, "raphael-dynamic", "0.5.1").is_err());
+    }
+
+    #[test]
+    fn raphael_revisions_are_compared_numerically_after_the_upstream_version() {
+        let release = |tag| serde_json::json!({"tag_name": tag, "assets": []}).to_string();
+        let answer = release("v0.5.1.raphael.r10");
+        for (running, newer) in [
+            ("0.5.1", true),
+            ("0.5.1.raphael.test18", true),
+            ("0.5.1.raphael.r2", true),
+            ("0.5.1.raphael.r10", false),
+            ("0.5.1.raphael.r11", false),
+            ("0.5.2.raphael.test1", false),
+            ("0.5.0.raphael.r99", true),
+        ] {
+            assert_eq!(newest(&answer, "raphael-dynamic", running).unwrap().newer, newer, "{running}");
+        }
+        assert!(newest(&release("v0.5.1.raphael.test18"), "raphael-dynamic", "0.5.1").is_err());
+        assert!(newest(&release("v0.5.1.raphael.r01"), "raphael-dynamic", "0.5.1").is_err());
     }
 
     /// What GitHub answered of the newest release on 2026-11-07, with the
