@@ -325,9 +325,9 @@ fn read_names(read: &mut Answer) -> Result<Vec<String>> {
     if length == 0 {
         return Ok(Vec::new());
     }
-    let frames = read.pointed()?;
-    ensure!(frames.len() / FRAME_BYTES == length && frames.len().is_multiple_of(FRAME_BYTES), "invalid HIDL service list length");
-    frames.chunks_exact(FRAME_BYTES).map(|frame| {
+    let (frames, remainder) = read.pointed()?.as_chunks::<FRAME_BYTES>();
+    ensure!(frames.len() == length && remainder.is_empty(), "invalid HIDL service list length");
+    frames.iter().map(|frame| {
         let length = count(frame)?;
         let raw = read.pointed()?;
         ensure!(raw.last() == Some(&0) && raw.len() - 1 == length, "invalid HIDL service name length");
@@ -379,7 +379,9 @@ mod tests {
         assert_eq!(&entries[..8], &(blob.as_ptr() as u64).to_le_bytes());
         assert_eq!(&entries[32..40], &[0; 8]);
 
-        let relocations: Vec<_> = message.data.chunks_exact(ADDRESS_BYTES).map(|obj| {
+        let (objects, remainder) = message.data.as_chunks::<ADDRESS_BYTES>();
+        assert!(remainder.is_empty());
+        let relocations: Vec<_> = objects.iter().map(|obj| {
             let read = |offset| u64::from_le_bytes(obj[offset..offset + 8].try_into().unwrap());
             (read(24), read(32))
         }).collect();
@@ -417,9 +419,11 @@ mod tests {
         message.u32(0);
         message.address(header.as_ptr() as u64, header.len(), None);
         message.address(entries.as_ptr() as u64, entries.len(), Some(0));
-        message.address(b"a/b\0".as_ptr() as u64, 4, Some(1));
+        let first = c"a/b";
+        message.address(first.as_ptr() as u64, first.to_bytes_with_nul().len(), Some(1));
         assert!(read_names(&mut Answer { data: &message.data, offsets: &message.addresses, at: 0 }).is_err(), "truncated response");
-        message.address(b"cd/efg\0".as_ptr() as u64, 7, Some(1));
+        let second = c"cd/efg";
+        message.address(second.as_ptr() as u64, second.to_bytes_with_nul().len(), Some(1));
         assert_eq!(read_names(&mut Answer { data: &message.data, offsets: &message.addresses, at: 0 }).unwrap(), ["a/b", "cd/efg"]);
     }
 

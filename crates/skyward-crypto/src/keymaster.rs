@@ -38,7 +38,8 @@ enum Value<'a> {
 fn parameters(call: &mut Message, params: &[(u32, Value<'_>)]) {
     let mut raw = vec![0; params.len() * PARAM_BYTES];
     let mut fields = Vec::with_capacity(params.len());
-    for (index, ((tag, value), entry)) in params.iter().zip(raw.chunks_exact_mut(PARAM_BYTES)).enumerate() {
+    let (entries, _) = raw.as_chunks_mut::<PARAM_BYTES>();
+    for (index, ((tag, value), entry)) in params.iter().zip(entries).enumerate() {
         entry[..4].copy_from_slice(&tag.to_le_bytes());
         let blob = match value {
             Value::Integer(n) => {

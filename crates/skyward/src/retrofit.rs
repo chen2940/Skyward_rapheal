@@ -259,7 +259,7 @@ mod android {
             Extent::Zero { sectors } => dm::Target::Zero { sectors },
         }).collect();
         std::fs::create_dir_all(point)?;
-        ensure!(std::fs::canonicalize(point)? == PathBuf::from(point), "{} is not a direct directory", point.display());
+        ensure!(std::fs::canonicalize(point)? == point, "{} is not a direct directory", point.display());
         // A failed unmap (for example, a temporary open fd) can be retried on the next mount.
         if dm::status(&dm_name)?.is_some() {
             dm::remove(&dm_name)?;

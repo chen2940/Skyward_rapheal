@@ -892,10 +892,8 @@ fn recovery() -> Result<()> {
                 if let Err(e) = prepare_raphael_retrofit(&cfg) {
                     skyward_sys::kmsg(&format!("Raphael retrofit fstab partitions not prepared: {e:#}"))?;
                 }
-            } else if !cfg.device.ab && cfg.standalone_vendor {
-                if let Err(e) = prepare_standalone_vendor(&cfg) {
-                    skyward_sys::kmsg(&format!("standalone vendor not prepared: {e:#}"))?;
-                }
+            } else if !cfg.device.ab && cfg.standalone_vendor && let Err(e) = prepare_standalone_vendor(&cfg) {
+                skyward_sys::kmsg(&format!("standalone vendor not prepared: {e:#}"))?;
             }
             let _raphael_keys = if cfg.device.codename == "raphael" && cfg.standalone_vendor {
                 raphael_keys::Services::start().map_err(|err| {

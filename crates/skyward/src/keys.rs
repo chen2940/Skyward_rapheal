@@ -63,7 +63,7 @@ pub fn probe_legacy_data(mount: &Path) -> Result<()> {
         Ok(())
     })();
     let closed = skyward_block::mount::umount(mount);
-    result.and(closed.map_err(Into::into))
+    result.and(closed)
 }
 
 /// Report the device nodes and service properties needed by QSEE. Reading

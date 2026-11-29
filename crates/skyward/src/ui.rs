@@ -97,7 +97,7 @@ impl RenderAffinity {
             return None;
         }
         for &cpu in cpus {
-            if cpu < libc::CPU_SETSIZE as usize && unsafe { libc::CPU_ISSET(cpu, &previous) } {
+            if cpu < libc::CPU_SETSIZE && unsafe { libc::CPU_ISSET(cpu, &previous) } {
                 unsafe { libc::CPU_SET(cpu, &mut render) };
             }
         }
@@ -2057,10 +2057,8 @@ impl Pages<'_> {
             if finished {
                 self.installer = None;
                 self.sideloading = false;
-                if self.cfg.raphael_retrofit {
-                    if let Err(error) = crate::prepare_raphael_retrofit(self.cfg) {
-                        skyward_sys::kmsg(&format!("Raphael retrofit mounts not restored after installing: {error:#}"))?;
-                    }
+                if self.cfg.raphael_retrofit && let Err(error) = crate::prepare_raphael_retrofit(self.cfg) {
+                    skyward_sys::kmsg(&format!("Raphael retrofit mounts not restored after installing: {error:#}"))?;
                 }
                 // A sideload or an update the system asked for is done
                 // with however it went, and so is rescue, once its page
