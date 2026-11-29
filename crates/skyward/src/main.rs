@@ -61,7 +61,7 @@ mod wipe;
 mod wlan;
 
 #[derive(Parser)]
-#[command(name = "skyward", version, about = "Skyward recovery")]
+#[command(name = "skyward", version = skyward_info::VERSION, about = "Skyward recovery")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
