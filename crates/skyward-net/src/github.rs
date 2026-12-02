@@ -45,7 +45,7 @@ impl RaphaelToken {
         Ok(Self(header))
     }
 
-    pub fn latest(&self, agent: &ureq::Agent, running: &str) -> Result<Newest> {
+    pub fn latest(&self, agent: &ureq::Agent, device: &str, running: &str) -> Result<Newest> {
         let mut response = agent.get(RAPHAEL_LATEST)
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", API_VERSION)
@@ -55,7 +55,7 @@ impl RaphaelToken {
             .context("ask GitHub for the latest Raphael release")?;
         ensure!(response.status().is_success(), "Raphael release lookup returned {}", response.status());
         let body = response.body_mut().read_to_string().context("read GitHub's Raphael release")?;
-        newest(&body, "raphael-dynamic", running)
+        newest(&body, device, running)
     }
 
     /// GitHub sends the bytes directly or gives a short-lived HTTPS URL.
@@ -175,7 +175,7 @@ pub fn newest(answer: &str, codename: &str, running: &str) -> Result<Newest> {
     let release: Release = serde_json::from_str(answer).context("read GitHub's answer")?;
     let tag = release.tag_name;
     let version = tag.strip_prefix('v').with_context(|| format!("the newest release is tagged {tag}, which is not v and a version"))?;
-    let newer = if codename == "raphael-dynamic" {
+    let newer = if matches!(codename, "raphael-dynamic" | "raphael-dual") {
         let published = raphael_version(version).with_context(|| format!("the newest release is tagged {tag}"))?;
         ensure!(published.1.is_some(), "the newest release {tag} does not name a Raphael release revision");
         let installed = raphael_version(running).with_context(|| format!("this build's version is {running}"))?;
@@ -191,7 +191,7 @@ pub fn newest(answer: &str, codename: &str, running: &str) -> Result<Newest> {
     let build = match release.assets.into_iter().find(|a| {
         a.name.strip_prefix(&start).and_then(|suffix| suffix.strip_suffix(".zip"))
             .is_some_and(|suffix| !suffix.is_empty() && !suffix.contains(['/', '\\'])
-                && (codename != "raphael" || !suffix.starts_with("dynamic-")))
+                && (codename != "raphael" || !(suffix.starts_with("dynamic-") || suffix.starts_with("dual-"))))
     }) {
         None => None,
         Some(a) => {
@@ -321,6 +321,23 @@ mod tests {
         let static_release = json!({"tag_name": "v0.6.0", "assets": [asset("skyward-v0.6.0-raphael-dynamic-helium.zip"), asset(stock)]}).to_string();
         assert_eq!(newest(&static_release, "raphael", "0.5.1").unwrap().build.unwrap().name, stock);
         assert!(newest(&static_release, "raphael-dynamic", "0.5.1").is_err());
+    }
+
+    #[test]
+    fn a_dual_release_never_offers_the_dynamic_only_asset() {
+        use serde_json::json;
+        let tag = "v0.6.0.raphael.r2";
+        let asset = |edition: &str| json!({"name": format!("skyward-{tag}-raphael-{edition}-helium.zip"),
+            "url": "https://api.github.com/asset", "browser_download_url": "https://github.com/asset",
+            "size": 12, "digest": format!("sha256:{}", "b".repeat(64))});
+        let dynamic = asset("dynamic");
+        let dual = asset("dual");
+        let answer = json!({"tag_name": tag, "assets": [dynamic]}).to_string();
+        assert!(newest(&answer, "raphael-dual", "0.6.0.raphael.test53").unwrap().build.is_none());
+        let answer = json!({"tag_name": tag, "assets": [dynamic, dual]}).to_string();
+        let found = newest(&answer, "raphael-dual", "0.6.0.raphael.r1").unwrap();
+        assert!(found.newer);
+        assert_eq!(found.build.unwrap().name, dual["name"].as_str().unwrap());
     }
 
     #[test]

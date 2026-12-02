@@ -250,6 +250,7 @@ impl SystemProps {
         let read = match skyward_vab::current_slot()? {
             Some(slot) => installed_props(slot),
             None if cfg.raphael_retrofit => retrofit_props(),
+            None if cfg.device.codename == "raphael" && cfg.standalone_vendor => raphael_standard_props(),
             None => Ok(HashMap::new()),
         };
         let why = read.as_ref().err().map(|e| format!("{e:#}"));
@@ -301,6 +302,26 @@ fn retrofit_props() -> Result<HashMap<String, String>> {
         if visible.read_only && visible.root == Path::new("/")
             && skyward_block::dm::status(&dm_name)? == Some(visible.device)
         {
+            parts.push((name.to_owned(), point));
+        }
+    }
+    partition_props(parts)
+}
+
+fn raphael_standard_props() -> Result<HashMap<String, String>> {
+    use skyward_block::{devnum, loopdev, mount, BY_NAME};
+    let mut parts = Vec::new();
+    for (name, point) in [("system", "/system_root"), ("vendor", "/vendor")] {
+        let point = Path::new(point);
+        let Some(shown) = mount::visible(point)? else { continue };
+        if !shown.read_only || shown.root != Path::new("/") || shown.filesystem != "ext4" {
+            continue;
+        }
+        let physical = [BY_NAME, "/dev/block/bootdevice/by-name"].iter()
+            .any(|dir| devnum(Path::new(dir).join(name)).ok() == Some(shown.device));
+        let relocated = !physical && name == "system" && loopdev::matches_read_only_slice(shown.device,
+            Path::new(loopdev::RAPHAEL_OLD_VENDOR), loopdev::RAPHAEL_OLD_SYSTEM_OFFSET, loopdev::RAPHAEL_OLD_SYSTEM_LENGTH)?;
+        if physical || relocated {
             parts.push((name.to_owned(), point));
         }
     }

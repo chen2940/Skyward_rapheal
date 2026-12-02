@@ -17,6 +17,9 @@ const POINTS: [(&str, &str); 5] = [
 mod android {
     use super::*;
     use skyward_block::{devnum, dm, mount, size_bytes};
+    use skyward_lp::raphael;
+    use std::fs::{File, OpenOptions};
+    use std::os::unix::fs::OpenOptionsExt;
     use std::path::{Path, PathBuf};
 
     struct Layout {
@@ -35,7 +38,10 @@ mod android {
         ensure!(devices[0] != devices[1], "Raphael retrofit backing devices must be distinct");
         // liblp reserves two metadata slots on this layout. Only slot 0 holds the installed system.
         let metadata = skyward_lp::read(&system, 0).context("read Raphael retrofit LP metadata from physical system")?;
-        skyward_lp::raphael::validate(&metadata, [size_bytes(&system)?, size_bytes(&vendor)?])?;
+        let capacities = [size_bytes(&system)?, size_bytes(&vendor)?];
+        if !raphael::is_empty_layout(&metadata, capacities) {
+            raphael::validate(&metadata, capacities)?;
+        }
         Ok(Layout { metadata, devices })
     }
 
@@ -121,7 +127,7 @@ mod android {
     pub fn release_for_install(firmware: Option<&str>) -> Result<()> {
         layout()?;
         let mount_ids = mount::mount_ids()?;
-        let firmware = firmware.map(skyward_block::fstab::partition).transpose()?.flatten();
+        let firmware = firmware.map(skyward_block::fstab::installed_partition).transpose()?.flatten();
         let firmware_point = firmware.as_ref().map(|entry| Path::new(&entry.mount_point));
         let mut mappings = Vec::new();
         for (name, point) in POINTS {
@@ -147,12 +153,25 @@ mod android {
                 ensure!(Some(child.as_path()) == firmware_point, "unexpected child mount at {}", child.display());
             }
         }
+        release_install_firmware(firmware.as_ref())?;
+        for (name, point, mounted) in mappings.into_iter().rev() {
+            if mounted {
+                mount::umount(point)?;
+            }
+            dm::remove(&name)?;
+        }
+        Ok(())
+    }
+
+    pub fn release_install_firmware(firmware: Option<&skyward_block::fstab::Entry>) -> Result<Option<PathBuf>> {
+        let mount_ids = mount::mount_ids()?;
         if let Some(entry) = firmware
             && let Some(visible) = mount::visible(Path::new(&entry.mount_point))?
         {
             let point = Path::new(&entry.mount_point);
             let shown = Path::new(crate::FIRMWARE_SHOWN);
-            let modem = devnum(Path::new(&skyward_block::fstab::device(&entry)?))?;
+            let modem_path = PathBuf::from(skyward_block::fstab::device(entry)?);
+            let modem = devnum(&modem_path)?;
             ensure!(visible.device == modem && visible.root == Path::new("/"), "unexpected mount at {}", point.display());
             for target in [point, shown] {
                 ensure!(mount_ids.iter().filter(|(_, path)| path == target).count() <= 1, "stacked mount at {}", target.display());
@@ -162,13 +181,64 @@ mod android {
                 mount::umount(shown)?;
             }
             mount::umount(point)?;
+            return Ok(Some(modem_path));
         }
-        for (name, point, mounted) in mappings.into_iter().rev() {
-            if mounted {
-                mount::umount(point)?;
+        Ok(None)
+    }
+
+    fn legacy_ota_devices() -> Result<([PathBuf; 2], [u64; 2])> {
+        use skyward_lp::raphael::{EXPANDED_CAPACITIES, LEGACY_CAPACITIES};
+        for name in ["super", "boot_a", "boot_b", "system_a", "system_b"] {
+            ensure!(!crate::standalone::present(name)?, "{name} indicates a different partition layout");
+        }
+        let system = crate::standalone::device("system")?.canonicalize()?;
+        let vendor = crate::standalone::device("vendor")?.canonicalize()?;
+        ensure!(devnum(&system)? != devnum(&vendor)?, "Raphael system and vendor refer to the same backing device");
+        let capacities = [size_bytes(&system)?, size_bytes(&vendor)?];
+        if capacities != LEGACY_CAPACITIES {
+            ensure!(capacities == EXPANDED_CAPACITIES && crate::raphael_keys::is_expanded_layout()?,
+                "legacy dynamic OTA: unrecognized Raphael expansion layout (system {} bytes, vendor {} bytes)", capacities[0], capacities[1]);
+            ensure!(crate::raphael_keys::old_userdata_targets()?.is_none(), "legacy dynamic OTA would overlap old userdata");
+        }
+        Ok(([system, vendor], capacities))
+    }
+
+    fn expanded_legacy_ota_changes(system: &File, capacities: [u64; 2]) -> Result<[Option<Metadata>; 2]> {
+        let primary = skyward_lp::read_from(system, 0).context("read primary Raphael LP table")?;
+        let secondary = skyward_lp::read_from(system, 1).context("read secondary Raphael LP table")?;
+        raphael::expanded_legacy_ota_changes(&primary, &secondary, capacities)
+    }
+
+    pub fn check_legacy_ota() -> Result<[u64; 2]> {
+        let ([system, _], capacities) = legacy_ota_devices()?;
+        if capacities == raphael::EXPANDED_CAPACITIES {
+            expanded_legacy_ota_changes(&File::open(system)?, capacities)
+                .context("validate existing Raphael LP tables for expanded dynamic installation")?;
+        }
+        Ok(capacities)
+    }
+
+    pub fn prepare_legacy_ota() -> Result<()> {
+        let ([system, vendor], capacities) = legacy_ota_devices()?;
+        if capacities == raphael::LEGACY_CAPACITIES {
+            return Ok(());
+        }
+        for device in [&system, &vendor] {
+            ensure!(mount::points_of(devnum(device)?)?.is_empty(), "{} is still mounted", device.display());
+        }
+        let mut system = OpenOptions::new().read(true).write(true).custom_flags(libc::O_EXCL).open(&system)
+            .context("claim physical system for LP metadata update")?;
+        let _vendor = OpenOptions::new().read(true).custom_flags(libc::O_EXCL).open(&vendor)
+            .context("claim physical vendor for LP metadata update")?;
+        let changes = expanded_legacy_ota_changes(&system, capacities)?;
+        for (slot, change) in changes.into_iter().enumerate() {
+            let slot = slot as u32;
+            if let Some(updated) = change {
+                skyward_lp::write_to(&mut system, &updated, &[slot])?;
+                ensure!(skyward_lp::read_from(&system, slot)? == updated, "Raphael LP slot {slot} did not read back as written");
             }
-            dm::remove(&name)?;
         }
+        skyward_sys::kmsg("install: Raphael legacy OTA LP backing sizes match physical system and vendor")?;
         Ok(())
     }
 
@@ -362,7 +432,7 @@ mod android {
             options.retain(|option| option != "rw");
             options.extend(["ro".into(), "norecovery".into()]);
             mount::mount(Path::new(&source), point, "f2fs", &options)?;
-            let opening = crate::decrypt::open_data(false, true).map_err(anyhow::Error::msg)?;
+            let opening = crate::decrypt::open_data(false, true, false).map_err(anyhow::Error::msg)?;
             ensure!(opening.closed.is_empty(), "some users remain locked");
             ensure!(mount::visible(Path::new("/sdcard"))?.is_some_and(|visible| visible.read_only),
                 "shared storage is not mounted read-only");
@@ -384,4 +454,4 @@ mod android {
 }
 
 #[cfg(target_os = "android")]
-pub use android::{backup_devices, change, prepare_fstab_partitions, prepare_info_partitions, prepare_script_system, release_for_install, rows, physical_entries};
+pub use android::{backup_devices, change, check_legacy_ota, physical_entries, prepare_fstab_partitions, prepare_info_partitions, prepare_legacy_ota, prepare_script_system, release_for_install, release_install_firmware, rows};

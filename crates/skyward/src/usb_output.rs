@@ -1,8 +1,9 @@
-//! Guard paths written on a temporarily writable USB mount.
+//! Guard backup and export paths below a storage mount.
 
 use anyhow::{ensure, Context, Result};
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
 #[cfg(target_os = "android")]
@@ -13,16 +14,28 @@ pub fn check(mount: &Path, into: &Path) -> Result<()> {
 }
 
 pub(crate) fn direct_dirs(mount: &Path, into: &Path) -> Result<()> {
-    let relative = into.strip_prefix(mount).context("output is outside the USB mount")?;
+    check_dirs(mount, into, None, true)
+}
+
+pub(crate) fn direct_dirs_on_volume(mount: &Path, path: &Path, allow_missing: bool) -> Result<()> {
+    let volume = fs::metadata(mount).with_context(|| format!("look at {}", mount.display()))?.dev();
+    check_dirs(mount, path, Some(volume), allow_missing)
+}
+
+fn check_dirs(mount: &Path, into: &Path, volume: Option<u64>, allow_missing: bool) -> Result<()> {
+    let relative = into.strip_prefix(mount).with_context(|| format!("{} is outside {}", into.display(), mount.display()))?;
     let mut path = mount.to_path_buf();
     for item in relative.components() {
         let Component::Normal(name) = item else {
-            anyhow::bail!("output is outside the USB mount");
+            anyhow::bail!("{} is outside {}", into.display(), mount.display());
         };
         path.push(name);
         match fs::symlink_metadata(&path) {
-            Ok(meta) => ensure!(meta.is_dir(), "{} is not a direct directory", path.display()),
-            Err(e) if e.kind() == ErrorKind::NotFound => {},
+            Ok(meta) => {
+                ensure!(meta.is_dir(), "{} is not a direct directory", path.display());
+                ensure!(volume.is_none_or(|device| device == meta.dev()), "{} is on a different volume", path.display());
+            }
+            Err(error) if allow_missing && error.kind() == ErrorKind::NotFound => {},
             Err(e) => return Err(e).with_context(|| format!("look at {}", path.display())),
         }
     }
@@ -54,5 +67,39 @@ mod tests {
         assert!(direct_dirs(mount, &mount.join("../logs")).is_err());
         std::os::unix::fs::symlink(elsewhere.path(), mount.join("Skyward")).unwrap();
         assert!(direct_dirs(mount, &mount.join("Skyward/logs")).is_err());
+    }
+
+    #[test]
+    fn first_backup_can_create_its_base_but_restore_requires_an_existing_folder() {
+        let storage = tempfile::tempdir().unwrap();
+        let root = storage.path();
+        let base = root.join(skyward_backup::FOLDER);
+        let backup = base.join("20261201-120000");
+        assert!(!base.exists());
+        direct_dirs_on_volume(root, &base, true).unwrap();
+        fs::create_dir_all(&base).unwrap();
+        let missing = direct_dirs_on_volume(root, &backup, false).unwrap_err();
+        assert_eq!(missing.downcast_ref::<std::io::Error>().unwrap().kind(), ErrorKind::NotFound);
+        assert!(missing.to_string().contains(&backup.display().to_string()));
+        fs::create_dir(&backup).unwrap();
+        direct_dirs_on_volume(root, &backup, false).unwrap();
+    }
+
+    #[test]
+    fn a_missing_backup_folder_cannot_be_created_through_a_symlink() {
+        let storage = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let root = storage.path();
+        std::os::unix::fs::symlink(elsewhere.path(), root.join("Skyward")).unwrap();
+        let into = root.join(skyward_backup::FOLDER);
+        assert!(direct_dirs_on_volume(root, &into, true).is_err());
+        assert!(direct_dirs_on_volume(root, &into, false).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_existing_parent_on_a_different_volume_is_rejected() {
+        let error = direct_dirs_on_volume(Path::new("/"), Path::new("/proc/Skyward/backups"), true).unwrap_err();
+        assert_eq!(error.to_string(), "/proc is on a different volume");
     }
 }

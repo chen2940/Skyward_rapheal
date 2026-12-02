@@ -46,6 +46,40 @@ fn mount_userdata(at: &Path, writable: bool) -> Result<PathBuf> {
     Ok(device)
 }
 
+pub fn open_uninitialized_userdata() -> Result<Option<Opening>> {
+    let point = Path::new(data::MOUNT);
+    if mount::is_mount_point(point)? || !has_userdata()? {
+        return Ok(None);
+    }
+    let (device, _) = userdata_device()?;
+    if probe::ext4_has_file_encryption(&device)? {
+        return Ok(None);
+    }
+    mount_userdata(point, false)?;
+    let inspected = (|| -> Result<bool> {
+        for entry in fs::read_dir(point)? {
+            let entry = entry?;
+            if !matches!(entry.file_name().to_str(), Some("lost+found" | "media")) || !entry.file_type()?.is_dir() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    })();
+    mount::umount(point)?;
+    if !inspected? {
+        return Ok(None);
+    }
+    let mapped = mount_userdata(point, true)?;
+    let shown = fstab::read(data::MOUNT).and_then(|entries| data::prepare_raphael_storage(&entries));
+    if let Err(error) = shown {
+        if let Err(cleanup) = data::close() {
+            return Err(error).context(format!("could not close uninitialized userdata: {cleanup:#}"));
+        }
+        return Err(error);
+    }
+    Ok(Some(Opening { mounted: Some(Opened { mapped, filesystem: "ext4".to_owned(), checked: None }), closed: Vec::new() }))
+}
+
 fn mount_options(stock: &[String], writable: bool) -> Vec<String> {
     if !writable {
         return ["ro", "noload", "nosuid", "nodev", "noexec", "inlinecrypt"].map(str::to_owned).into();

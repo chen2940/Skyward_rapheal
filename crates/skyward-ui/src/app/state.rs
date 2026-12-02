@@ -73,8 +73,12 @@ pub struct State {
     pub mount_failure: Option<MountFailure>,
     /// Which of [`BACKUP_PARTS`] a backup takes.
     pub backup: [bool; 5],
+    pub system_backup_available: bool,
     pub stock_backup: bool,
+    pub only_a_internal_backup: bool,
     pub raphael_retrofit: bool,
+    pub raphael_layout: Option<bool>,
+    pub layout_target: Option<bool>,
     /// Where a backup goes.
     pub backup_to: Place,
     pub compress: bool,
@@ -229,8 +233,12 @@ impl Default for State {
             mounts: Ok(Vec::new()),
             mount_failure: None,
             backup: [true, true, false, false, true],
+            system_backup_available: true,
             stock_backup: false,
+            only_a_internal_backup: false,
             raphael_retrofit: false,
+            raphael_layout: None,
+            layout_target: None,
             backup_to: Place::Storage,
             compress: false,
             verify: true,
@@ -368,7 +376,8 @@ impl State {
     pub fn offers(&self, screen: Screen) -> bool {
         match screen {
             Screen::Wlan => self.wlan.is_some(),
-            Screen::SkywardUpdate => self.wlan.is_some() && (self.recovery_partitions || self.raphael_retrofit),
+            Screen::PartitionLayout => self.raphael_layout.is_some(),
+            Screen::SkywardUpdate => self.wlan.is_some() && (self.recovery_partitions || self.raphael_retrofit || self.raphael_layout.is_some()),
             Screen::Systems => self.dual_boot,
             _ => true,
         }

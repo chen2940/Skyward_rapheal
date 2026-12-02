@@ -2411,6 +2411,10 @@ pub fn author_line(t: &Theme, f: &Fonts, text: &str) -> Sprite {
     hero_line(t, f, text, t.m.dp(AUTHOR_BELOW_DP))
 }
 
+pub fn contributor_line(t: &Theme, f: &Fonts, text: &str) -> Sprite {
+    hero_line(t, f, text, t.m.dp(2.0 * AUTHOR_BELOW_DP))
+}
+
 /// A line centred under the About wordmark in the version's type, `below`
 /// the version's place.
 fn hero_line(t: &Theme, f: &Fonts, text: &str, below: f32) -> Sprite {

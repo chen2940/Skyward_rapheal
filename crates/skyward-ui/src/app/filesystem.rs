@@ -17,6 +17,7 @@ pub struct FsRow {
     pub filesystem: Option<String>,
     /// Its size in bytes.
     pub size: u64,
+    pub inspect_only: bool,
     /// The filesystems the phone's own table lists for it, besides the one
     /// it holds, that the recovery can make.
     pub others: Vec<String>,
@@ -191,6 +192,7 @@ mod tests {
             mount_point: format!("/{name}"),
             filesystem: filesystem.map(str::to_string),
             size: 64 << 20,
+            inspect_only: false,
             others: others.iter().map(|o| o.to_string()).collect(),
         };
         vec![row("data", None, &[]), row("metadata", Some("f2fs"), &[]), row("cache", Some("ext4"), &["f2fs"])]

@@ -2,12 +2,30 @@
 set -euo pipefail
 
 dynamic=false
-if [[ ${1:-} == --dynamic ]]; then
+stock_reference=
+kernel_build=
+if [[ ${1:-} == --dual ]]; then
+    if (( $# < 3 )); then
+        echo 'Use --dual STOCK_RECOVERY_IMG HELIUM_BASE_IMG [NEW_OUTPUT_DIR]' >&2
+        exit 2
+    fi
+    dynamic=true
+    stock_reference=$(realpath -e -- "$2")
+    shift 2
+elif [[ ${1:-} == --dynamic ]]; then
     dynamic=true
     shift
 fi
+if [[ ${1:-} == --official-kernel ]]; then
+    if ! $dynamic || (( $# < 3 )); then
+        echo 'Use --dynamic --official-kernel KERNEL_BUILD_DIR RECOVERY_BASE_IMG' >&2
+        exit 2
+    fi
+    kernel_build=$(realpath -e -- "$2")
+    shift 2
+fi
 if (( $# < 1 || $# > 2 )); then
-    echo "Usage: bash $0 [--dynamic] RECOVERY_BASE_IMG [NEW_OUTPUT_DIR]" >&2
+    echo "Usage: bash $0 [--dynamic [--official-kernel KERNEL_BUILD_DIR] | --dual STOCK_RECOVERY_IMG] RECOVERY_BASE_IMG [NEW_OUTPUT_DIR]" >&2
     exit 2
 fi
 stock=$(realpath "$1")
@@ -26,6 +44,9 @@ if $dynamic; then
     upstream=$(python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["workspace"]["package"]["version"])' "$root/Cargo.toml")
     export SKYWARD_BUILD_VERSION="${upstream}.raphael.$revision"
     default_out="raphael-dynamic-$revision"
+    if [[ -n "$stock_reference" ]]; then
+        default_out="raphael-dual-$revision"
+    fi
     base_hash=4161f9f59b510d5dac34d1e21138e9f904aab0f9ad4b86664ff908ec8e84b8bf
 fi
 out=$(realpath -m "${2:-$root/target/$default_out}")
@@ -37,6 +58,9 @@ stock_boot="$(dirname -- "$stock")/boot.img"
 build_dir=$(realpath -m "${CARGO_TARGET_DIR:-$root/target}")
 export CARGO_TARGET_DIR="$build_dir"
 printf '%s  %s\n' "$base_hash" "$stock" | sha256sum -c -
+if [[ -n "$kernel_build" ]]; then
+    bash "$root/scripts/check-raphael-kernel-build.sh" "$kernel_build"
+fi
 
 cd -- "$root"
 font_dir="$build_dir/raphael-font"
@@ -74,6 +98,15 @@ clean_stage() {
 }
 trap clean_stage EXIT
 pack_options=()
+if [[ -n "$stock_reference" ]]; then
+    printf 'raphael_dual_layout = true\n' > "$stage/device.toml"
+    cat -- "$profile" >> "$stage/device.toml"
+    profile="$stage/device.toml"
+    pack_options+=(--raphael-stock-recovery "$stock_reference")
+fi
+if [[ -n "$kernel_build" ]]; then
+    pack_options+=(--raphael-kernel-artifacts "$kernel_build/artifacts")
+fi
 images=(recovery.img)
 if ! $dynamic; then
     python3 scripts/pack-raphael-boot.py "$stock_boot" resources/fonts/MiSansVF.ttf \
@@ -94,6 +127,9 @@ cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward
     --mono-license resources/fonts/KirkMono-OFL.txt --out "$stage/recovery.img"
 if $dynamic; then
     printf '%s\n' "$SKYWARD_BUILD_VERSION" > "$stage/VERSION"
+    if [[ -n "$stock_reference" ]]; then
+        rm -- "$stage/device.toml"
+    fi
 else
     rm -- "$stage/device.toml"
 fi

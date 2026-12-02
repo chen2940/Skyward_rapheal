@@ -58,6 +58,19 @@ mod tests {
     }
 
     #[test]
+    fn raphael_opens_unmounted_data_through_decryption_in_both_layouts() {
+        let (fonts, info) = (fonts(), info());
+        for retrofit in [false, true] {
+            let mut app = opened(Screen::Mount, &fonts, &info);
+            app.state.raphael_layout = Some(retrofit);
+            app.state.raphael_retrofit = retrofit;
+            app.set_mounts(Ok(vec![MountRow { base: "data".into(), point: "/data".into(), mounted: false, holders: vec![] }]));
+            assert!(!tap(&mut app, &fonts, &info, Action::MountToggle(0)).iter().any(|effect| matches!(effect, Effect::Mount(_))));
+            assert_eq!(app.screen(), Screen::Decrypt);
+        }
+    }
+
+    #[test]
     fn an_unreadable_partition_table_leaves_nothing_to_toggle() {
         let (f, i) = (fonts(), info());
         let mut app = opened(Screen::Mount, &f, &i);

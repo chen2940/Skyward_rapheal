@@ -64,6 +64,7 @@ cargo test --locked -p skyward-ui -p skyward-block -p skyward-crypto \
 - **r9 真机基线。** 在国行 MIUI 扩容机验证了旧 `/data` 解锁、`/sdcard` 只读和 MTP 自动启动。挂载页完成挂载、卸载和再次挂载。挂载页的 `system` 关闭时，Wi-Fi 已扫描、连接 5 GHz 并取得 IPv4，切换挂载后仍保持连接。镜像 SHA-256 为 `b5c610bcecf5a7fc8b260906c7888298aca4867d4755882a48320442d0f324f2`。
 - **r10 待验收。** 单槽位备份支持把解密后的 `Data` 和内部存储导出到 USB OTG。恢复只接收同机型单槽位的 Skyward 文件备份，校验归档后写入可写的 `userdata`。镜像已构建、通过 AVB 校验，Fastboot 报告刷写 `recovery` 成功。随后 `fastboot reboot recovery` 返回 Fastboot，`fastboot boot` 报告 `Load Error`。下一次先用音量上键和电源键进入 Recovery，读取版本和挂载表，再验证 USB OTG 导出和写回。镜像 SHA-256 为 `0f1249a14777eca34ca8f074d2d0572ea6a87c725573279fb752723f58c58385`。
 - **恢复顺序。** 先从只读旧数据导出到 USB OTG，并完成备份校验。系统镜像写入扩容后的 `system` 时会覆盖旧 ext4 的开头。目标系统初始化独立的 `userdata` 后，重新进入 Skyward 解密，从 USB OTG 还原 `Data` 和内部存储。Flyme 环境的挂载、解密、WLAN 及上述完整流程仍待真机验证。单槽位 boot/system/EFS 分区镜像当前用于备份。
+- **旧容量的动态刷机包。** 对带 `System/super_dummy.img` 旧容量模板及条件刷入脚本的包，扩容设备在安装前把现有 LP 表中的物理容量从 `3.5 / 1.5 GiB` 校正为 `6 / 5 GiB`。安装器仍按原包的操作列表分配逻辑分区。校正不改 GPT、现有逻辑区段、原 ZIP 或 Data；需要已有可读的动态分区表，不适用于静态布局转动态。
 
 可用下面的只读检查核实当前设备、`system` 容量和挂载状态。`sda31/size` 以 512 字节扇区计数，本次 6 GiB 布局应为 `12582912`。
 

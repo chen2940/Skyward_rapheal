@@ -5,7 +5,7 @@
 //! far they have come.
 
 use anyhow::{Context, Result};
-use skyward_install::upgrade;
+use skyward_install::upgrade::{self, Profile};
 use skyward_net::download::{self, Damaged, Failure, NoRoom, Progress, Refused, Sum};
 use skyward_net::github::{self, Build, Newest, RaphaelToken};
 use skyward_net::http::{self, Servers};
@@ -43,12 +43,12 @@ pub enum Task {
     /// Ask GitHub for Skyward's newest release and its zip for the phone
     /// `codename` names; where that fails, `probe` says whether the network
     /// is why.
-    CheckSkyward { probe: String, codename: String, retrofit: bool },
+    CheckSkyward { probe: String, codename: String, profile: Profile },
     /// Download `build` to `path`, check that its image is Skyward for the
     /// phone `codename` names, and write the image into the recovery
     /// partitions of the slot that starts next and of any other slot that
     /// holds Skyward.
-    UpdateSkyward { build: Build, codename: String, path: PathBuf, retrofit: bool },
+    UpdateSkyward { build: Build, codename: String, path: PathBuf, profile: Profile },
 }
 
 pub enum Event {
@@ -138,12 +138,12 @@ impl Worker {
                     let end = fetch(&servers, release.urls.clone(), &release.name, &stopping, &using, &tell, &open, &mut refused);
                     tell(Event::Ended(end));
                 }
-                Task::CheckSkyward { probe, codename, retrofit } => {
+                Task::CheckSkyward { probe, codename, profile } => {
                     let a = http::agent(servers.clone());
                     *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
-                    let (latest, asset_device) = if retrofit { (github::RAPHAEL_LATEST, "raphael-dynamic") } else { (github::LATEST, codename.as_str()) };
-                    let answer = raphael_token(retrofit).and_then(|token| match token {
-                        Some(token) => token.latest(&a, skyward_info::VERSION),
+                    let (latest, asset_device) = profile.release_device().map_or((github::LATEST, codename.as_str()), |device| (github::RAPHAEL_LATEST, device));
+                    let answer = raphael_token(profile).and_then(|token| match token {
+                        Some(token) => token.latest(&a, asset_device, skyward_info::VERSION),
                         None => github::ask_at(&a, latest, asset_device, skyward_info::VERSION),
                     }).map_err(|e| unanswered(&e, latest, &probe, &servers));
                     tell(Event::SkywardChecked(answer));
@@ -152,9 +152,9 @@ impl Worker {
                 // of the file itself, which it gives again once one has
                 // run out and is turned down; the release's link on
                 // github.com is tried after it.
-                Task::UpdateSkyward { build, codename, path, retrofit } => {
+                Task::UpdateSkyward { build, codename, path, profile } => {
                     let sum = Sum::Sha256(build.sha256.clone());
-                    let downloaded = match raphael_token(retrofit) {
+                    let downloaded = match raphael_token(profile) {
                         Err(e) => End::Failed(Failure::Other(format!("{e:#}"))),
                         Ok(Some(token)) => {
                             let open = |a: &_, url: &str, progress: &mut dyn FnMut(Progress)| {
@@ -194,7 +194,7 @@ impl Worker {
                         // Stopping asked for as the last of it came is
                         // stopping still: nothing is written.
                         End::Downloaded if stopping.load(Ordering::Relaxed) => End::Stopped,
-                        End::Downloaded => write(&path, &codename, retrofit, &tell),
+                        End::Downloaded => write(&path, &codename, profile, &tell),
                         other => other,
                     };
                     // The zip is held in memory, and is done with once
@@ -231,8 +231,8 @@ impl Worker {
     }
 }
 
-fn raphael_token(retrofit: bool) -> Result<Option<RaphaelToken>> {
-    if retrofit { RaphaelToken::read(Path::new(RAPHAEL_TOKEN_PATH)) } else { Ok(None) }
+fn raphael_token(profile: Profile) -> Result<Option<RaphaelToken>> {
+    if profile.release_device().is_some() { RaphaelToken::read(Path::new(RAPHAEL_TOKEN_PATH)) } else { Ok(None) }
 }
 
 /// Why `server` gave no answer: that the network joined wants a login
@@ -357,12 +357,12 @@ fn fetch(
 /// `codename` names, into the recovery partitions of the slot that starts
 /// next and of any other slot that holds Skyward, telling how far that has
 /// come.
-fn write(path: &Path, codename: &str, retrofit: bool, tell: &dyn Fn(Event)) -> End {
+fn write(path: &Path, codename: &str, profile: Profile, tell: &dyn Fn(Event)) -> End {
     let dir = Path::new(skyward_block::BY_NAME);
     let ready = || -> Result<(Vec<u8>, Vec<Slot>)> {
         let image = upgrade::unzip(path)?;
-        if retrofit {
-            upgrade::check_raphael_retrofit(&image)?;
+        if profile.release_device().is_some() {
+            upgrade::check_raphael(&image, profile)?;
             return Ok((image, Vec::new()));
         }
         upgrade::check(&image, codename)?;
@@ -380,12 +380,12 @@ fn write(path: &Path, codename: &str, retrofit: bool, tell: &dyn Fn(Event)) -> E
             told = Some(Instant::now());
         }
     };
-    let written = if retrofit {
-        upgrade::write_raphael_retrofit(dir, &image, &mut progress)
+    let written = if profile.release_device().is_some() {
+        upgrade::write_raphael(dir, &image, &mut progress)
     } else {
         upgrade::write(dir, &image, &slots, &mut progress)
     };
-    let _ = skyward_sys::kmsg(&format!("Skyward's build written (retrofit={retrofit}, slots={slots:?}): {written:?}"));
+    let _ = skyward_sys::kmsg(&format!("Skyward's build written (profile={profile:?}, slots={slots:?}): {written:?}"));
     match written {
         Ok(()) => End::Updated(slots),
         // The first part written is told at once, so nothing told is

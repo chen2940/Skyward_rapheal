@@ -98,6 +98,7 @@ pub enum Screen {
     /// or which is a file chosen in a place, and how it went.
     Installing,
     About,
+    PartitionLayout,
     Specs,
     /// How long the screen stays on with nothing touched.
     ScreenOff,
@@ -195,6 +196,7 @@ pub enum Screen {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Confirm {
     Reboot,
+    SwitchLayout,
     Wipe,
     Flash,
     Backup,
@@ -243,6 +245,7 @@ pub enum Action {
     Theme { dark: bool },
     Toggle(Switch),
     RebootTarget(usize),
+    LayoutTarget(bool),
     /// Choose or leave out what the wipe page erases.
     WipeItem(Wipe),
     /// A slider's track: touching or dragging it sets the slider's level.
@@ -420,6 +423,7 @@ pub enum Shot {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     Reboot(Target),
+    SwitchLayout(bool),
     /// A short tap of the vibration motor.
     Haptic,
     /// The motor's two quick ticks as the power key turns the screen off,

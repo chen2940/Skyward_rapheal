@@ -2,7 +2,7 @@ use crate::app::{
     Action, BackupAt, BackupEnd, BackupJob, Check, ClashChoice, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind,
     FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, Keys, Pick, Place, Region, Rows,
     Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target, UsbDrive, UsbLink, Wipe,
-    ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, starting,
+    ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, SYSTEM_PART, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, starting,
 };
 use crate::canvas::Canvas;
 use crate::color::Rgba;
@@ -71,6 +71,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::Choose(place) => choose(cx, place),
         Screen::Installing => installing(cx),
         Screen::About => about(cx),
+        Screen::PartitionLayout => partition_layout(cx),
         Screen::Specs => specs(cx),
         Screen::ScreenOff => screen_off(cx),
         Screen::Search => search(cx),
@@ -116,12 +117,16 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
 /// page's as `s` says what it is to do.
 pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
     use texts::confirm;
+    if which == Confirm::SwitchLayout {
+        return (s.lang.among("滑动切换并格式化", "滑動切換並格式化", "Swipe to switch and format"), true);
+    }
     let (label, danger) = match which {
         Confirm::Filesystem => match s.fs_action {
             FsAction::Repair => (confirm::REPAIR, true),
             FsAction::Remake(_) => (confirm::CHANGE, true),
         },
         Confirm::Reboot => (confirm::REBOOT, false),
+        Confirm::SwitchLayout => unreachable!(),
         Confirm::Wipe => (confirm::WIPE, true),
         Confirm::Flash => (confirm::FLASH, true),
         Confirm::Backup => (confirm::BACK_UP, false),
@@ -462,15 +467,7 @@ pub fn mount(cx: &Ctx) -> Frame {
                 Some(failure) => widgets::footnote(&mut c, t, f, list.bottom, &fmt::mount_failure(l, failure)),
                 None => list.bottom,
             };
-            let about = match (s.raphael_retrofit, cx.info.slot.map(|s| s.letter())) {
-                (true, _) => match l {
-                    Lang::Hans => "逻辑分区以只读方式挂载。可在此打开 Data 解密页面。",
-                    Lang::Hant => "邏輯分割區以唯讀方式掛載。可在此開啟 Data 解密頁面。",
-                    _ => "Logical partitions mount read-only. Open Data here to decrypt it.",
-                }.into(),
-                (false, Some(slot)) => texts::mount::shows_slot(l, slot),
-                (false, None) => l.pick(texts::mount::SHOWS).into(),
-            };
+            let about = mount_description(s, cx.info.slot.map(|slot| slot.letter()));
             widgets::footnote(&mut c, t, f, y, &about)
         }
     };
@@ -478,8 +475,28 @@ pub fn mount(cx: &Ctx) -> Frame {
     Frame::new(t, fit(c, t, bottom), out, l.pick(texts::page::MOUNT), top)
 }
 
+fn mount_description(state: &State, slot: Option<&str>) -> String {
+    let lang = state.lang;
+    if state.raphael_retrofit {
+        return lang.among(
+            "逻辑分区以只读方式挂载。可在此打开 Data 解密页面。",
+            "邏輯分割區以唯讀方式掛載。可在此開啟 Data 解密頁面。",
+            "Logical partitions mount read-only. Open Data here to decrypt it.",
+        ).into();
+    }
+    if state.raphael_layout == Some(false) {
+        return lang.among(
+            "标准分区模式：这里显示物理分区。可在此打开 Data 解密页面。",
+            "標準分割區模式：這裡顯示實體分割區。可在此開啟 Data 解密頁面。",
+            "Standard layout: these are physical partitions. Open Data here to decrypt it.",
+        ).into();
+    }
+    slot.map_or_else(|| lang.pick(texts::mount::SHOWS).into(), |slot| texts::mount::shows_slot(lang, slot))
+}
+
 /// Who made the recovery, as the About page names them under its version.
 const AUTHOR: &str = "© 2026 Kirk Lin";
+const RAPHAEL_CONTRIBUTOR: &str = "By chen2940 coolApk@a呀2940";
 
 /// About this device, modelled on the stock「我的设备」: the wordmark, the
 /// version and its author over a moving colour field, and the summary,
@@ -498,6 +515,7 @@ pub fn about(cx: &Ctx) -> Frame {
         wordmark: widgets::wordmark(t, f, "Skyward", m.dp(233.7), m.dp(37.8)),
         version: widgets::version_line(t, f, VERSION),
         author: widgets::author_line(t, f, AUTHOR),
+        contributor: (cx.info.codename == "raphael").then(|| widgets::contributor_line(t, f, RAPHAEL_CONTRIBUTOR)),
         runs: canvas.runs(),
     };
     Frame { header: false, hero: Some(art), ..Frame::new(t, canvas, out, cx.state.lang.pick(texts::page::ABOUT), summary_top) }
@@ -528,8 +546,18 @@ fn about_cards(cx: &Ctx, c: &mut Canvas) -> (Vec<Hit>, f32, f32) {
     if let Some(r) = &i.android {
         facts.push(Fact { title: l.pick(texts::specs::ANDROID_VERSION), value: r.clone(), link: false });
     }
+    if let Some(retrofit) = cx.state.raphael_layout {
+        facts.push(Fact {
+            title: l.among("分区类型", "分割區類型", "Partition layout"),
+            value: if retrofit { l.among("动态", "動態", "Dynamic") } else { l.among("标准", "標準", "Standard") }.into(),
+            link: true,
+        });
+    }
     let summary = widgets::facts(c, t, f, m.dp(490.7), &facts, &tone);
     out.push(Hit { rect: summary.rows[1], action: Action::Open(Screen::Specs) });
+    if cx.state.raphael_layout.is_some() {
+        out.push(Hit { rect: summary.rows[facts.len() - 1], action: Action::Open(Screen::PartitionLayout) });
+    }
 
     let processor = soc(l, i).map_or_else(|| fmt::cpu(l, &i.cpu), str::to_string);
     let mut specs = vec![(l.pick(texts::specs::PROCESSOR), processor), (l.pick(texts::specs::RAM), fmt::ram(i.ram_kib))];
@@ -795,6 +823,34 @@ pub fn reboot(cx: &Ctx) -> Frame {
     Frame::new(t, c, out, l.pick(texts::page::REBOOT), top)
 }
 
+fn partition_layout(cx: &Ctx) -> Frame {
+    let (theme, fonts, state, lang) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut canvas = long_page(cx);
+    let top = theme.m.content_top;
+    let title = lang.among("分区类型", "分割區類型", "Partition layout");
+    let mut bottom = widgets::section_first(&mut canvas, theme, fonts, top, lang.among("切换到", "切換到", "Switch to"));
+    let rows = [false, true].map(|target| {
+        let name = if target { lang.among("动态分区", "動態分割區", "Dynamic partitions") } else { lang.among("标准分区", "標準分割區", "Standard partitions") };
+        let row = Row::new(name).trail(Trail::Check(state.layout_target.or(state.raphael_layout) == Some(target)));
+        if state.raphael_layout == Some(target) { row.subtitle(lang.among("当前类型", "目前類型", "Current layout")) } else { row }
+    });
+    let choices = widgets::list(&mut canvas, theme, fonts, bottom, &rows);
+    let mut actions = hits(&choices.rows, &[Action::LayoutTarget(false), Action::LayoutTarget(true)]);
+    bottom = choices.bottom;
+    if state.layout_target.is_some() {
+        bottom = widgets::paragraph(&mut canvas, theme, fonts, bottom + theme.m.card_gap, lang.among(
+            "切换会格式化 Data（含内部存储）并移除当前系统。请先把文件备份到电脑或 OTG。切换后会重启到 Recovery，请刷入对应类型的 ROM。",
+            "切換會格式化 Data（含內部儲存空間）並移除目前系統。請先將檔案備份到電腦或 OTG。切換後會重新啟動到 Recovery，請刷入對應類型的 ROM。",
+            "Switching formats Data, including internal storage, and removes the installed system. Back up to a computer or OTG first. Recovery will restart so you can install a matching ROM.",
+        ));
+        let (label, danger) = confirm_label(Confirm::SwitchLayout, state);
+        let track = widgets::confirm(&mut canvas, theme, fonts, bottom + theme.m.dp(28.0), label, danger, state.confirm);
+        actions.push(Hit { rect: track, action: Action::Confirm(Confirm::SwitchLayout) });
+        bottom = track.y + track.h;
+    }
+    Frame::new(theme, fit(canvas, theme, bottom), actions, title, top)
+}
+
 /// Installing, opened from the home page: the system on the phone now, and
 /// where a package can come from.
 pub fn install(cx: &Ctx) -> Frame {
@@ -848,12 +904,7 @@ pub fn install(cx: &Ctx) -> Frame {
     let from_usb = Action::Open(Screen::Choose(Place::UsbDrive));
     let mut out = hits(&methods.rows[methods.rows.len() - 3..], &[from_storage, from_usb, Action::Sideload]);
     // A phone that can hold a second system installs one from here too.
-    let what = l.pick(match (cx.state.raphael_retrofit, cx.state.dual_boot) {
-        (true, _) => texts::install::WHAT_RAPHAEL_RETROFIT,
-        (false, true) => texts::install::WHAT_WITH_SECOND_SYSTEM,
-        (false, false) => texts::install::WHAT,
-    });
-    let y = widgets::footnote(&mut c, t, f, methods.bottom, what);
+    let y = widgets::footnote(&mut c, t, f, methods.bottom, install_description(cx.state));
     let y = widgets::section(&mut c, t, f, y, l.pick(texts::common::OPTIONS));
     let check = Row::new(l.pick(texts::install::VERIFY_SIGNATURES)).trail(Trail::Switch(cx.state.check_signature));
     let signature = widgets::list(&mut c, t, f, y, &[check]);
@@ -880,6 +931,21 @@ fn install_title(l: Lang, source: Source) -> &'static str {
         Source::Asked { security: false } => title::SYSTEM_UPDATE,
         Source::Asked { security: true } => title::SECURITY_UPDATE,
         Source::Rescue => title::RESCUE,
+    })
+}
+
+fn install_description(state: &State) -> &'static str {
+    if state.raphael_layout == Some(false) {
+        return state.lang.among(
+            "当前为标准分区。请安装适合本机分区容量的标准全量 ROM；支持 boot、recovery、dtbo 和 vbmeta 镜像。动态 ROM 需先手动切换分区类型，安装不会自动切换。",
+            "目前為標準分割區。請安裝符合本機分割區容量的標準完整 ROM；支援 boot、recovery、dtbo 和 vbmeta 映像檔。動態 ROM 須先手動切換分割區類型，安裝不會自動切換。",
+            "Standard partitions are active. Install a full standard ROM that fits this device. Boot, recovery, dtbo and vbmeta images are supported. Switch the partition layout manually before installing a dynamic ROM.",
+        );
+    }
+    state.lang.pick(match (state.raphael_retrofit, state.dual_boot) {
+        (true, _) => texts::install::WHAT_RAPHAEL_RETROFIT,
+        (false, true) => texts::install::WHAT_WITH_SECOND_SYSTEM,
+        (false, false) => texts::install::WHAT,
     })
 }
 
@@ -1228,7 +1294,11 @@ pub fn installing(cx: &Ctx) -> Frame {
             let (label, danger) = confirm_label(Confirm::RunScript, cx.state);
             let track = widgets::confirm(&mut c, t, f, y + t.m.dp(28.0), label, danger, s.confirm);
             out.push(Hit { rect: track, action: Action::Confirm(Confirm::RunScript) });
-            widgets::footnote(&mut c, t, f, track.y + track.h, l.pick(texts::installing::CANCEL_RUNS_NOTHING))
+            let y = widgets::footnote(&mut c, t, f, track.y + track.h, l.pick(texts::installing::CANCEL_RUNS_NOTHING));
+            let destination = s.install_log_destination().map_or_else(|| l.pick(texts::logs::TEMPORARY), |place| place_name(l, place));
+            let export = widgets::list(&mut c, t, f, y + t.m.card_gap, &[Row::new(l.pick(texts::logs::EXPORT)).subtitle(destination)]);
+            out.extend(hits(&export.rows, &[Action::ExportLogs]));
+            export.bottom
         }
         Install::Scripting { stage, .. } => {
             let (detail, done) = script_stage(l, stage.as_ref(), &s.script_output);
@@ -1536,7 +1606,9 @@ pub fn backup(cx: &Ctx) -> Frame {
     let mut out = Vec::new();
     let top = t.m.content_top;
     let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::backup::CONTENTS));
-    let system = if s.stock_backup { "system, vendor" } else { fmt::snapshot_backup_note(l, &i.snapshot).unwrap_or(l.pick(texts::backup::SYSTEM_HOLDS)) };
+    let system = if !s.system_backup_available {
+        l.among("安装 ROM 后可备份系统分区", "安裝 ROM 後可備份系統分割區", "Available after installing a ROM")
+    } else if s.stock_backup { "system, vendor" } else { fmt::snapshot_backup_note(l, &i.snapshot).unwrap_or(l.pick(texts::backup::SYSTEM_HOLDS)) };
     let (data, media) = match s.data == Data::Open {
         true => (texts::backup::DATA_HOLDS, texts::backup::MEDIA_HOLDS),
         false => (texts::backup::DATA_HOLDS_LOCKED, texts::backup::MEDIA_HOLDS_LOCKED),
@@ -1547,7 +1619,8 @@ pub fn backup(cx: &Ctx) -> Frame {
     let shown: &[usize] = if s.stock_backup && s.data != Data::Open { &[0, 1, 4] } else { &[0, 1, 2, 3, 4] };
     let rows: Vec<Row> = shown.iter().map(|&k| Row::new(l.pick(BACKUP_PARTS[k])).subtitle(subs[k]).trail(Trail::Check(s.backup[k]))).collect();
     let parts = widgets::list(&mut c, t, f, y, &rows);
-    out.extend(parts.rows.iter().zip(shown).map(|(&rect, &k)| Hit { rect, action: Action::BackupPart(k) }));
+    out.extend(parts.rows.iter().zip(shown).filter(|&(_, &part)| part != SYSTEM_PART || s.system_backup_available)
+        .map(|(&rect, &part)| Hit { rect, action: Action::BackupPart(part) }));
     let y = widgets::section(&mut c, t, f, parts.bottom, l.pick(texts::backup::SAVE_TO));
     let storage = match (s.data.storage_open(), i.storage.free.map(fmt::gb)) {
         (true, Some(free)) => texts::backup::free(l, free),
@@ -1561,7 +1634,7 @@ pub fn backup(cx: &Ctx) -> Frame {
         None => texts::usb_drive::WANTED,
     });
     let usb_row = Row::new(place_name(l, Place::UsbDrive)).subtitle(usb).trail(Trail::Check(s.backup_to == Place::UsbDrive));
-    let places = if s.stock_backup && !s.raphael_retrofit {
+    let places = if s.stock_backup && !s.only_a_internal_backup {
         widgets::list(&mut c, t, f, y, &[usb_row])
     } else {
         let storage_row = Row::new(place_name(l, Place::Storage)).subtitle(&storage).trail(Trail::Check(s.backup_to == Place::Storage));
@@ -1580,7 +1653,7 @@ pub fn backup(cx: &Ctx) -> Frame {
         out.push(Hit { rect: options.rows[1], action: Action::Toggle(Switch::Verify) });
     }
     let mut y = widgets::footnote(&mut c, t, f, options.bottom, l.pick(texts::backup::NOTE));
-    if s.raphael_retrofit {
+    if s.only_a_internal_backup {
         y = widgets::footnote(&mut c, t, f, y, l.among(
             "格式化 Data 或清除内部存储会删除保存在内部存储的备份。",
             "格式化 Data 或清除內部儲存空間會刪除保存在內部儲存空間的備份。",
@@ -1655,14 +1728,24 @@ pub fn restore_backup(cx: &Ctx) -> Frame {
             if let Some(slot) = held.slot {
                 facts.push((l.pick(texts::slot::TITLE), slot.letter().to_string()));
             }
+            if let Some(dynamic) = held.raphael_layout {
+                facts.push((l.among("分区类型", "分割區類型", "Partition layout"), if dynamic {
+                    l.among("动态", "動態", "Dynamic")
+                } else { l.among("标准", "標準", "Standard") }.into()));
+            }
             let y = widgets::info_card(&mut c, t, f, top, &facts);
             if held.device != i.codename {
                 widgets::footnote(&mut c, t, f, y, &texts::backup::refused::other_phone(l, &held.device))
-            } else if !entry.restorable_parts(s.stock_backup, s.raphael_retrofit).contains(&true) {
-                widgets::footnote(&mut c, t, f, y, l.pick(texts::restore::STOCK_NOTE))
+            } else if !entry.restorable_parts(s).contains(&true) {
+                let reason = if s.only_a_internal_backup {
+                    l.among("分区镜像恢复需要同布局的新备份；旧版备份仅支持恢复文件。",
+                        "分割區映像還原需要相同配置的新備份；舊版備份僅支援還原檔案。",
+                        "Partition images require a new backup made on the same layout. Legacy backups can restore files only.")
+                } else { l.pick(texts::restore::STOCK_NOTE) };
+                widgets::footnote(&mut c, t, f, y, reason)
             } else {
                 let y = widgets::section(&mut c, t, f, y, l.pick(texts::restore::CONTENTS));
-                let allowed = entry.restorable_parts(s.stock_backup, s.raphael_retrofit);
+                let allowed = entry.restorable_parts(s);
                 let kept: Vec<usize> = (0..BACKUP_PARTS.len()).filter(|&k| allowed[k]).collect();
                 let rows: Vec<Row> = kept.iter().map(|&k| Row::new(l.pick(BACKUP_PARTS[k])).trail(Trail::Check(chosen[k]))).collect();
                 let list = widgets::list(&mut c, t, f, y, &rows);
@@ -2068,6 +2151,13 @@ pub fn filesystem(cx: &Ctx) -> Frame {
         (l.pick(texts::common::SIZE), fmt::bytes(row.size)),
     ];
     let y = widgets::info_card(&mut c, t, f, top, &facts);
+    if row.inspect_only {
+        let note = l.among("此物理分区仅供查看，不在此页修复或格式化。",
+            "此實體分割區僅供檢視，不在此頁修復或格式化。",
+            "This physical partition can be inspected, but not repaired or formatted here.");
+        let y = widgets::footnote(&mut c, t, f, y, note);
+        return Frame::new(t, fit(c, t, y), out, l.pick(texts::page::FILESYSTEMS), top);
+    }
     let y = widgets::section(&mut c, t, f, y, l.pick(texts::common::ACTIONS));
     let chosen = |action: &FsAction| s.fs_action == *action;
     let remakes: Vec<String> = row.others.iter().map(|fs| texts::filesystems::change_to(l, fs)).collect();
@@ -2394,7 +2484,7 @@ pub fn skyward_update(cx: &Ctx) -> Frame {
     let y = widgets::info_card(&mut c, t, f, y, &[(l.pick(texts::update::CURRENT_VERSION), VERSION.to_string())]);
     let y = widgets::section(&mut c, t, f, y, l.pick(texts::update::ONLINE));
     let y = skyward_online(&mut c, cx, y, &mut out);
-    let destination = if cx.state.raphael_retrofit {
+    let destination = if cx.state.raphael_retrofit || cx.state.raphael_layout.is_some() {
         match l {
             Lang::Hans => "更新将写入本机的 Recovery 分区。",
             Lang::Hant => "更新將寫入本機的 Recovery 分割區。",
@@ -3525,6 +3615,32 @@ pub fn unhandled(cx: &Ctx) -> Frame {
 mod tests {
     use super::*;
     use crate::app::BackupRefusal;
+
+    #[test]
+    fn the_mount_note_does_not_tell_standard_raphael_it_has_super() {
+        let mut state = State { lang: Lang::En, raphael_layout: Some(false), ..State::default() };
+        let standard = mount_description(&state, None);
+        assert!(standard.contains("physical partitions"));
+        assert!(!standard.contains("super"));
+        state.raphael_layout = Some(true);
+        state.raphael_retrofit = true;
+        assert!(mount_description(&state, None).contains("Logical partitions"));
+    }
+
+    #[test]
+    fn the_install_note_matches_raphael_layout_without_advertising_another_slot() {
+        let mut state = State { lang: Lang::En, raphael_layout: Some(false), ..State::default() };
+        let standard = install_description(&state);
+        assert!(standard.contains("full standard ROM"));
+        assert!(standard.contains("manually"));
+        assert!(!standard.contains("slot"));
+        state.raphael_layout = Some(true);
+        state.raphael_retrofit = true;
+        assert_eq!(install_description(&state), Lang::En.pick(texts::install::WHAT_RAPHAEL_RETROFIT));
+        state.raphael_layout = None;
+        state.raphael_retrofit = false;
+        assert_eq!(install_description(&state), Lang::En.pick(texts::install::WHAT));
+    }
 
     fn job(restore: bool, checks: bool) -> BackupJob {
         let plan = vec![("boot".into(), 200), ("system".into(), 800)];

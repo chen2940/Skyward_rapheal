@@ -49,7 +49,21 @@ pub fn ext4_size(device: &Path, offset: u64) -> Result<Option<u64>> {
     ext4_size_from_superblock(&sb)
 }
 
-fn ext4_size_from_superblock(sb: &[u8; 1024]) -> Result<Option<u64>> {
+pub fn ext4_has_file_encryption(device: &Path) -> Result<bool> {
+    let mut file = File::open(device).with_context(|| format!("open {}", device.display()))?;
+    file.seek(SeekFrom::Start(1024))?;
+    let mut superblock = [0; 1024];
+    file.read_exact(&mut superblock)?;
+    ext4_file_encryption(&superblock)
+}
+
+fn ext4_file_encryption(superblock: &[u8; 1024]) -> Result<bool> {
+    ensure!(ext4_size_from_superblock(superblock)?.is_some(), "no valid ext4 superblock");
+    let features = u32::from_le_bytes(superblock[0x60..0x64].try_into()?);
+    Ok(features & 0x10000 != 0)
+}
+
+pub fn ext4_size_from_superblock(sb: &[u8; 1024]) -> Result<Option<u64>> {
     if sb[0x38..0x3a] != [0x53, 0xef] {
         return Ok(None);
     }
@@ -77,6 +91,17 @@ fn named(said: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ext4_encryption_probe_requires_a_valid_superblock() {
+        let mut superblock = [0; 1024];
+        assert!(ext4_file_encryption(&superblock).is_err());
+        superblock[0x38..0x3a].copy_from_slice(&[0x53, 0xef]);
+        superblock[4] = 17;
+        assert!(!ext4_file_encryption(&superblock).unwrap());
+        superblock[0x62] = 1;
+        assert!(ext4_file_encryption(&superblock).unwrap());
+    }
 
     #[test]
     fn ext4_size_distinguishes_missing_and_invalid_superblocks_and_reads_64_bit_sizes() {

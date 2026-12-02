@@ -6,6 +6,15 @@ use std::path::{Path, PathBuf};
 
 /// Where the phone's own partitions keep the table.
 pub const FILES: [&str; 2] = ["/vendor/etc/fstab.qcom", "/odm/etc/fstab.qcom"];
+static RAPHAEL_WAITING: std::sync::OnceLock<Vec<Entry>> = std::sync::OnceLock::new();
+
+pub fn set_raphael_waiting_fstab(entries: Vec<Entry>) -> Result<()> {
+    RAPHAEL_WAITING.set(entries).map_err(|_| anyhow::anyhow!("the pending Raphael fstab was already set"))
+}
+
+pub fn raphael_waiting_for_rom() -> bool {
+    RAPHAEL_WAITING.get().is_some()
+}
 
 /// One filesystem the phone knows about.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -53,6 +62,13 @@ pub fn entries(text: &str) -> Vec<Entry> {
 
 /// Every entry of the phone's own table, read from wherever the table is.
 fn table() -> Result<Vec<Entry>> {
+    if let Some(entries) = RAPHAEL_WAITING.get() {
+        return Ok(entries.clone());
+    }
+    installed_table()
+}
+
+fn installed_table() -> Result<Vec<Entry>> {
     let mut out = Vec::new();
     for file in FILES {
         let text = match std::fs::read_to_string(file) {
@@ -74,6 +90,10 @@ pub fn read(mount_point: &str) -> Result<Vec<Entry>> {
 /// entry naming it, by whichever path the table reaches it.
 pub fn partition(name: &str) -> Result<Option<Entry>> {
     Ok(table()?.into_iter().find(|e| names(e, name)))
+}
+
+pub fn installed_partition(name: &str) -> Result<Option<Entry>> {
+    Ok(installed_table()?.into_iter().find(|entry| names(entry, name)))
 }
 
 /// Whether an entry is of the partition `name`.

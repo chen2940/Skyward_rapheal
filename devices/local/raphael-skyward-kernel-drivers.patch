@@ -1,0 +1,62 @@
+diff --git a/drivers/staging/Kconfig b/drivers/staging/Kconfig
+--- a/drivers/staging/Kconfig
++++ b/drivers/staging/Kconfig
+@@ -27,5 +27,6 @@
+ source "drivers/staging/irda/net/Kconfig"
+ 
+ source "drivers/staging/wlan-ng/Kconfig"
++source "drivers/staging/qcacld-3.0/Kconfig"
+ 
+ source "drivers/staging/comedi/Kconfig"
+diff --git a/drivers/staging/Makefile b/drivers/staging/Makefile
+--- a/drivers/staging/Makefile
++++ b/drivers/staging/Makefile
+@@ -7,3 +7,4 @@
+ obj-$(CONFIG_IRDA)		+= irda/drivers/
+ obj-$(CONFIG_PRISM2_USB)	+= wlan-ng/
++obj-$(CONFIG_QCA_CLD_WLAN)	+= qcacld-3.0/
+ obj-$(CONFIG_COMEDI)		+= comedi/
+diff --git a/fs/Kconfig b/fs/Kconfig
+--- a/fs/Kconfig
++++ b/fs/Kconfig
+@@ -104,5 +104,6 @@
+ source "fs/autofs4/Kconfig"
+ source "fs/fuse/Kconfig"
+ source "fs/overlayfs/Kconfig"
++source "fs/erofs/Kconfig"
+ 
+ menu "Caches"
+@@ -124,7 +125,8 @@
+ if BLOCK
+-menu "DOS/FAT/NT Filesystems"
++menu "DOS/FAT/exFAT/NT Filesystems"
+ 
+ source "fs/fat/Kconfig"
++source "fs/exfat/Kconfig"
+ source "fs/ntfs/Kconfig"
+ 
+ endmenu
+diff --git a/fs/Makefile b/fs/Makefile
+--- a/fs/Makefile
++++ b/fs/Makefile
+@@ -80,3 +80,4 @@
+ obj-$(CONFIG_MINIX_FS)		+= minix/
+ obj-$(CONFIG_FAT_FS)		+= fat/
++obj-$(CONFIG_EXFAT_FS)		+= exfat/
+ obj-$(CONFIG_BFS_FS)		+= bfs/
+@@ -109,3 +110,4 @@
+ obj-$(CONFIG_FUSE_FS)		+= fuse/
+ obj-$(CONFIG_OVERLAY_FS)	+= overlayfs/
++obj-$(CONFIG_EROFS_FS)		+= erofs/
+ obj-$(CONFIG_ORANGEFS_FS)       += orangefs/
+diff --git a/fs/exfat/Kconfig b/fs/exfat/Kconfig
+--- a/fs/exfat/Kconfig
++++ b/fs/exfat/Kconfig
+@@ -4,7 +4,6 @@ config EXFAT_FS
+ 	tristate "exFAT filesystem support"
+ 	select BUFFER_HEAD
+ 	select NLS
+-	select LEGACY_DIRECT_IO
+ 	help
+ 	  This allows you to mount devices formatted with the exFAT file system.
+ 	  exFAT is typically used on SD-Cards or USB sticks.

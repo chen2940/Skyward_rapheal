@@ -66,6 +66,25 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn raphael_layout_switch_needs_an_explicit_choice_and_full_swipe() {
+        let (fonts, info) = (fonts(), info());
+        for current in [false, true] {
+            let mut app = App::new(Screen::About, W, H, PPD);
+            assert!(!app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::Open(Screen::PartitionLayout)));
+            app.state.raphael_layout = Some(current);
+            app.refresh();
+            tap(&mut app, &fonts, &info, Action::Open(Screen::PartitionLayout));
+            assert_eq!(app.screen(), Screen::PartitionLayout);
+            assert!(!app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::Confirm(Confirm::SwitchLayout)));
+            assert!(tap(&mut app, &fonts, &info, Action::LayoutTarget(current)).is_empty());
+            assert!(app.confirmed(Confirm::SwitchLayout, 0).is_empty());
+            assert!(tap(&mut app, &fonts, &info, Action::LayoutTarget(!current)).is_empty());
+            assert_eq!(swipe(&mut app, &fonts, &info, Confirm::SwitchLayout), vec![Effect::SwitchLayout(!current)]);
+            assert!(app.confirmed(Confirm::SwitchLayout, 0).is_empty());
+        }
+    }
+
     use super::*;
     use crate::app::testing::*;
 

@@ -14,6 +14,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use zip::read::{ArchiveOffset, Config};
 use zip::{CompressionMethod, ZipArchive};
 
+#[cfg(any(target_os = "android", test))]
+mod raphael;
+#[cfg(any(target_os = "android", test))]
+pub(crate) use raphael::RetrofitScript;
+#[cfg(target_os = "android")]
+pub(crate) use raphael::check_static;
+
 const PAYLOAD: &str = "payload.bin";
 const PROPERTIES: &str = "payload_properties.txt";
 const METADATA: &str = "META-INF/com/android/metadata";
@@ -25,42 +32,9 @@ const UPDATER_SCRIPT: &str = "META-INF/com/google/android/updater-script";
 const MAX_UPDATER_SCRIPT: u64 = 1 << 20;
 
 #[cfg(any(target_os = "android", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RetrofitScript {
-    Ordinary,
-    Magisk,
-}
-
-/// A stock block OTA would address the physical backing devices as if
-/// they each held a filesystem. Keep those packages away from retrofit.
-#[cfg(any(target_os = "android", test))]
-pub(crate) fn check_retrofit_script<R: Read + Seek>(file: R) -> Result<RetrofitScript> {
+pub(crate) fn retrofit_script<R: Read + Seek>(file: R) -> Result<RetrofitScript> {
     let mut zip = open_zip(file).context("read the installer ZIP directory")?;
-    let mut bytes = Vec::new();
-    if let Some(index) = zip.index_for_name(UPDATER_SCRIPT) {
-        let mut entry = zip.by_index(index).context("open updater-script")?;
-        anyhow::ensure!(entry.size() <= MAX_UPDATER_SCRIPT, "updater-script is too large to check");
-        (&mut entry).take(MAX_UPDATER_SCRIPT + 1).read_to_end(&mut bytes).context("read updater-script")?;
-        anyhow::ensure!(bytes.len() as u64 <= MAX_UPDATER_SCRIPT, "updater-script is too large to check");
-    }
-    let script = String::from_utf8_lossy(&bytes);
-    let dynamic = script.contains("update_dynamic_partitions(")
-        && script.contains("map_partition(")
-        && script.lines().any(|line| !line.trim_start().starts_with('#') && line.contains("dynamic_partitions_op_list"))
-        && ["image/dynamic_partitions_op_list", "dynamic_partitions_op_list"].iter().any(|name| zip.index_for_name(name).is_some());
-    let mut block_ota = script.contains("block_image_update(") || script.contains("block_image_verify(");
-    // A shell update-binary may carry a static system image without an updater-script.
-    for name in zip.file_names() {
-        let name = name.context("decode an installer ZIP entry name")?;
-        let basename = name.rsplit('/').next().unwrap_or_default();
-        block_ota |= matches!(basename, "system.transfer.list" | "system.img");
-    }
-    anyhow::ensure!(!block_ota || dynamic, "This block OTA is not for the Raphael dynamic partition layout");
-    let magisk = !dynamic && script.lines().next().is_some_and(|line| line.trim() == "#MAGISK")
-        && (zip.index_for_name("module.prop").is_some()
-            || (zip.index_for_name("assets/boot_patch.sh").is_some()
-                && zip.index_for_name("assets/util_functions.sh").is_some()));
-    Ok(if magisk { RetrofitScript::Magisk } else { RetrofitScript::Ordinary })
+    raphael::identify(&mut zip)
 }
 
 /// What a zip starts with.
@@ -168,7 +142,11 @@ impl Metadata {
 
 /// Tell what `file` holds from its first bytes and, for a zip, its
 /// directory.
-pub fn identify<R: Read + Seek>(mut file: R) -> Result<Package> {
+pub fn identify<R: Read + Seek>(file: R) -> Result<Package> {
+    identify_for(file, false)
+}
+
+pub(crate) fn identify_for<R: Read + Seek>(mut file: R, retrofit: bool) -> Result<Package> {
     let mut head = Vec::with_capacity(ZIP_MAGIC.len());
     (&mut file).take(ZIP_MAGIC.len() as u64).read_to_end(&mut head).context("read the package's first bytes")?;
     if head != ZIP_MAGIC {
@@ -177,6 +155,15 @@ pub fn identify<R: Read + Seek>(mut file: R) -> Result<Package> {
     }
     file.seek(SeekFrom::Start(0)).context("rewind the package")?;
     let mut zip = open_zip(file).context("read the zip directory")?;
+    if retrofit {
+        return if zip.index_for_name(UPDATE_BINARY).is_some() {
+            let entry = zip.by_name(UPDATE_BINARY).context("open the install script")?;
+            anyhow::ensure!(entry.is_file() && !entry.is_symlink() && entry.size() > 0, "invalid {UPDATE_BINARY}");
+            Ok(Package::Script)
+        } else {
+            Ok(Package::Unknown)
+        };
+    }
     if zip.index_for_name(PAYLOAD).is_some() {
         return update(&mut zip).map(Package::Update);
     }
@@ -385,7 +372,7 @@ METADATA_SIZE=1024
     }
 
     #[test]
-    fn retrofit_distinguishes_stock_block_otas_from_dynamic_and_shell_zips() {
+    fn retrofit_accepts_script_zips_by_their_meta_inf_entry() {
         let stored = CompressionMethod::Stored;
         let binary = (UPDATE_BINARY, &b"#!/sbin/sh"[..], stored);
         let stock = (UPDATER_SCRIPT, &b"block_image_update(\"/dev/block/by-name/system\", ...);"[..], stored);
@@ -395,16 +382,21 @@ METADATA_SIZE=1024
         let transfer = ("image/system.transfer.list", &b"4\n0\n0\n0\n"[..], stored);
         let image = ("system.img", &b"image"[..], stored);
         let unrelated = ("subsystem.img", &b"image"[..], stored);
+        let incidental_payload = (PAYLOAD, &b"not an A/B update"[..], stored);
+        let empty = (UPDATE_BINARY, &b""[..], stored);
         for (entries, accepted) in [
             (vec![binary], true),
             (vec![binary, unrelated], true),
-            (vec![binary, stock], false),
-            (vec![binary, transfer], false),
-            (vec![binary, image], false),
-            (vec![binary, dynamic, transfer], false),
+            (vec![binary, stock], true),
+            (vec![binary, transfer], true),
+            (vec![binary, image, incidental_payload], true),
+            (vec![binary, dynamic, transfer], true),
             (vec![binary, dynamic, table, transfer], true),
+            (vec![stock], false),
+            (vec![incidental_payload], false),
+            (vec![empty], false),
         ] {
-            assert_eq!(check_retrofit_script(Cursor::new(zip_with(&entries))).is_ok(), accepted);
+            assert_eq!(matches!(identify_for(Cursor::new(zip_with(&entries)), true), Ok(Package::Script)), accepted);
         }
     }
 
@@ -422,7 +414,7 @@ METADATA_SIZE=1024
             (vec![binary, marker], RetrofitScript::Ordinary),
             (vec![binary, module], RetrofitScript::Ordinary),
         ] {
-            assert_eq!(check_retrofit_script(Cursor::new(zip_with(&entries))).unwrap(), expected);
+            assert_eq!(retrofit_script(Cursor::new(zip_with(&entries))).unwrap(), expected);
         }
     }
 

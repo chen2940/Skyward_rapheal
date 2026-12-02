@@ -19,6 +19,8 @@ pub const FOLDER: &str = "Skyward/backups";
 
 /// Slot marker for a read-only rescue backup of physical Only-A partitions.
 pub const STATIC_SLOT: &str = "only-a";
+pub const RAPHAEL_STANDARD_SLOT: &str = "raphael-standard";
+pub const RAPHAEL_RETROFIT_SLOT: &str = "raphael-retrofit";
 
 /// The layout of a backup this recovery writes: its data partition's files
 /// take in the apps' folders in internal storage, and the users' own files

@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 
 mod avb;
 mod described;
+mod raphael_kernel;
 
 const RAPHAEL_RETROFIT_BASE: &str = "4161f9f59b510d5dac34d1e21138e9f904aab0f9ad4b86664ff908ec8e84b8bf";
+const RAPHAEL_STOCK_BASE: &str = "4f75a633c527229d5b71603429880a595bbdb1b90ebb2eb5f94f834dd0a2a90d";
 
 use skyward_bootimg::{BootImage, Ramdisk};
 
@@ -23,6 +25,15 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Replace the kernel and device trees of the known Raphael test33 recovery.
+    RaphaelKernel {
+        #[arg(long)]
+        reference: PathBuf,
+        #[arg(long)]
+        artifacts: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Print an image's header and the files in its ramdisk.
     List { image: PathBuf },
     /// Write one ramdisk file to stdout.
@@ -82,6 +93,12 @@ enum Cmd {
         /// Bundle the standalone WLAN supplicant and its license notices.
         #[arg(long, num_args = 2, value_names = ["BINARY", "LICENSES"])]
         wlan_supplicant: Option<Vec<PathBuf>>,
+        /// Replace the kernel and device trees in a Raphael retrofit image.
+        #[arg(long)]
+        raphael_kernel_artifacts: Option<PathBuf>,
+        /// Original Raphael recovery whose physical mount table the dual profile uses.
+        #[arg(long)]
+        raphael_stock_recovery: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -148,17 +165,31 @@ fn main() -> Result<()> {
             img.kernel = BootImage::read(&kernel)?.kernel;
             write(&out, &img, &img.to_bytes()?)
         }
-        Cmd::Recovery { stock, binary, system_init, config, font, font_license, mono, mono_license, ramdisk_lzma, keep_boot_build_properties, wlan_supplicant, out } => {
+        Cmd::Recovery { stock, binary, system_init, config, font, font_license, mono, mono_license, ramdisk_lzma, keep_boot_build_properties, wlan_supplicant, raphael_kernel_artifacts, raphael_stock_recovery, out } => {
             let size = partition_size(&stock)?;
-            let build_properties = if keep_boot_build_properties {
-                avb::stock_boot_properties(File::open(&stock)?, size)
-                    .with_context(|| format!("read boot build properties from {}", stock.display()))?
-            } else {
-                Vec::new()
-            };
+            let mut build_properties = Vec::new();
+            if keep_boot_build_properties && raphael_stock_recovery.is_none() {
+                build_properties = avb::stock_boot_properties(File::open(&stock)?, size)
+                    .with_context(|| format!("read boot build properties from {}", stock.display()))?;
+            }
             let mut img = BootImage::read_recovery(&stock)?;
             let mut rd = Ramdisk::decode(&img.ramdisk)?;
             let cfg = skyward_config::DeviceConfig::load(&config)?;
+            ensure!(cfg.raphael_dual_layout == raphael_stock_recovery.is_some(),
+                "the Raphael dual-layout profile requires --raphael-stock-recovery; other profiles do not use it");
+            if let Some(reference) = raphael_stock_recovery {
+                ensure!(hex::encode(Sha256::digest(std::fs::read(&reference)?)) == RAPHAEL_STOCK_BASE,
+                    "Raphael dual layout requires the original MIUI 12.5.6.0 recovery image as the stock fstab reference");
+                let original = BootImage::read_recovery(&reference)?;
+                img.copy_recovery_version_from(&original)?;
+                build_properties = avb::stock_boot_properties(File::open(&reference)?, partition_size(&reference)?)
+                    .with_context(|| format!("read boot build properties from {}", reference.display()))?;
+                let original = Ramdisk::decode(&original.ramdisk)?;
+                let fstab = original.find("system/etc/recovery.fstab").context("the original Raphael recovery has no fstab")?;
+                rd.add("skyward/raphael-stock.fstab", 0o644, fstab.data.clone())?;
+            }
+            ensure!(raphael_kernel_artifacts.is_none() || cfg.raphael_retrofit,
+                "official Raphael kernel artifacts require the Raphael retrofit profile");
             if cfg.raphael_retrofit {
                 ensure!(img.header_version() == 1 && size == 64 * 1024 * 1024
                     && hex::encode(Sha256::digest(std::fs::read(&stock)?)) == RAPHAEL_RETROFIT_BASE,
@@ -232,6 +263,9 @@ fn main() -> Result<()> {
             props.extend_from_slice(b"\nro.secure=0\nro.adb.secure=0\nro.debuggable=1\nro.ota.allow_downgrade=true\n");
             rd.replace(paths::PROP_DEFAULT, props)?;
             img.ramdisk = if ramdisk_lzma { rd.encode_lzma()? } else { rd.encode_like(&img.ramdisk)? };
+            if let Some(artifacts) = raphael_kernel_artifacts {
+                raphael_kernel::replace_payload(&mut img, &artifacts)?;
+            }
             let bytes = img.to_bytes()?;
             write(&out, &img, &avb::footed(&bytes, "recovery", size, &Sha256::digest(&bytes), &build_properties)?)
         }
@@ -249,6 +283,7 @@ fn main() -> Result<()> {
             described::take(&stock.package, &partitions, &out)
         }
         Cmd::LegacyQtiKeys { system, vendor } => legacy_qti_keys(system, vendor),
+        Cmd::RaphaelKernel { reference, artifacts, out } => raphael_kernel::pack(&reference, &artifacts, &out),
     }
 }
 

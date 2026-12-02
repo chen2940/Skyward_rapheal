@@ -4,6 +4,24 @@
 #[cfg(target_os = "android")]
 pub use android::*;
 
+pub const RAPHAEL_OLD_VENDOR: &str = "/dev/block/bootdevice/by-name/vendor";
+pub const RAPHAEL_OLD_SYSTEM_OFFSET: u64 = 1536 << 20;
+pub const RAPHAEL_OLD_SYSTEM_LENGTH: u64 = 3584 << 20;
+
+pub fn matches_read_only_slice(device: (u32, u32), backing: &Path, offset: u64, length: u64) -> anyhow::Result<bool> {
+    let (major, minor) = device;
+    if major != 7 {
+        return Ok(false);
+    }
+    let sys = std::path::PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
+    Ok(std::fs::canonicalize(backing)? == Path::new(std::fs::read_to_string(sys.join("loop/backing_file"))?.trim())
+        && std::fs::read_to_string(sys.join("loop/offset"))?.trim().parse::<u64>()? == offset
+        && std::fs::read_to_string(sys.join("loop/sizelimit"))?.trim().parse::<u64>()? == length
+        && std::fs::read_to_string(sys.join("ro"))?.trim() == "1")
+}
+
+use std::path::Path;
+
 #[cfg(target_os = "android")]
 mod android {
     use anyhow::{Context, Result};

@@ -183,7 +183,7 @@ pub(crate) fn show_owner_storage() -> Result<()> {
 
 /// Open the owner storage on physical userdata and prepare it on first use
 /// where the filesystem is writable.
-fn prepare_raphael_storage(entries: &[Entry]) -> Result<()> {
+pub(crate) fn prepare_raphael_storage(entries: &[Entry]) -> Result<()> {
     let point = Path::new(MOUNT);
     let userdata = Path::new(skyward_block::BY_NAME).join("userdata");
     let number = skyward_block::devnum(userdata)?;

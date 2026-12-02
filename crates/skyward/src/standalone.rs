@@ -14,6 +14,8 @@ use std::path::PathBuf;
 const LEGACY_BY_NAME: &str = "/dev/block/bootdevice/by-name";
 #[cfg(target_os = "android")]
 const RECOVERY_FSTAB: &str = "/system/etc/recovery.fstab";
+#[cfg(target_os = "android")]
+const RAPHAEL_STOCK_FSTAB: &str = "/skyward/raphael-stock.fstab";
 const BLOCKED: [&str; 5] = ["super", "system_a", "system_b", "boot_a", "boot_b"];
 const REQUIRED: [&str; 5] = ["boot", "recovery", "system", "vendor", "cache"];
 const OPTIONS: [&str; 4] = ["ro", "noload", "nodev", "nosuid"];
@@ -60,7 +62,8 @@ fn from_fstab(text: &str) -> Result<Vec<Partition>> {
 #[cfg(target_os = "android")]
 pub fn partitions(raphael: bool) -> Result<Vec<Partition>> {
     check_layout(raphael)?;
-    let table = fs::read_to_string(RECOVERY_FSTAB).with_context(|| format!("read {RECOVERY_FSTAB}"))?;
+    let path = if raphael && Path::new(RAPHAEL_STOCK_FSTAB).try_exists()? { RAPHAEL_STOCK_FSTAB } else { RECOVERY_FSTAB };
+    let table = fs::read_to_string(path).with_context(|| format!("read {path}"))?;
     let mut partitions = from_fstab(&table)?;
     if !present("cust")? {
         partitions.retain(|part| part.name != "cust");
@@ -117,14 +120,90 @@ fn direct_ext4(mut input: impl Read + Seek) -> Result<bool> {
     if magic[..2] != [0x53, 0xef] {
         return Ok(false);
     }
+    Ok(!has_lp_geometry(input)?)
+}
+
+fn has_lp_geometry(mut input: impl Read + Seek) -> Result<bool> {
+    let mut magic = [0; 4];
     for geometry in [4096, 8192] {
         input.seek(SeekFrom::Start(geometry))?;
         input.read_exact(&mut magic)?;
         if u32::from_le_bytes(magic) == 0x616c_4467 {
-            return Ok(false);
+            return Ok(true);
         }
     }
-    Ok(true)
+    Ok(false)
+}
+
+#[cfg(any(test, target_os = "android"))]
+fn detect_raphael_layout(
+    lp_signature: bool, probe_lp: impl FnOnce() -> Result<()>, probe_stock: impl FnOnce() -> Result<()>,
+) -> Result<bool> {
+    if lp_signature {
+        probe_lp()?;
+        return Ok(true);
+    }
+    probe_stock()?;
+    Ok(false)
+}
+
+#[cfg(target_os = "android")]
+pub fn select_raphael_layout(mut cfg: skyward_config::DeviceConfig) -> Result<skyward_config::DeviceConfig> {
+    if !cfg.raphael_dual_layout {
+        return Ok(cfg);
+    }
+    let (retrofit, waiting) = probe_raphael_layout()?;
+    cfg.raphael_retrofit = retrofit;
+    cfg.standalone_vendor = !retrofit;
+    cfg.raphael_waiting_for_rom = waiting;
+    skyward_sys::kmsg(if retrofit { "Raphael layout: dynamic" } else { "Raphael layout: standard" })?;
+    Ok(cfg)
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn probe_raphael_layout() -> Result<(bool, bool)> {
+    use skyward_lp::raphael::{EXPANDED_CAPACITIES, LEGACY_CAPACITIES};
+    use skyward_block::size_bytes;
+    names_are_static(skyward_block::slot_suffix()?.as_deref(), present)?;
+    let system = device("system")?;
+    let vendor = device("vendor")?;
+    ensure!(devnum(&system)? != devnum(&vendor)?, "Raphael system and vendor lead to the same device");
+    let capacities = [size_bytes(&system)?, size_bytes(&vendor)?];
+    ensure!(capacities == LEGACY_CAPACITIES || (capacities == EXPANDED_CAPACITIES && crate::raphael_keys::is_expanded_layout()?),
+        "unrecognized Raphael layout: system {} bytes, vendor {} bytes", capacities[0], capacities[1]);
+    let mut input = File::open(&system)?;
+    let staged_standard = crate::raphael_layout::standard_waiting(&input)?;
+    let mut staged_dynamic = false;
+    let retrofit = detect_raphael_layout(has_lp_geometry(&mut input)?, || {
+        let metadata = skyward_lp::read_from(&input, 0).context("read dynamic Raphael layout")?;
+        if skyward_lp::raphael::is_empty_layout(&metadata, capacities) {
+            ensure!(skyward_lp::raphael::is_empty_layout(&skyward_lp::read_from(&input, 1)?, capacities),
+                "Raphael empty LP slots do not match");
+            staged_dynamic = true;
+            Ok(())
+        } else {
+            skyward_lp::raphael::validate(&metadata, capacities)
+        }
+    }, || {
+        if staged_standard {
+            return Ok(());
+        }
+        ensure!(direct_ext4(File::open(&vendor)?)?, "unrecognized standard Raphael vendor filesystem");
+        ensure!(direct_ext4(&input)? || (capacities == EXPANDED_CAPACITIES && old_system_needed(&system)?),
+            "unrecognized standard Raphael system filesystem");
+        Ok(())
+    })?;
+    Ok((retrofit, staged_standard || staged_dynamic))
+}
+
+#[cfg(target_os = "android")]
+pub fn rom_ready(cfg: &skyward_config::DeviceConfig) -> Result<bool> {
+    if !cfg.raphael_waiting_for_rom {
+        return Ok(true);
+    }
+    let (retrofit, waiting) = probe_raphael_layout()?;
+    ensure!(retrofit == cfg.raphael_retrofit, "the installed ROM changed the Raphael layout");
+    Ok(!waiting)
 }
 
 #[cfg(target_os = "android")]
@@ -147,10 +226,77 @@ fn check_layout(raphael: bool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "android")]
+pub fn check_raphael_static_install() -> Result<[u64; 2]> {
+    let system = device("system")?;
+    let vendor = device("vendor")?;
+    let input = File::open(&system)?;
+    ensure!(!has_lp_geometry(&input)?, "physical system still holds Raphael LP metadata; switch to standard layout first");
+    if !crate::raphael_layout::standard_waiting(&input)? {
+        check_layout(true)?;
+    } else {
+        names_are_static(skyward_block::slot_suffix()?.as_deref(), present)?;
+        ensure!(devnum(&system)? != devnum(&vendor)?, "Raphael system and vendor lead to the same device");
+    }
+    ensure!(crate::raphael_keys::old_userdata_targets()?.is_none(), "a static ROM would overwrite the original userdata span");
+    let capacities = [skyward_block::size_bytes(&system)?, skyward_block::size_bytes(&vendor)?];
+    ensure!(capacities == skyward_lp::raphael::LEGACY_CAPACITIES
+        || (capacities == skyward_lp::raphael::EXPANDED_CAPACITIES && crate::raphael_keys::is_expanded_layout()?),
+        "unknown Raphael static layout: system {} bytes, vendor {} bytes", capacities[0], capacities[1]);
+    Ok(capacities)
+}
+
+#[cfg(target_os = "android")]
+pub fn release_for_install() -> Result<()> {
+    check_raphael_static_install()?;
+    let mut devices = Vec::new();
+    for (name, expected) in [("system", "/system_root"), ("vendor", "/vendor"), ("cust", "/cust")] {
+        if !present(name)? {
+            continue;
+        }
+        let path = device(name)?;
+        let number = devnum(&path)?;
+        let point = Path::new(expected);
+        let visible = mount::visible(point)?;
+        let old = if name == "system" && let Some(visible) = &visible { old_system_loop(visible)? } else { None };
+        let points = mount::points_of(number)?;
+        ensure!(points.len() <= 1 && points.iter().all(|at| at == point), "{name} is mounted outside {expected}");
+        if let Some(visible) = &visible {
+            ensure!((visible.device == number || old.is_some()) && visible.root == Path::new("/"), "unexpected mount at {expected}");
+        }
+        if let Some(old) = &old {
+            ensure!(mount::points_of(devnum(old)?)? == [point], "old system is mounted outside {expected}");
+        }
+        devices.push((path, point, visible.is_some(), old));
+    }
+    let firmware = if mount::is_mount_point(Path::new("/vendor"))? {
+        fstab::installed_partition("modem")?
+    } else {
+        None
+    };
+    crate::raphael_keys::Services::stop()?;
+    crate::raphael_keys::stop_recovery_hal()?;
+    let modem = crate::retrofit::release_install_firmware(firmware.as_ref())?;
+    for (_, point, mounted, old) in &devices {
+        if *mounted {
+            mount::umount(point)?;
+            if let Some(old) = old {
+                detach_old_system(old)?;
+            }
+        }
+    }
+    use std::os::unix::fs::OpenOptionsExt;
+    for path in devices.iter().map(|(path, _, _, _)| path).chain(modem.iter()) {
+        fs::OpenOptions::new().read(true).custom_flags(libc::O_EXCL).open(path)
+            .with_context(|| format!("{} is still in use; do not run the static installer", path.display()))?;
+    }
+    Ok(())
+}
+
 /// The MIUI static groups offered for whole-partition backup. Cache, userdata
 /// and device security partitions are outside this list.
 #[cfg(any(target_os = "android", test))]
-fn backup_names(boot: bool, system: bool, efs: bool) -> Vec<(skyward_backup::Part, &'static str)> {
+pub(crate) fn backup_names(boot: bool, system: bool, efs: bool) -> Vec<(skyward_backup::Part, &'static str)> {
     use skyward_backup::Part;
     [
         (boot, Part::Boot, &["boot", "recovery", "dtbo", "vbmeta"][..]),
@@ -165,7 +311,12 @@ fn backup_names(boot: bool, system: bool, efs: bool) -> Vec<(skyward_backup::Par
 
 #[cfg(target_os = "android")]
 pub fn backup_devices(raphael: bool, boot: bool, system: bool, efs: bool) -> Result<Vec<(skyward_backup::Part, &'static str, PathBuf)>> {
-    partitions(raphael)?;
+    if raphael && crate::raphael_layout::standard_waiting(&File::open(device("system")?)?)? {
+        ensure!(!system, "install a standard Raphael ROM before backing up system and vendor");
+        names_are_static(skyward_block::slot_suffix()?.as_deref(), present)?;
+    } else {
+        partitions(raphael)?;
+    }
     if system && raphael && crate::raphael_keys::old_userdata_targets()?.is_some() {
         anyhow::bail!("the system partition contains the beginning of old userdata and cannot be backed up as a system image");
     }
@@ -278,20 +429,12 @@ fn mount_old_system(at: &Path, options: &[String]) -> Result<()> {
 #[cfg(target_os = "android")]
 pub fn old_system_loop(visible: &mount::Visible) -> Result<Option<PathBuf>> {
     use crate::raphael_keys::{OLD_SYSTEM_LENGTH, OLD_SYSTEM_OFFSET, OLD_SYSTEM_VENDOR};
-    let (major, minor) = visible.device;
-    if major != 7 || !visible.read_only || visible.filesystem != "ext4" || visible.root != Path::new("/") {
+    if !visible.read_only || visible.filesystem != "ext4" || visible.root != Path::new("/") {
         return Ok(None);
     }
-    let sys = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
-    let backing = fs::read_to_string(sys.join("loop/backing_file"))?;
-    let offset = fs::read_to_string(sys.join("loop/offset"))?;
-    let length = fs::read_to_string(sys.join("loop/sizelimit"))?;
-    let read_only = fs::read_to_string(sys.join("ro"))?;
-    if fs::canonicalize(OLD_SYSTEM_VENDOR)? == Path::new(backing.trim())
-        && offset.trim().parse::<u64>()? == OLD_SYSTEM_OFFSET
-        && length.trim().parse::<u64>()? == OLD_SYSTEM_LENGTH
-        && read_only.trim() == "1"
-    {
+    if skyward_block::loopdev::matches_read_only_slice(visible.device, Path::new(OLD_SYSTEM_VENDOR), OLD_SYSTEM_OFFSET, OLD_SYSTEM_LENGTH)? {
+        let (major, minor) = visible.device;
+        let sys = PathBuf::from(format!("/sys/dev/block/{major}:{minor}"));
         let uevent = fs::read_to_string(sys.join("uevent"))?;
         let name = uevent.lines().find_map(|line| line.strip_prefix("DEVNAME="))
             .context("the old-system loop has no device name")?;
@@ -349,13 +492,24 @@ mod tests {
     fn direct_ext4_is_checked_at_its_superblock() {
         let mut image = [0; 12288];
         assert!(!direct_ext4(std::io::Cursor::new(image)).unwrap());
+        assert!(!has_lp_geometry(std::io::Cursor::new(image)).unwrap());
         image[1080..1082].copy_from_slice(&[0x53, 0xef]);
         assert!(direct_ext4(std::io::Cursor::new(image)).unwrap());
         for geometry in [4096, 8192] {
             let mut mixed = image;
             mixed[geometry..geometry + 4].copy_from_slice(&0x616c_4467_u32.to_le_bytes());
             assert!(!direct_ext4(std::io::Cursor::new(mixed)).unwrap());
+            mixed[1080..1082].fill(0);
+            assert!(has_lp_geometry(std::io::Cursor::new(mixed)).unwrap());
         }
+    }
+
+    #[test]
+    fn dynamic_signatures_never_fall_back_to_standard() {
+        assert!(detect_raphael_layout(true, || Ok(()), || panic!("must not probe stock")).unwrap());
+        assert!(!detect_raphael_layout(false, || panic!("must not probe LP"), || Ok(())).unwrap());
+        assert!(detect_raphael_layout(true, || anyhow::bail!("damaged LP"), || panic!("must not probe stock")).is_err());
+        assert!(detect_raphael_layout(false, || panic!("must not probe LP"), || anyhow::bail!("unknown filesystem")).is_err());
     }
 
     #[test]

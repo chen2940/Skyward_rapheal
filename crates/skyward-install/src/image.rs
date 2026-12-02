@@ -493,8 +493,25 @@ pub fn targets(kind: ImageKind, named: Option<&str>, dir: &Path, logical: &[Stri
     Ok(found)
 }
 
+#[cfg(any(target_os = "android", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RaphaelImageRoute {
+    BootChain,
+    Logical,
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn raphael_image_route(options: &crate::Options, kind: ImageKind) -> Option<RaphaelImageRoute> {
+    if options.prepare_raphael_system.is_some() {
+        let filesystem = matches!(kind, ImageKind::Filesystem(Filesystem::Ext4 | Filesystem::Erofs));
+        Some(if filesystem { RaphaelImageRoute::Logical } else { RaphaelImageRoute::BootChain })
+    } else {
+        options.check_raphael_static.map(|_| RaphaelImageRoute::BootChain)
+    }
+}
+
 /// The boot-chain partitions permitted by the Raphael Only-A image installer.
-/// Physical system and vendor contain LP metadata and extents and are never offered here.
+/// Physical system and vendor are never offered here.
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn raphael_boot_targets(kind: ImageKind, named: Option<&str>, dir: &Path) -> Result<Vec<Target>> {
     let mut targets = Vec::new();
@@ -908,6 +925,26 @@ mod tests {
 
     fn names(targets: &[Target]) -> Vec<(&str, Place)> {
         targets.iter().map(|t| (t.name.as_str(), t.place)).collect()
+    }
+
+    #[test]
+    fn raphael_standard_and_dynamic_share_physical_image_routing() {
+        let recovery = ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Recovery };
+        let ext4 = ImageKind::Filesystem(Filesystem::Ext4);
+        let erofs = ImageKind::Filesystem(Filesystem::Erofs);
+        let standard = crate::Options { check_raphael_static: Some(|| unreachable!()), ..Default::default() };
+        let dynamic = crate::Options { prepare_raphael_system: Some(|| unreachable!()), ..Default::default() };
+        for waiting in [false, true] {
+            let standard = crate::Options { raphael_waiting_for_rom: waiting, ..standard };
+            let dynamic = crate::Options { raphael_waiting_for_rom: waiting, ..dynamic };
+            assert_eq!(raphael_image_route(&standard, recovery), Some(RaphaelImageRoute::BootChain));
+            assert_eq!(raphael_image_route(&dynamic, recovery), Some(RaphaelImageRoute::BootChain));
+            for kind in [ext4, erofs] {
+                assert_eq!(raphael_image_route(&standard, kind), Some(RaphaelImageRoute::BootChain));
+                assert_eq!(raphael_image_route(&dynamic, kind), Some(RaphaelImageRoute::Logical));
+            }
+        }
+        assert_eq!(raphael_image_route(&crate::Options::default(), recovery), None);
     }
 
     #[test]

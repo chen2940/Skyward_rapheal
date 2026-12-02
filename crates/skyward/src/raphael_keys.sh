@@ -24,7 +24,7 @@ cleanup() {
     rmdir "$base" || :
 }
 trap cleanup EXIT
-trap 'exit 1' TERM HUP INT
+trap 'trap - EXIT; cleanup; exit 1' TERM HUP INT
 
 system=/system_root/system
 property_from() {

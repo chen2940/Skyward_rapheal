@@ -43,6 +43,8 @@ mod services;
 mod settings;
 #[cfg(any(target_os = "android", test))]
 mod standalone;
+#[cfg(target_os = "android")]
+mod raphael_layout;
 #[cfg(any(target_os = "android", test))]
 mod retrofit;
 #[cfg(target_os = "android")]
@@ -737,17 +739,17 @@ const FIRMWARE_SHOWN: &str = "/firmware";
 /// world's apps look for theirs, and show it where the recovery's ueventd
 /// looks for the rest. Both stay when the recovery service starts again.
 #[cfg(target_os = "android")]
-fn mount_firmware(partition: &str, raphael_retrofit: bool) -> Result<()> {
+fn mount_firmware(partition: &str, raphael_helium_kernel: bool) -> Result<()> {
     use anyhow::ensure;
     use skyward_block::{fstab, mount};
     let shown = Path::new(FIRMWARE_SHOWN);
     if mount::is_mount_point(shown)? {
         return Ok(());
     }
-    let at = if raphael_retrofit {
+    let at = if raphael_helium_kernel {
         // The retrofit kernel rejects the installed ROM's SELinux context
         // on this VFAT mount. Keep the ROM's other filesystem options.
-        let entry = fstab::partition(partition)?.context("missing Raphael firmware in fstab")?;
+        let entry = fstab::installed_partition(partition)?.context("missing Raphael firmware in ROM fstab")?;
         ensure!(&entry.mount_point == "/vendor/firmware_mnt" && entry.filesystem == "vfat",
             "unexpected Raphael firmware entry");
         let expected = standalone::device(partition)?;
@@ -827,6 +829,12 @@ fn recovery() -> Result<()> {
             bcb::clear(&misc)?;
         }
         let cfg = DeviceConfig::load(Path::new("/").join(ramdisk::CONFIG))?;
+        #[cfg(target_os = "android")]
+        let cfg = standalone::select_raphael_layout(cfg)?;
+        #[cfg(target_os = "android")]
+        if cfg.raphael_waiting_for_rom {
+            raphael_layout::use_waiting_fstab(cfg.raphael_retrofit)?;
+        }
         if cfg.raphael_retrofit && matches!(request.work, bcb::Work::Update(_) | bcb::Work::Sideload { .. }
             | bcb::Work::Rescue | bcb::Work::WipeAb { .. } | bcb::Work::UnshareBlocks)
         {
@@ -886,22 +894,15 @@ fn recovery() -> Result<()> {
             // erasing them, which may take super with them, and undoing
             // shared blocks, which writes to the slot's own.
             let mut programs = cfg.services.clone();
+            let _raphael_keys = (cfg.device.codename == "raphael" && standalone::enabled(&cfg))
+                .then(|| raphael_keys::Services);
             if cfg.device.ab && !matches!(request.work, bcb::Work::Fastboot | bcb::Work::WipeAb { .. } | bcb::Work::UnshareBlocks) {
                 programs.extend(prepare(&cfg, booted_slot()?)?);
-            } else if cfg.raphael_retrofit && !matches!(request.work, bcb::Work::Fastboot) {
-                if let Err(e) = prepare_raphael_retrofit(&cfg) {
-                    skyward_sys::kmsg(&format!("Raphael retrofit fstab partitions not prepared: {e:#}"))?;
-                }
-            } else if !cfg.device.ab && cfg.standalone_vendor && let Err(e) = prepare_standalone_vendor(&cfg) {
-                skyward_sys::kmsg(&format!("standalone vendor not prepared: {e:#}"))?;
+            } else if !cfg.device.ab && !cfg.raphael_waiting_for_rom && !matches!(request.work, bcb::Work::Fastboot)
+                && let Err(e) = prepare_unslotted(&cfg)
+            {
+                skyward_sys::kmsg(&format!("unslotted ROM mounts and services not prepared: {e:#}"))?;
             }
-            let _raphael_keys = if cfg.device.codename == "raphael" && cfg.standalone_vendor {
-                raphael_keys::Services::start().map_err(|err| {
-                    let _ = skyward_sys::kmsg(&format!("Raphael Keymaster setup failed: {err:#}"));
-                }).ok()
-            } else {
-                None
-            };
             let root = Path::new("/");
             let mut font = root.join(ramdisk::FONT);
             if let Some(spec) = &cfg.display.boot_font {
@@ -925,10 +926,37 @@ fn recovery() -> Result<()> {
 }
 
 #[cfg(target_os = "android")]
+fn prepare_unslotted(cfg: &DeviceConfig) -> Result<()> {
+    if cfg.raphael_retrofit {
+        return prepare_raphael_retrofit(cfg);
+    }
+    if !standalone::enabled(cfg) {
+        return Ok(());
+    }
+    if !standalone::rom_ready(cfg)? {
+        return Ok(());
+    }
+    let mounted = prepare_standalone_vendor(cfg);
+    if cfg.device.codename == "raphael" {
+        if cfg.raphael_dual_layout && !skyward_block::mount::is_mount_point(Path::new("/system_root"))?
+            && let Err(error) = standalone::change(true, "system", true)
+        {
+            skyward_sys::kmsg(&format!("Raphael standard system not mounted for ROM information: {error:#}"))?;
+        }
+        if let Err(error) = raphael_keys::Services::ensure_started() {
+            skyward_sys::kmsg(&format!("Raphael Keymaster setup failed: {error:#}"))?;
+        }
+    }
+    mounted
+}
+
+#[cfg(target_os = "android")]
 fn prepare_raphael_retrofit(cfg: &DeviceConfig) -> Result<()> {
     retrofit::prepare_fstab_partitions()?;
     retrofit::prepare_info_partitions()?;
-    if let Some(firmware) = &cfg.firmware {
+    if let Some(firmware) = &cfg.firmware
+        && (!cfg.raphael_waiting_for_rom || skyward_block::mount::is_mount_point(Path::new("/vendor"))?)
+    {
         mount_firmware(&firmware.partition, true)?;
     }
     Ok(())
@@ -947,7 +975,7 @@ fn prepare_standalone_vendor(cfg: &DeviceConfig) -> Result<()> {
         mount::mount(vendor, at, "ext4", &["ro".into(), "noload".into()])?;
     }
     if let Some(firmware) = &cfg.firmware {
-        mount_firmware(&firmware.partition, false)?;
+        mount_firmware(&firmware.partition, cfg.raphael_dual_layout)?;
         if let Err(e) = std::fs::write(FIRMWARE_FALLBACK, "1") {
             skyward_sys::kmsg(&format!("firmware fallback switch unavailable: {e}"))?;
         }

@@ -6,6 +6,7 @@ use crate::mount;
 use anyhow::{bail, Context, Result};
 use std::fs;
 use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
 /// Where the kernel lists its disks, each a link to the device it is.
@@ -18,8 +19,10 @@ const DEV_BLOCK: &str = "/dev/block";
 /// what each is mounted with to give names as the drive keeps them: FAT
 /// and exFAT keep long names in UTF-16, which the kernel otherwise turns
 /// into a code page without Chinese.
-const FILESYSTEMS: [(&str, &str); 5] =
-    [("vfat", "utf8"), ("exfat", "iocharset=utf8"), ("ntfs3", "iocharset=utf8"), ("ext4", ""), ("f2fs", "")];
+const FILESYSTEMS: [(&str, &str); 6] = [
+    ("vfat", "utf8"), ("exfat", "iocharset=utf8"), ("ntfs3", "iocharset=utf8"),
+    ("ntfs", "nls=utf8"), ("ext4", ""), ("f2fs", ""),
+];
 
 /// A USB drive as the kernel lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,9 +31,14 @@ pub struct Drive {
     pub disk: String,
     /// Its partitions by name, each with its size in bytes.
     pub parts: Vec<(String, u64)>,
+    attachment: u64,
 }
 
 impl Drive {
+    pub fn is_listed_in(&self, drives: &[Self]) -> bool {
+        drives.iter().any(|other| self.disk == other.disk && self.attachment == other.attachment)
+    }
+
     /// Whether ueventd has made the nodes of the disk and its partitions,
     /// which come a moment after the kernel lists them.
     pub fn ready(&self) -> bool {
@@ -64,6 +72,7 @@ fn drives_in(listed: &Path) -> Result<Vec<Drive>> {
         if !on_usb(&device) {
             continue;
         }
+        let Some(identity) = present(fs::metadata(&device)).with_context(|| format!("look at {}", device.display()))? else { continue };
         // A card reader with no card in it is a disk of no size.
         let Some(size) = sectors(&device)? else { continue };
         if size == 0 {
@@ -80,7 +89,7 @@ fn drives_in(listed: &Path) -> Result<Vec<Drive>> {
             parts.push((name(&dir)?, size * 512));
         }
         parts.sort();
-        found.push(Drive { disk: name(&link)?, parts });
+        found.push(Drive { disk: name(&link)?, parts, attachment: identity.ino() });
     }
     found.sort_by(|a, b| a.disk.cmp(&b.disk));
     Ok(found)
@@ -126,12 +135,18 @@ fn present<T>(r: std::io::Result<T>) -> std::io::Result<Option<T>> {
 /// the filesystem shown.
 pub fn mount(drive: &Drive, at: &Path) -> Result<(String, &'static str)> {
     fs::create_dir_all(at).with_context(|| format!("create {}", at.display()))?;
+    mount_with(drive, at, |device, at, filesystem, options| mount::mount(device, at, filesystem, options))
+}
+
+fn mount_with(
+    drive: &Drive, at: &Path, mut attempt: impl FnMut(&Path, &Path, &str, &[String]) -> Result<()>,
+) -> Result<(String, &'static str)> {
     let mut tried = Vec::new();
     for name in drive.candidates() {
         let device = Path::new(DEV_BLOCK).join(name);
         for (filesystem, own) in FILESYSTEMS {
             let options: Vec<String> = ["ro", "nosuid", "nodev", "noexec", own].map(str::to_string).into();
-            match mount::mount(&device, at, filesystem, &options) {
+            match attempt(&device, at, filesystem, &options) {
                 Ok(()) => return Ok((name.to_string(), filesystem)),
                 Err(e) => tried.push(format!("{name} as {filesystem}: {}", e.root_cause())),
             }
@@ -171,16 +186,48 @@ mod tests {
         disk(&root, &format!("{usb}/1-1/1-1:1.0/host1/target1:0:0/1:0:0:0/block/sdg"), 60_437_492, &[("sdg2", 60_000_000), ("sdg1", 409_600)]);
         disk(&root, &format!("{usb}/1-2/1-2:1.0/host2/target2:0:0/2:0:0:0/block/sdh"), 0, &[]);
         let found = drives_in(&root.join("block")).unwrap();
-        let sdg = Drive { disk: "sdg".into(), parts: vec![("sdg1".into(), 409_600 * 512), ("sdg2".into(), 60_000_000 * 512)] };
-        assert_eq!(found, [sdg], "the phone's storage, a loop device and an empty card reader are left out");
+        let [drive] = found.as_slice() else { panic!("the phone's storage, a loop device and an empty card reader are left out") };
+        assert_eq!(drive.disk, "sdg");
+        assert_eq!(drive.parts, [("sdg1".into(), 409_600 * 512), ("sdg2".into(), 60_000_000 * 512)]);
         fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
+    fn the_mounted_drive_stays_present_when_another_drive_sorts_first() {
+        let current = Drive { disk: "sdh".into(), parts: vec![("sdh1".into(), 4096)], attachment: 8 };
+        let other = Drive { disk: "sdg".into(), parts: Vec::new(), attachment: 7 };
+        let without_part_nodes = Drive { parts: Vec::new(), ..current.clone() };
+        assert!(current.is_listed_in(&[other.clone(), without_part_nodes]));
+        assert!(!current.is_listed_in(&[other]));
+        let reattached_under_same_name = Drive { attachment: 9, ..current.clone() };
+        assert!(!current.is_listed_in(&[reattached_under_same_name]));
+    }
+
+    #[test]
     fn the_largest_partition_is_tried_first_and_a_disk_without_any_whole() {
-        let mac = Drive { disk: "sdg".into(), parts: vec![("sdg1".into(), 209_715_200), ("sdg2".into(), 63_000_000_000)] };
+        let mac = Drive { disk: "sdg".into(), parts: vec![("sdg1".into(), 209_715_200), ("sdg2".into(), 63_000_000_000)], attachment: 7 };
         assert_eq!(mac.candidates(), ["sdg2", "sdg1"], "the data before the EFI partition in front of it");
-        let floppy = Drive { disk: "sdh".into(), parts: Vec::new() };
+        let floppy = Drive { disk: "sdh".into(), parts: Vec::new(), attachment: 8 };
         assert_eq!(floppy.candidates(), ["sdh"]);
+    }
+
+    #[test]
+    fn ntfs_falls_back_to_the_old_driver_with_read_only_utf8_options() {
+        let drive = Drive { disk: "sdg".into(), parts: vec![("sdg2".into(), 4096)], attachment: 7 };
+        let mut calls = Vec::new();
+        let mounted = mount_with(&drive, Path::new("/mnt/usb"), |device, at, filesystem, options| {
+            assert_eq!(device, Path::new("/dev/block/sdg2"));
+            assert_eq!(at, Path::new("/mnt/usb"));
+            assert_eq!(&options[..4], ["ro", "nosuid", "nodev", "noexec"]);
+            calls.push(filesystem.to_owned());
+            if filesystem == "ntfs" {
+                assert_eq!(options[4], "nls=utf8");
+                Ok(())
+            } else {
+                bail!("filesystem unavailable")
+            }
+        }).unwrap();
+        assert_eq!(calls, ["vfat", "exfat", "ntfs3", "ntfs"]);
+        assert_eq!(mounted, ("sdg2".into(), "ntfs"));
     }
 }

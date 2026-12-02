@@ -16,6 +16,7 @@ pub const BACKUP_PARTS: [Text; 5] = [
 /// user's files open.
 pub const DATA_PART: usize = 2;
 pub const MEDIA_PART: usize = 3;
+pub const SYSTEM_PART: usize = 1;
 
 /// A backup found in a place's Skyward/backups folder.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,15 +30,39 @@ pub struct BackupEntry {
 }
 
 impl BackupEntry {
-    /// Only-A backups can restore files from USB after userdata is initialized.
-    pub(crate) fn restorable_parts(&self, stock: bool, retrofit: bool) -> [bool; 5] {
+    pub(crate) fn restorable_parts(&self, state: &State) -> [bool; 5] {
         let Ok(held) = &self.held else { return [false; 5] };
-        match (stock, held.slot) {
-            (true, None) if self.place == Place::UsbDrive || retrofit => [false, false, held.parts[DATA_PART], held.parts[MEDIA_PART], false],
-            (false, Some(_)) => held.parts,
+        let files = [false, false, held.parts[DATA_PART], held.parts[MEDIA_PART], false];
+        match (state.stock_backup, held.slot, held.raphael_layout) {
+            (true, None, Some(dynamic)) if state.only_a_internal_backup && state.raphael_retrofit == dynamic => {
+                if dynamic { held.parts }
+                else if state.system_backup_available { [held.parts[0], held.parts[SYSTEM_PART], files[DATA_PART], files[MEDIA_PART], false] }
+                else { files }
+            }
+            (true, None, None) if state.only_a_internal_backup || self.place == Place::UsbDrive => files,
+            (false, Some(_), None) => held.parts,
             _ => [false; 5],
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn raw_raphael_restore_groups_follow_the_recorded_layout_and_rom_state() {
+    let mut app = App::new(Screen::Restore, 1080, 2340, 3.0);
+    app.enable_raphael_backup(false);
+    let mut entry = BackupEntry { place: Place::Storage, name: "sample".into(), held: Ok(Held {
+        made: 0, size: 0, parts: [true; 5], device: "raphael".into(), system: None, slot: None, raphael_layout: Some(false),
+    }) };
+    assert_eq!(entry.restorable_parts(&app.state), [true, true, true, true, false]);
+    app.set_system_backup_available(false);
+    assert_eq!(entry.restorable_parts(&app.state), [false, false, true, true, false]);
+    app.enable_raphael_backup(true);
+    assert_eq!(entry.restorable_parts(&app.state), [false; 5]);
+    entry.held.as_mut().unwrap().raphael_layout = Some(true);
+    assert_eq!(entry.restorable_parts(&app.state), [true; 5]);
+    entry.held.as_mut().unwrap().raphael_layout = None;
+    assert_eq!(entry.restorable_parts(&app.state), [false, false, true, true, false]);
 }
 
 /// What a backup holds, and where it was made.
@@ -54,6 +79,7 @@ pub struct Held {
     pub device: String,
     pub system: Option<String>,
     pub slot: Option<Slot>,
+    pub raphael_layout: Option<bool>,
 }
 
 /// Backing up or restoring, as its page shows it.
@@ -126,22 +152,34 @@ impl App {
     /// Offer verified physical partition backups to USB OTG.
     pub fn enable_stock_backup(&mut self) {
         self.state.stock_backup = true;
+        self.state.only_a_internal_backup = false;
         self.state.backup_to = Place::UsbDrive;
         // The device identity and calibration are included only by opt-in.
         self.state.backup = [true, true, false, false, false];
         self.refresh();
     }
 
-    /// Use the Only-A partition groups while allowing a backup on userdata.
-    pub fn enable_retrofit_backup(&mut self) {
+    pub fn enable_raphael_backup(&mut self, retrofit: bool) {
         self.enable_stock_backup();
-        self.state.raphael_retrofit = true;
+        self.state.raphael_retrofit = retrofit;
+        self.state.only_a_internal_backup = true;
         self.state.backup_to = Place::Storage;
+        self.state.compress = true;
+        self.refresh();
+    }
+
+    pub fn set_system_backup_available(&mut self, available: bool) {
+        self.state.system_backup_available = available;
+        if !available {
+            self.state.backup[SYSTEM_PART] = false;
+        }
         self.refresh();
     }
 
     /// The old userdata shares space with the expanded system partition.
     pub fn select_old_userdata_backup(&mut self) {
+        self.state.only_a_internal_backup = false;
+        self.state.backup_to = Place::UsbDrive;
         self.state.backup = [false, false, true, true, false];
         self.refresh();
     }
@@ -280,6 +318,7 @@ mod tests {
             device: "ishtar".into(),
             system: Some("OS3.0.305.0.WMACNXM".into()),
             slot: Some(Slot::B),
+            raphael_layout: None,
         };
         BackupEntry { place, name: fmt::stamp(made, State::default().zone()), held: Ok(held) }
     }
@@ -338,6 +377,90 @@ mod tests {
         app.data_waiting(None);
         assert!(matches!(&swipe(&mut app, &f, &i, Confirm::Restore)[..], [Effect::Restore {
             place: Place::UsbDrive, parts: [false, false, true, true, false], ..
+        }]));
+    }
+
+    #[test]
+    fn raphael_restores_a_boot_and_efs_backup_from_internal_storage() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = opened(Screen::Restore, &fonts, &info);
+        app.enable_raphael_backup(true);
+        app.data_waiting(None);
+        let mut entry = found(Place::Storage, 1_792_348_260, [true, false, false, false, true]);
+        let held = entry.held.as_mut().unwrap();
+        held.slot = None;
+        held.raphael_layout = Some(true);
+        app.set_backups(vec![entry]);
+        tap(&mut app, &fonts, &info, Action::OpenBackup(0));
+        assert!(matches!(&swipe(&mut app, &fonts, &info, Confirm::Restore)[..], [Effect::Restore {
+            place: Place::Storage, parts: [true, false, false, false, true], ..
+        }]));
+    }
+
+    #[test]
+    fn standard_raphael_can_confirm_a_matching_boot_and_system_restore() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = opened(Screen::Restore, &fonts, &info);
+        app.enable_raphael_backup(false);
+        app.data_waiting(None);
+        let mut entry = found(Place::Storage, 1_792_348_260, [true, true, false, false, false]);
+        let held = entry.held.as_mut().unwrap();
+        held.slot = None;
+        held.raphael_layout = Some(false);
+        app.set_backups(vec![entry]);
+        tap(&mut app, &fonts, &info, Action::OpenBackup(0));
+        assert!(matches!(&swipe(&mut app, &fonts, &info, Confirm::Restore)[..], [Effect::Restore {
+            place: Place::Storage, parts: [true, true, false, false, false], ..
+        }]));
+    }
+
+    #[test]
+    fn raphael_backups_to_internal_storage_are_compressed() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = opened(Screen::Backup, &fonts, &info);
+        for retrofit in [false, true] {
+            app.enable_raphael_backup(retrofit);
+            app.data_waiting(None);
+            assert!(matches!(&swipe(&mut app, &fonts, &info, Confirm::Backup)[..], [Effect::Backup {
+                place: Place::Storage, compress: true, verify: true, ..
+            }]));
+        }
+        assert!(app.state.compress);
+        assert_eq!(app.state.backup_to, Place::Storage);
+        assert_eq!(app.state.backup, [true, true, false, false, false]);
+        app.select_old_userdata_backup();
+        assert_eq!(app.state.backup_to, Place::UsbDrive);
+        assert!(!app.state.only_a_internal_backup);
+    }
+
+    #[test]
+    fn standard_raphael_offers_boot_backup_while_waiting_for_a_rom() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = opened(Screen::Backup, &fonts, &info);
+        app.enable_raphael_backup(false);
+        app.set_system_backup_available(false);
+        app.data_waiting(None);
+        assert!(!app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::BackupPart(SYSTEM_PART)));
+        app.act(Action::BackupPart(SYSTEM_PART), 0);
+        assert!(matches!(&swipe(&mut app, &fonts, &info, Confirm::Backup)[..], [Effect::Backup {
+            parts: [true, false, false, false, false], place: Place::Storage, ..
+        }]));
+        app.set_system_backup_available(true);
+        assert!(app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::BackupPart(SYSTEM_PART)));
+    }
+
+    #[test]
+    fn standard_raphael_restores_files_but_not_raw_images_from_internal_storage() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = opened(Screen::Restore, &fonts, &info);
+        app.enable_raphael_backup(false);
+        app.data_waiting(None);
+        let mut entry = found(Place::Storage, 1_792_348_260, [true; 5]);
+        entry.held.as_mut().unwrap().slot = None;
+        app.set_backups(vec![entry]);
+        tap(&mut app, &fonts, &info, Action::OpenBackup(0));
+        assert!(matches!(&swipe(&mut app, &fonts, &info, Confirm::Restore)[..], [Effect::Restore {
+            place: Place::Storage, parts: [false, false, true, true, false], ..
         }]));
     }
 

@@ -6,7 +6,8 @@ umask 077
 ready=$1
 owned_module=$2
 runtime=$3
-shift 3
+wlan_control=$4
+shift 4
 base=$(mktemp -d /tmp/skyward-raphael-radio.XXXXXX)
 # The stock services can drop privileges and still need to traverse /dev aliases.
 chmod 0711 "$base"
@@ -14,6 +15,7 @@ children=''
 loops=''
 old_system_node=''
 old_system_mounted=0
+requested=0
 wlan_command() {
     # The kernel control device expects the whole NUL-terminated command
     # in one write. A shell printf can write it in pieces.
@@ -22,7 +24,7 @@ wlan_command() {
 }
 cleanup() {
     rm -f "$ready"
-    if [ "$runtime" = retrofit ] && [ -c /dev/wlan ]; then
+    if [ "$requested" = 1 ] && [ -c /dev/wlan ]; then
         wlan_command OFF || :
     fi
     # Remove the module while its modem service is still running. Otherwise
@@ -61,7 +63,7 @@ for node in binder hwbinder vndbinder; do
     ln -s "$base/binder/$node" "/dev/$node"
 done
 
-if [ "$runtime" = retrofit ]; then
+if [ "$runtime" = ramdisk ]; then
     system=/system
     linker=/system/bin/linker64
     system_lib=/system/lib64
@@ -161,9 +163,12 @@ for name in modemst1 modemst2 fsg fsc; do
     mknod "$base/rmt-dev/bootdevice/by-name/$name" b "$((0x$1))" "$((0x$2))"
 done
 # Hide real block devices from rmt_storage, even though its inputs are RAM copies.
-LD_LIBRARY_PATH="$vendor_lib" /system/bin/unshare -m /system/bin/sh -c '
-    mount --bind "$1" /dev/block && shift && exec "$@"
-' rmt "$base/rmt-dev" "$linker" /vendor/bin/rmt_storage &
+/system/bin/unshare -m /system/bin/sh -c '
+    mount --bind "$1" /dev/block || exit
+    export LD_LIBRARY_PATH="$2"
+    shift 2
+    exec "$@"
+' rmt "$base/rmt-dev" "$vendor_lib" "$linker" /vendor/bin/rmt_storage &
 children="$children $!"
 sleep 1
 # Stock ipa_fws.rc starts IPA before the modem. ICNSS can report FW ready
@@ -186,10 +191,9 @@ check_children() {
 }
 
 remaining=25
-requested=0
 while [ "$remaining" -gt 0 ]; do
     check_children
-    if [ "$runtime" = retrofit ]; then
+    if [ "$wlan_control" = builtin ]; then
         # QRTR service 69 appears before ICNSS has loaded the board data.
         # An early ON can return success without starting the built-in driver.
         # Ignore ready messages left behind by earlier Wi-Fi sessions.
@@ -203,8 +207,8 @@ while [ "$remaining" -gt 0 ]; do
         '; then
             sleep 2
             test -c /dev/wlan
-            wlan_command ON
             requested=1
+            wlan_command ON
             echo 'Requested WLAN driver start after ICNSS firmware ready'
         fi
         if [ "$requested" = 1 ] && [ -d /sys/class/net/wlan0 ]; then

@@ -23,6 +23,17 @@ pub enum Source {
     Rescue,
 }
 
+impl State {
+    pub(crate) fn install_log_destination(&self) -> Option<Place> {
+        let usb = self.place_open(Place::UsbDrive).then_some(Place::UsbDrive);
+        let storage = self.place_open(Place::Storage).then_some(Place::Storage);
+        match self.source {
+            Source::File(Place::UsbDrive) | Source::Opened { drive: true } => usb.or(storage),
+            _ => storage.or(usb),
+        }
+    }
+}
+
 /// What the system asked of the recovery before it started, as the pages
 /// that answer it show it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -533,6 +544,24 @@ mod tests {
         assert_eq!(rows.count(), 3);
         assert!(fr.hit(W as f32 / 2.0, rows.rect(1, W as f32).centre().1).is_none(), "its lines answer no touch");
         assert_eq!(tap_at(&mut app, &f, &i, Action::RebootTo(Target::System), 2000), vec![Effect::Reboot(Target::System)]);
+    }
+
+    #[test]
+    fn exporting_logs_uses_the_package_storage_without_cancelling() {
+        let (fonts, info) = (fonts(), info());
+        for place in [Place::UsbDrive, Place::Storage] {
+            let mut app = opened(Screen::Install, &fonts, &info);
+            app.data_waiting(None);
+            app.set_usb_drive(Some(UsbDrive::Shown));
+            tap(&mut app, &fonts, &info, Action::Open(Screen::Choose(place)));
+            app.set_place(place, String::new(), Ok(vec![entry("rom.zip", FileKind::File)]), LISTED);
+            tap(&mut app, &fonts, &info, Action::ChooseEntry(0));
+            app.install(Event::Script, 0);
+            assert_eq!(tap_at(&mut app, &fonts, &info, Action::ExportLogs, 1000), vec![Effect::ExportLogs {
+                recovery: true, kernel: true, place: Some(place),
+            }]);
+            assert_eq!((app.screen(), app.state.install), (Screen::Installing, Install::ConfirmingScript));
+        }
     }
 
     #[test]

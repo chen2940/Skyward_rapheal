@@ -80,7 +80,7 @@ impl App {
                 }
                 let row = &self.state.mounts.as_ref().expect("a partition toggled is one the page lists")[i];
                 let base = row.base.clone();
-                if base == "data" && !row.mounted && self.state.raphael_retrofit {
+                if base == "data" && !row.mounted && (self.state.raphael_layout.is_some() || self.state.raphael_retrofit) {
                     self.open(Screen::Decrypt);
                     return self.arrive_at(Screen::Decrypt);
                 }
@@ -89,6 +89,13 @@ impl App {
             Action::RebootTarget(i) => {
                 self.state.reboot = i;
                 self.refresh();
+            }
+            Action::LayoutTarget(target) => {
+                if self.screen() == Screen::PartitionLayout && self.state.raphael_layout.is_some() {
+                    self.state.layout_target = self.state.raphael_layout.filter(|&current| current != target).map(|_| target);
+                    self.state.confirm = 0.0;
+                    self.refresh();
+                }
             }
             // Everything takes in every part, so choosing it leaves the
             // parts out, and choosing a part on its own leaves it out.
@@ -261,6 +268,7 @@ impl App {
                 self.state.language_chosen = true;
                 self.refresh();
             }
+            Action::BackupPart(SYSTEM_PART) if !self.state.system_backup_available => (),
             Action::BackupPart(k) => {
                 self.state.backup[k].toggle();
                 self.refresh();
@@ -272,7 +280,7 @@ impl App {
             // All a backup holds is ticked to restore at first.
             Action::OpenBackup(i) => {
                 let entry = self.state.backups[i].clone();
-                let parts = entry.restorable_parts(self.state.stock_backup, self.state.raphael_retrofit);
+                let parts = entry.restorable_parts(&self.state);
                 self.state.restore = Some((entry, parts));
                 self.state.asking_delete = false;
                 self.open(Screen::RestoreBackup);
@@ -297,6 +305,9 @@ impl App {
             Action::LogsTo(k) => {
                 self.state.logs_to = k;
                 self.refresh();
+            }
+            Action::ExportLogs if self.screen() == Screen::Installing && self.state.install == Install::ConfirmingScript => {
+                return vec![Effect::ExportLogs { recovery: true, kernel: true, place: self.state.install_log_destination() }];
             }
             Action::ExportLogs => {
                 let [recovery, kernel] = self.state.logs;
@@ -722,6 +733,13 @@ impl App {
         let (l, mut fx) = (self.state.lang, Vec::new());
         match which {
             Confirm::Reboot => fx.push(Effect::Reboot(TARGETS[self.state.reboot])),
+            Confirm::SwitchLayout => {
+                if self.screen() == Screen::PartitionLayout && let (Some(current), Some(target)) = (self.state.raphael_layout, self.state.layout_target.take())
+                    && target != current {
+                    fx.push(Effect::SwitchLayout(target));
+                    self.refresh();
+                }
+            }
             Confirm::Wipe => {
                 let chosen: Vec<Wipe> = WIPES.iter().zip(self.state.wipe).filter(|(_, on)| *on).map(|(&w, _)| w).collect();
                 match chosen.is_empty() {
@@ -772,7 +790,7 @@ impl App {
                 // back into a data partition that is open: one erased is
                 // made again by the system, as it next starts.
                 let files = parts[DATA_PART] || parts[MEDIA_PART];
-                let allowed = entry.restorable_parts(self.state.stock_backup, self.state.raphael_retrofit);
+                let allowed = entry.restorable_parts(&self.state);
                 if !allowed.contains(&true) || parts.iter().zip(allowed).any(|(&chosen, allowed)| chosen && !allowed) {
                     self.say(l.pick(texts::restore::STOCK_NOTE), now);
                 } else if !parts.contains(&true) {
@@ -815,6 +833,7 @@ impl App {
             // not it is open, but not while it is being opened or erased.
             Confirm::Filesystem => {
                 let row = self.fs_row().expect("the page of a partition shows one that was read");
+                if row.inspect_only { return fx; }
                 let data = row.name == DATA_PARTITION;
                 match (&self.state.fs_action, &self.state.data) {
                     (_, Data::Opening) if data => self.say(l.pick(DATA_OPENING), now),

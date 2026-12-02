@@ -78,6 +78,11 @@ pub struct Options {
     /// Prepare the read-only system alias for Magisk on Raphael retrofit.
     /// Presence of this callback also enables retrofit package and image handling.
     pub prepare_raphael_system: Option<fn() -> anyhow::Result<RaphaelSystem>>,
+    pub check_raphael_dynamic: Option<fn() -> anyhow::Result<[u64; 2]>>,
+    pub prepare_raphael_legacy_ota: Option<fn() -> anyhow::Result<()>>,
+    pub check_raphael_static: Option<fn() -> anyhow::Result<[u64; 2]>>,
+    pub prepare_raphael_static: Option<fn() -> anyhow::Result<()>>,
+    pub raphael_waiting_for_rom: bool,
 }
 
 /// What the installer tells the screen, in the order it happens.

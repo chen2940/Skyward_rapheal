@@ -64,6 +64,10 @@ pub struct DeviceConfig {
     /// Raphael community single-slot retrofit with metadata on physical system.
     #[serde(default)]
     pub raphael_retrofit: bool,
+    #[serde(default)]
+    pub raphael_dual_layout: bool,
+    #[serde(skip)]
+    pub raphael_waiting_for_rom: bool,
     #[serde(default, rename = "service")]
     pub services: Vec<Service>,
     /// The vibration motor's click, on phones that have one.
@@ -539,6 +543,14 @@ pub fn codename(text: &str) -> Result<String> {
 }
 
 impl DeviceConfig {
+    pub fn raphael_image(&self) -> bool {
+        self.raphael_dual_layout || self.raphael_retrofit
+    }
+
+    pub fn uses_raphael_ramdisk_for_wlan(&self) -> bool {
+        self.raphael_image()
+    }
+
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let p = path.as_ref();
         let text = std::fs::read_to_string(p)
@@ -548,6 +560,7 @@ impl DeviceConfig {
 
     pub fn parse(text: &str) -> Result<Self> {
         let cfg: DeviceConfig = toml::from_str(text).context("parse device config")?;
+        ensure!(!cfg.raphael_dual_layout || cfg.raphael_retrofit, "raphael_dual_layout requires the Raphael retrofit base");
         if cfg.raphael_retrofit {
             ensure!(cfg.device.codename == "raphael" && !cfg.device.ab && !cfg.standalone_vendor
                 && cfg.display.boot_font.is_none(),
@@ -985,11 +998,24 @@ mod tests {
     #[test]
     fn raphael_sends_the_stock_enable_command_after_loading_wlan() {
         let cfg = DeviceConfig::parse(include_str!("../../../devices/local/raphael.toml")).unwrap();
+        assert!(!cfg.uses_raphael_ramdisk_for_wlan());
         let wlan = cfg.wlan.unwrap();
         assert_eq!(cfg.modules.sources, ["vendor"]);
         assert_eq!(wlan.modules, ["qca_cld3_wlan"]);
         assert!(wlan.raphael_radio);
         assert_eq!(wlan.writes, [Write { path: "/dev/wlan".into(), value: "ON\0".into() }]);
+    }
+
+    #[test]
+    fn raphael_dual_keeps_the_same_wlan_runtime_in_both_layouts() {
+        let profile = include_str!("../../../devices/local/raphael-dynamic.toml");
+        assert!(DeviceConfig::parse(profile).unwrap().uses_raphael_ramdisk_for_wlan());
+        let mut cfg = DeviceConfig::parse(&format!("raphael_dual_layout = true\n{profile}")).unwrap();
+        assert!(cfg.uses_raphael_ramdisk_for_wlan());
+        cfg.raphael_retrofit = false;
+        cfg.standalone_vendor = true;
+        assert!(cfg.uses_raphael_ramdisk_for_wlan());
+        assert!(cfg.wlan.unwrap().modules.is_empty());
     }
 
     #[test]

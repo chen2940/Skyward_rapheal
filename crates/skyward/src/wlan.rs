@@ -105,11 +105,11 @@ impl Worker {
     /// driver's modules are found in, `libraries` the bundle of the vendor
     /// interface's libraries, and `servers` where the DNS servers the
     /// network gives are kept for whoever looks names up.
-    pub fn start(cfg: Config, retrofit: bool, modules: Vec<PathBuf>, libraries: Option<PathBuf>, servers: Servers) -> Result<Worker> {
+    pub fn start(cfg: Config, raphael_ramdisk: bool, modules: Vec<PathBuf>, libraries: Option<PathBuf>, servers: Servers) -> Result<Worker> {
         let (inbox, asked) = worker::telling().context("make the WLAN thread's inbox")?;
         let back = inbox.clone();
         let worker = worker::Worker::start("wlan", move |tell| {
-            let mut s = Station { cfg, retrofit, modules, libraries, servers, state: Wlan::default(), running: None, back, tell };
+            let mut s = Station { cfg, raphael_ramdisk, modules, libraries, servers, state: Wlan::default(), running: None, back, tell };
             s.run(&asked);
         })?;
         Ok(Worker { inbox, worker, partition_use: Arc::new(()) })
@@ -209,7 +209,7 @@ impl Held {
 
 struct Station {
     cfg: Config,
-    retrofit: bool,
+    raphael_ramdisk: bool,
     modules: Vec<PathBuf>,
     libraries: Option<PathBuf>,
     servers: Servers,
@@ -319,7 +319,7 @@ impl Station {
     }
 
     fn start(&self, partition_use: Arc<()>) -> Result<Running> {
-        let radio = bring_up(&self.cfg, self.retrofit, &self.modules)?;
+        let radio = bring_up(&self.cfg, self.raphael_ramdisk, &self.modules)?;
         let mut child = start_supplicant(&self.cfg, self.libraries.as_deref())?;
         let socket = Path::new(HOME).join("sockets").join(&self.cfg.interface);
         let connected = (|| -> Result<(Control, Control)> {
@@ -658,9 +658,10 @@ impl Station {
 
 /// Load the driver where its interface is not there yet, and bring the
 /// interface up.
-fn bring_up(cfg: &Config, retrofit: bool, modules: &[PathBuf]) -> Result<Option<crate::raphael_radio::Radio>> {
+fn bring_up(cfg: &Config, raphael_ramdisk: bool, modules: &[PathBuf]) -> Result<Option<crate::raphael_radio::Radio>> {
     let net = Path::new("/sys/class/net").join(&cfg.interface);
-    let owned_module = cfg.raphael_radio && !Path::new("/sys/module/wlan").exists();
+    let builtin = cfg.modules.is_empty();
+    let owned_module = cfg.raphael_radio && !builtin && !net.exists() && !Path::new("/sys/module/wlan").exists();
     if !net.exists() {
         for file in &cfg.firmware {
             place(file)?;
@@ -669,7 +670,7 @@ fn bring_up(cfg: &Config, retrofit: bool, modules: &[PathBuf]) -> Result<Option<
             skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
         }
     }
-    let radio = cfg.raphael_radio.then(|| crate::raphael_radio::Radio::start(owned_module, retrofit)).transpose()?;
+    let radio = cfg.raphael_radio.then(|| crate::raphael_radio::Radio::start(owned_module, raphael_ramdisk, builtin)).transpose()?;
     if !net.exists() {
         for w in &cfg.writes {
             let path = Path::new(&w.path);

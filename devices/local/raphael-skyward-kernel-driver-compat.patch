@@ -1,0 +1,135 @@
+diff --git a/include/linux/seq_file.h b/include/linux/seq_file.h
+--- a/include/linux/seq_file.h
++++ b/include/linux/seq_file.h
+@@ -139,5 +139,19 @@
+ void *__seq_open_private(struct file *, const struct seq_operations *, int);
+ int seq_open_private(struct file *, const struct seq_operations *, int);
+ int seq_release_private(struct inode *, struct file *);
+ 
++#define DEFINE_SHOW_ATTRIBUTE(__name)                                    \
++static int __name ## _open(struct inode *inode, struct file *file)       \
++{                                                                       \
++	return single_open(file, __name ## _show, inode->i_private);      \
++}                                                                       \
++                                                                        \
++static const struct file_operations __name ## _fops = {                  \
++	.owner = THIS_MODULE,                                            \
++	.open = __name ## _open,                                         \
++	.read = seq_read,                                                \
++	.llseek = seq_lseek,                                             \
++	.release = single_release,                                      \
++}
++
+ static inline struct user_namespace *seq_user_ns(struct seq_file *seq)
+diff --git a/include/uapi/linux/magic.h b/include/uapi/linux/magic.h
+--- a/include/uapi/linux/magic.h
++++ b/include/uapi/linux/magic.h
+@@ -74,3 +74,5 @@
+ #define BINFMTFS_MAGIC          0x42494e4d
+ #define DEVPTS_SUPER_MAGIC	0x1cd1
++#define BINDERFS_SUPER_MAGIC	0x6c6f6f70
+ #define FUTEXFS_SUPER_MAGIC	0xBAD1DEA
++#define EROFS_SUPER_MAGIC_V1	0xE0F5E1E2
+diff --git a/fs/erofs/internal.h b/fs/erofs/internal.h
+--- a/fs/erofs/internal.h
++++ b/fs/erofs/internal.h
+@@ -61,5 +61,6 @@
+ 	/* the dedicated workstation for compression */
+ 	struct radix_tree_root workstn_tree;
++	spinlock_t workstn_lock;
+ 
+ 	/* strategy of sync decompression (false - auto, true - force on) */
+ 	bool readahead_sync_decompress;
+@@ -161,5 +162,5 @@
+ static inline int erofs_wait_on_workgroup_freezed(struct erofs_workgroup *grp)
+ {
+-	return atomic_cond_read_relaxed(&grp->refcount,
++	return atomic_cond_read_acquire(&grp->refcount,
+ 					VAL != EROFS_LOCKED_MAGIC);
+ }
+diff --git a/fs/erofs/super.c b/fs/erofs/super.c
+--- a/fs/erofs/super.c
++++ b/fs/erofs/super.c
+@@ -574 +574,2 @@
+ 	INIT_RADIX_TREE(&sbi->workstn_tree, GFP_ATOMIC);
++	spin_lock_init(&sbi->workstn_lock);
+diff --git a/fs/erofs/utils.c b/fs/erofs/utils.c
+--- a/fs/erofs/utils.c
++++ b/fs/erofs/utils.c
+@@ -8 +8,0 @@
+-#include <linux/xarray.h>
+@@ -88 +87 @@
+-	xa_lock(&sbi->workstn_tree);
++	spin_lock(&sbi->workstn_lock);
+@@ -105 +104 @@
+-	xa_unlock(&sbi->workstn_tree);
++	spin_unlock(&sbi->workstn_lock);
+@@ -171 +170 @@
+-	xa_lock(&sbi->workstn_tree);
++	spin_lock(&sbi->workstn_lock);
+@@ -189 +188 @@
+-	xa_unlock(&sbi->workstn_tree);
++	spin_unlock(&sbi->workstn_lock);
+diff --git a/fs/erofs/zdata.c b/fs/erofs/zdata.c
+--- a/fs/erofs/zdata.c
++++ b/fs/erofs/zdata.c
+@@ -9 +9,0 @@
+-#include <linux/overflow.h>
+@@ -11,0 +11,17 @@
++static void attach_page_private(struct page *page, void *data)
++{
++	get_page(page);
++	set_page_private(page, (unsigned long)data);
++	SetPagePrivate(page);
++}
++
++static void detach_page_private(struct page *page)
++{
++	if (!PagePrivate(page))
++		return;
++	ClearPagePrivate(page);
++	set_page_private(page, 0);
++	put_page(page);
++}
++
++
+@@ -50 +66,2 @@
+-		size = struct_size(a, compressed_pages, pcs->maxpages);
++		size = sizeof(*a) +
++			pcs->maxpages * sizeof(a->compressed_pages[0]);
+diff --git a/include/soc/qcom/icnss.h b/include/soc/qcom/icnss.h
+--- a/include/soc/qcom/icnss.h
++++ b/include/soc/qcom/icnss.h
+@@ -144,2 +144,3 @@
+ extern bool icnss_is_fw_down(void);
+ extern bool icnss_is_rejuvenate(void);
++extern bool icnss_is_pdr(void);
+diff --git a/drivers/soc/qcom/icnss_private.h b/drivers/soc/qcom/icnss_private.h
+--- a/drivers/soc/qcom/icnss_private.h
++++ b/drivers/soc/qcom/icnss_private.h
+@@ -158,3 +158,4 @@
+ 	ICNSS_MODE_ON,
+ 	ICNSS_BLOCK_SHUTDOWN,
++	ICNSS_PDR,
+ };
+diff --git a/drivers/soc/qcom/icnss.c b/drivers/soc/qcom/icnss.c
+--- a/drivers/soc/qcom/icnss.c
++++ b/drivers/soc/qcom/icnss.c
+@@ -643 +643,7 @@
+ EXPORT_SYMBOL(icnss_is_rejuvenate);
++
++bool icnss_is_pdr(void)
++{
++	return penv && test_bit(ICNSS_PDR, &penv->state);
++}
++EXPORT_SYMBOL(icnss_is_pdr);
+@@ -956,3 +962,4 @@
+ 
+ 	clear_bit(ICNSS_REJUVENATE, &priv->state);
+ 	clear_bit(ICNSS_PD_RESTART, &priv->state);
++	clear_bit(ICNSS_PDR, &priv->state);
+@@ -1466,3 +1473,4 @@
+ 		      *state, priv->state, icnss_pdr_cause[cause]);
+ event_post:
++	set_bit(ICNSS_PDR, &priv->state);
+ 	if (!test_bit(ICNSS_FW_DOWN, &priv->state)) {

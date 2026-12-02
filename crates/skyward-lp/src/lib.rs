@@ -353,10 +353,14 @@ fn align(device: &BlockDevice, sector: u64) -> Result<u64> {
 /// replaced by its backup, and the damage is listed in `damaged`.
 pub fn read(super_dev: &Path, slot: u32) -> Result<Metadata> {
     let file = File::open(super_dev).with_context(|| format!("open {}", super_dev.display()))?;
+    read_from(&file, slot).with_context(|| format!("read LP metadata from {}", super_dev.display()))
+}
+
+pub fn read_from(file: &File, slot: u32) -> Result<Metadata> {
     let at = |offset: u64, len: usize| -> Result<Vec<u8>> {
         let mut buf = vec![0u8; len];
         file.read_exact_at(&mut buf, offset)
-            .with_context(|| format!("read {len} bytes at {offset} in {}", super_dev.display()))?;
+            .with_context(|| format!("read {len} bytes at {offset}"))?;
         Ok(buf)
     };
 
@@ -420,36 +424,43 @@ pub fn is_geometry(block: &[u8]) -> bool {
 /// them reads at every moment of the writing; then the primary copy is
 /// written, and the backup after it.
 pub fn write(super_dev: &Path, md: &Metadata, slots: &[u32]) -> Result<()> {
-    let blob = serialize(md)?;
     let mut file = OpenOptions::new().read(true).write(true).open(super_dev).with_context(|| format!("open {}", super_dev.display()))?;
-    let size = file.seek(SeekFrom::End(0)).with_context(|| format!("find the size of {}", super_dev.display()))?;
+    write_to(&mut file, md, slots).with_context(|| format!("write LP metadata to {}", super_dev.display()))
+}
+
+pub fn write_to(file: &mut File, md: &Metadata, slots: &[u32]) -> Result<()> {
+    let blob = serialize(md)?;
+    let size = file.seek(SeekFrom::End(0)).context("find the size of the LP backing device")?;
     let read = |file: &File, offset: u64, len: usize| -> Result<Vec<u8>> {
         let mut buf = vec![0u8; len];
-        file.read_exact_at(&mut buf, offset).with_context(|| format!("read {len} bytes at {offset} in {}", super_dev.display()))?;
+        file.read_exact_at(&mut buf, offset).with_context(|| format!("read {len} bytes at {offset}"))?;
         Ok(buf)
     };
     let put = |file: &File, offset: u64, bytes: &[u8]| -> Result<()> {
-        file.write_all_at(bytes, offset).with_context(|| format!("write {} bytes at {offset} in {}", bytes.len(), super_dev.display()))?;
-        file.sync_data().with_context(|| format!("flush {}", super_dev.display()))
+        file.write_all_at(bytes, offset).with_context(|| format!("write {} bytes at {offset}", bytes.len()))?;
+        file.sync_data().context("flush LP metadata")
     };
-    let geometry = Geometry::parse(&read(&file, RESERVED_BYTES, GEOMETRY_SIZE as usize)?)
-        .or_else(|_| Geometry::parse(&read(&file, RESERVED_BYTES + GEOMETRY_SIZE, GEOMETRY_SIZE as usize)?))
-        .with_context(|| format!("read the geometry of {}", super_dev.display()))?;
-    ensure!(geometry == md.geometry, "{} is laid out as {geometry:?}, and the metadata as {:?}", super_dev.display(), md.geometry);
+    let geometry = Geometry::parse(&read(file, RESERVED_BYTES, GEOMETRY_SIZE as usize)?)
+        .or_else(|_| Geometry::parse(&read(file, RESERVED_BYTES + GEOMETRY_SIZE, GEOMETRY_SIZE as usize)?))
+        .context("read the geometry of the LP backing device")?;
+    ensure!(geometry == md.geometry, "backing device geometry is {geometry:?}, and the metadata uses {:?}", md.geometry);
     let max = geometry.metadata_max_size as usize;
     ensure!(blob.len() <= max, "the metadata takes {} bytes, and a copy of it {max} at most", blob.len());
-    check(md, size).with_context(|| format!("the metadata does not fit {}", super_dev.display()))?;
+    check(md, size).context("the metadata does not fit the LP backing device")?;
     for &slot in slots {
         ensure!(slot < geometry.metadata_slot_count, "metadata slot {slot} does not exist; super keeps {}", geometry.metadata_slot_count);
         let (primary, backup) = (geometry.primary_offset(slot), geometry.backup_offset(slot));
-        let (first, second) = (copy(&geometry, &read(&file, primary, max)?), copy(&geometry, &read(&file, backup, max)?));
+        let (first, second) = (copy(&geometry, &read(file, primary, max)?), copy(&geometry, &read(file, backup, max)?));
         match (&first, &second) {
-            (Some(first), second) if second.as_ref() != Some(first) => put(&file, backup, first)?,
-            (None, Some(second)) => put(&file, primary, second)?,
+            (Some(first), second) if second.as_ref() != Some(first) => put(file, backup, first)?,
+            (None, Some(second)) => put(file, primary, second)?,
             _ => {}
         }
-        put(&file, primary, &blob)?;
-        put(&file, backup, &blob)?;
+        put(file, primary, &blob)?;
+        put(file, backup, &blob)?;
+        for offset in [primary, backup] {
+            ensure!(read(file, offset, blob.len())? == blob, "LP metadata for slot {slot} did not read back at {offset}");
+        }
     }
     Ok(())
 }
@@ -571,6 +582,17 @@ fn serialize(md: &Metadata) -> Result<Vec<u8>> {
 }
 
 impl Geometry {
+    fn encode(&self) -> Vec<u8> {
+        let mut raw = RawGeometry::new_zeroed();
+        raw.magic = U32::new(GEOMETRY_MAGIC);
+        raw.struct_size = U32::new(size_of::<RawGeometry>() as u32);
+        raw.metadata_max_size = U32::new(self.metadata_max_size);
+        raw.metadata_slot_count = U32::new(self.metadata_slot_count);
+        raw.logical_block_size = U32::new(self.logical_block_size);
+        raw.checksum = sha256(raw.as_bytes());
+        raw.as_bytes().to_vec()
+    }
+
     fn parse(block: &[u8]) -> Result<Geometry> {
         let (raw, _) = RawGeometry::read_from_prefix(block).map_err(|_| anyhow!("short geometry block"))?;
         ensure!(raw.magic.get() == GEOMETRY_MAGIC, "bad magic {:#x}", raw.magic.get());

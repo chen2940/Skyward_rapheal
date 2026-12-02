@@ -11,7 +11,7 @@ use std::os::fd::RawFd;
 
 pub enum Job {
     /// Open the partition as far as it opens with nothing a user knows.
-    Open { allow_old_userdata: bool, raphael_retrofit: bool },
+    Open { allow_old_userdata: bool, raphael_retrofit: bool, raphael_dual_layout: bool },
     /// Open the own files of `user` with what they entered at their screen
     /// lock; `closed` are the users whose own files are still closed.
     Unlock { closed: Vec<Closed>, user: u32, credential: Vec<u8> },
@@ -34,7 +34,9 @@ impl Decryptor {
     pub fn start(job: Job) -> Result<Decryptor> {
         let worker = Worker::start("decrypt", move |tell| {
             tell.tell(match job {
-                Job::Open { allow_old_userdata, raphael_retrofit } => Ended::Opened(open_data(allow_old_userdata, raphael_retrofit)),
+                Job::Open { allow_old_userdata, raphael_retrofit, raphael_dual_layout } => {
+                    Ended::Opened(open_data(allow_old_userdata, raphael_retrofit, raphael_dual_layout))
+                }
                 Job::Unlock { closed, user, credential } => {
                     Ended::Unlocked(unlock_data(&closed, user, &credential))
                 }
@@ -88,8 +90,16 @@ fn legacy_ice() -> Result<bool, String> {
         .map_err(|err| format!("{err:#}"))
 }
 
-pub fn open_data(allow_old_userdata: bool, raphael_retrofit: bool) -> Result<Opening, String> {
+pub fn open_data(allow_old_userdata: bool, raphael_retrofit: bool, raphael_dual_layout: bool) -> Result<Opening, String> {
+    if skyward_block::fstab::raphael_waiting_for_rom() {
+        return data::open_without_credential(None, true).map_err(|error| format!("{error:#}"));
+    }
     if legacy_ice()? {
+        if raphael_dual_layout && !raphael_retrofit
+            && let Some(opening) = skyward_crypto::legacy_ice::open_uninitialized_userdata().map_err(|error| format!("{error:#}"))?
+        {
+            return Ok(opening);
+        }
         let old_userdata = (|| -> Result<_> {
             if skyward_crypto::legacy_ice::has_userdata()? {
                 return Ok(None);

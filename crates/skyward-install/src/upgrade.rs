@@ -39,25 +39,48 @@ pub fn check(image: &[u8], codename: &str) -> Result<()> {
     Ok(())
 }
 
-/// Check the device profile separately from the codename shared with the static edition.
-pub fn check_raphael_retrofit(image: &[u8]) -> Result<()> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Profile {
+    Slotted,
+    RaphaelRetrofit,
+    RaphaelDual,
+}
+
+impl Profile {
+    pub fn for_device(config: &skyward_config::DeviceConfig) -> Self {
+        if config.raphael_dual_layout { Self::RaphaelDual }
+        else if config.raphael_retrofit { Self::RaphaelRetrofit }
+        else { Self::Slotted }
+    }
+
+    pub fn release_device(self) -> Option<&'static str> {
+        match self {
+            Self::Slotted => None,
+            Self::RaphaelRetrofit => Some("raphael-dynamic"),
+            Self::RaphaelDual => Some("raphael-dual"),
+        }
+    }
+}
+
+pub fn check_raphael(image: &[u8], profile: Profile) -> Result<()> {
     let config = image::device_config(&mut Cursor::new(image)).context("look into the image")?.context("the image is not Skyward")?;
     let config = skyward_config::DeviceConfig::parse(std::str::from_utf8(&config)?).context("read the image's device configuration")?;
-    ensure!(config.device.codename == "raphael" && !config.device.ab && config.raphael_retrofit,
-        "the image is not Skyward for single-slot Raphael retrofit");
+    ensure!(profile.release_device().is_some() && config.device.codename == "raphael" && !config.device.ab
+        && Profile::for_device(&config) == profile, "the image is not Skyward for {profile:?}");
+    ensure!(image.len() as u64 == RAPHAEL_RECOVERY_SIZE, "Raphael requires a full 64 MiB recovery image");
     Ok(())
 }
 
-pub fn write_raphael_retrofit(dir: &Path, image: &[u8], progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
+pub fn write_raphael(dir: &Path, image: &[u8], progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
     use skyward_block::{devnum, mount, size_bytes};
-    ensure!(image.len() as u64 == RAPHAEL_RECOVERY_SIZE, "Raphael retrofit requires a full 64 MiB recovery image");
-    ensure!(skyward_vab::current_slot()?.is_none(), "Raphael retrofit requires an unslotted device");
+    ensure!(image.len() as u64 == RAPHAEL_RECOVERY_SIZE, "Raphael requires a full 64 MiB recovery image");
+    ensure!(skyward_vab::current_slot()?.is_none(), "Raphael requires an unslotted device");
     for name in ["recovery_a", "recovery_b", "boot_a", "boot_b", "super"] {
         ensure!(!dir.join(name).try_exists()?, "{name} indicates a different layout");
     }
     let device = dir.join(PARTITION);
     let number = devnum(&device)?;
-    ensure!(size_bytes(&device)? == RAPHAEL_RECOVERY_SIZE, "Raphael retrofit requires a 64 MiB recovery partition");
+    ensure!(size_bytes(&device)? == RAPHAEL_RECOVERY_SIZE, "Raphael requires a 64 MiB recovery partition");
     ensure!(mount::points_of(number)?.is_empty() && !mount::holders()?.contains_key(&number),
         "recovery is in use");
     image::flash(&mut Cursor::new(image), image.len() as u64, &[device], progress)
@@ -128,14 +151,30 @@ mod tests {
     }
 
     #[test]
-    fn a_raphael_update_requires_the_single_slot_retrofit_profile() {
+    fn a_raphael_update_requires_the_matching_single_slot_profile() {
         let retrofit = include_str!("../../../devices/local/raphael-dynamic.toml");
         let stock = include_str!("../../../devices/local/raphael.toml");
-        assert!(check_raphael_retrofit(&skyward_with_config(retrofit)).is_ok());
-        assert!(check_raphael_retrofit(&skyward_with_config(stock)).is_err());
+        let dual = format!("raphael_dual_layout = true\n{retrofit}");
+        let full = |profile: &str| {
+            let mut image = skyward_with_config(profile);
+            image.resize(RAPHAEL_RECOVERY_SIZE as usize, 0);
+            image
+        };
+        assert!(check_raphael(&full(retrofit), Profile::RaphaelRetrofit).is_ok());
+        assert!(check_raphael(&full(&dual), Profile::RaphaelDual).is_ok());
+        assert!(check_raphael(&full(retrofit), Profile::RaphaelDual).is_err());
+        assert!(check_raphael(&full(&dual), Profile::RaphaelRetrofit).is_err());
+        assert!(check_raphael(&full(stock), Profile::RaphaelDual).is_err());
+        assert!(check_raphael(&skyward_with_config(&dual), Profile::RaphaelDual).is_err());
         let slotted = retrofit.replace("ab = false", "ab = true");
-        assert!(check_raphael_retrofit(&skyward_with_config(&slotted)).is_err());
-        assert!(check_raphael_retrofit(&skyward_for("ishtar")).is_err());
+        assert!(check_raphael(&full(&slotted), Profile::RaphaelRetrofit).is_err());
+        assert!(check_raphael(&skyward_for("ishtar"), Profile::RaphaelRetrofit).is_err());
+
+        let mut config = skyward_config::DeviceConfig::parse(&dual).unwrap();
+        assert_eq!(Profile::for_device(&config), Profile::RaphaelDual);
+        config.raphael_retrofit = false;
+        config.standalone_vendor = true;
+        assert_eq!(Profile::for_device(&config), Profile::RaphaelDual);
     }
 
     /// Recovery partitions of `size` bytes holding `a` and `b`.

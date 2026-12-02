@@ -98,9 +98,10 @@ fn phone_filesystems(open: bool) -> Vec<FsRow> {
             mount_point: "/data".into(),
             filesystem: open.then(|| "f2fs".into()),
             size: 237_498_597_376,
+            inspect_only: false,
             others: Vec::new(),
         },
-        FsRow { name: "metadata".into(), mount_point: "/metadata".into(), filesystem: Some("f2fs".into()), size: 64 << 20, others: Vec::new() },
+        FsRow { name: "metadata".into(), mount_point: "/metadata".into(), filesystem: Some("f2fs".into()), size: 64 << 20, inspect_only: false, others: Vec::new() },
     ]
 }
 
@@ -354,7 +355,7 @@ fn main() -> Result<()> {
 
     // The pages the remaining features open, each with what it would show.
     let made = |place, made, size, parts, system: &str| {
-        let held = Held { made, size, parts, device: cfg.device.codename.clone(), system: Some(system.into()), slot: Some(Slot::B) };
+        let held = Held { made, size, parts, device: cfg.device.codename.clone(), system: Some(system.into()), slot: Some(Slot::B), raphael_layout: None };
         BackupEntry { place, name: fmt::stamp(made, State::default().zone()), held: Ok(held) }
     };
     let backups = vec![
@@ -692,6 +693,7 @@ fn main() -> Result<()> {
                 mount_point: "/cache".into(),
                 filesystem: Some("ext4".into()),
                 size: 512 << 20,
+                inspect_only: false,
                 others: vec!["f2fs".into()],
             });
             app.set_filesystems(Ok(rows));

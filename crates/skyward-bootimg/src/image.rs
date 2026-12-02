@@ -36,6 +36,17 @@ impl BootImage {
         }
     }
 
+    pub fn replace_v1_recovery_payload(&mut self, kernel: Vec<u8>, table: Vec<u8>) -> Result<()> {
+        let Layout::Legacy { second, dtbo, .. } = &mut self.layout else {
+            bail!("replacement requires a v1 recovery image");
+        };
+        ensure!(second.is_empty(), "unexpected v1 second-stage image");
+        ensure!(!kernel.is_empty() && !table.is_empty(), "empty recovery payload");
+        self.kernel = kernel;
+        *dtbo = table;
+        Ok(())
+    }
+
     pub fn os_version_patch(&self) -> impl std::fmt::Debug + '_ {
         match &self.layout {
             Layout::Modern(h) => &h.osversionpatch,
@@ -43,11 +54,24 @@ impl BootImage {
         }
     }
 
+    pub fn copy_recovery_version_from(&mut self, reference: &Self) -> Result<()> {
+        ensure!(self.header_version() == 1 && reference.header_version() == 1,
+            "copying the recovery version requires two v1 boot headers");
+        let (Layout::Legacy { header, .. }, Layout::Legacy { header: source, .. }) =
+            (&mut self.layout, &reference.layout) else { unreachable!() };
+        header.osversionpatch = source.osversionpatch;
+        Ok(())
+    }
+
     /// Read the image format used by standalone recovery partitions as well
     /// as modern images. Dual-system boot handling uses `parse` instead.
     pub fn read_recovery(path: &Path) -> Result<Self> {
         let bytes = fs::read(path).with_context(|| format!("read {}", path.display()))?;
-        Self::parse_image(&bytes, true).with_context(|| format!("read {}", path.display()))
+        Self::parse_recovery(&bytes).with_context(|| format!("read {}", path.display()))
+    }
+
+    pub fn parse_recovery(bytes: &[u8]) -> Result<Self> {
+        Self::parse_image(bytes, true)
     }
 
     pub fn read(path: &Path) -> Result<Self> {
@@ -177,5 +201,26 @@ mod tests {
         assert_eq!(&bytes[PAGE * 5..PAGE * 5 + 4], b"dtbo");
         assert_eq!(&bytes[576..596], &[151, 33, 241, 101, 237, 58, 186, 27, 107, 100, 254, 135, 30, 218, 25, 45, 99, 203, 35, 219]);
         assert_eq!(BootImage::parse_image(&bytes, true).unwrap().ramdisk, image.ramdisk);
+    }
+
+    #[test]
+    fn copying_the_stock_recovery_version_preserves_the_base_payload() {
+        let mut base = vec![0; PAGE * 3];
+        base[..8].copy_from_slice(b"ANDROID!");
+        for (offset, value) in [(8, 3u32), (16, 3), (36, PAGE as u32), (40, 1), (44, 0xc75d263c), (1644, 1648)] {
+            base[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        base[PAGE..PAGE + 3].copy_from_slice(b"elf");
+        base[PAGE * 2..PAGE * 2 + 3].copy_from_slice(b"old");
+        let mut raw_reference = base.clone();
+        raw_reference[44..48].copy_from_slice(&0x1600015au32.to_le_bytes());
+        raw_reference[PAGE..PAGE + 3].copy_from_slice(b"new");
+        let reference = BootImage::parse_recovery(&raw_reference).unwrap();
+        let mut destination = BootImage::parse_recovery(&base).unwrap();
+        destination.copy_recovery_version_from(&reference).unwrap();
+        let output = destination.to_bytes().unwrap();
+        assert_eq!(&output[44..48], &raw_reference[44..48]);
+        assert_eq!(&output[PAGE..PAGE + 3], b"elf");
+        assert_eq!(&output[PAGE * 2..PAGE * 2 + 3], b"old");
     }
 }

@@ -7,17 +7,18 @@ use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-static HELPER: AtomicU32 = AtomicU32::new(0);
+static HELPER: Mutex<Option<Child>> = Mutex::new(None);
+const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 const LOG: &str = "/skyward/run/raphael-keys.log";
 const BY_NAME: &str = "/dev/block/bootdevice/by-name";
-const VENDOR: &str = "/dev/block/bootdevice/by-name/vendor";
+const VENDOR: &str = skyward_block::loopdev::RAPHAEL_OLD_VENDOR;
 const MIB: u64 = 1024 * 1024;
-const OLD_VENDOR_BYTES: u64 = 1536 * MIB;
-const OLD_SYSTEM_BYTES: u64 = 3584 * MIB;
+const OLD_VENDOR_BYTES: u64 = skyward_block::loopdev::RAPHAEL_OLD_SYSTEM_OFFSET;
+const OLD_SYSTEM_BYTES: u64 = skyward_block::loopdev::RAPHAEL_OLD_SYSTEM_LENGTH;
 const SECTOR: u64 = 512;
 
 /// sysfs uses 512-byte sectors even when the disk's GPT uses 4096-byte LBAs.
@@ -101,10 +102,18 @@ pub fn private_mounts() -> std::io::Result<()> {
     Ok(())
 }
 
-pub struct Services(Child);
+pub struct Services;
 
 impl Services {
-    pub fn start() -> Result<Self> {
+    pub fn ensure_started() -> Result<()> {
+        let mut helper = HELPER.lock().map_err(|_| anyhow::anyhow!("Raphael Keymaster service lock was poisoned"))?;
+        if let Some(child) = helper.as_mut() {
+            if !leader_exited(child.id() as libc::pid_t)? {
+                return Ok(());
+            }
+            stop_child(child).context("clean up the exited stock Raphael Keymaster services")?;
+            *helper = None;
+        }
         let log = fs::File::create(LOG).context("open the Raphael Keymaster log")?;
         let mut command = Command::new("/system/bin/sh");
         command.args(["-c", include_str!("raphael_keys.sh"), "raphael-keys"])
@@ -122,34 +131,79 @@ impl Services {
                 private_mounts()
             });
         }
-        let child = command.spawn().context("start the stock Raphael Keymaster services")?;
-        HELPER.store(child.id(), Ordering::Release);
-        Ok(Self(child))
+        *helper = Some(command.spawn().context("start the stock Raphael Keymaster services")?);
+        Ok(())
+    }
+
+    pub fn stop() -> Result<()> {
+        let mut helper = HELPER.lock().map_err(|_| anyhow::anyhow!("Raphael Keymaster service lock was poisoned"))?;
+        if let Some(child) = helper.as_mut() {
+            stop_child(child).context("stop the stock Raphael Keymaster services")?;
+            *helper = None;
+        }
+        Ok(())
     }
 }
 
 impl Drop for Services {
     fn drop(&mut self) {
-        HELPER.store(0, Ordering::Release);
-        let pid = self.0.id() as libc::pid_t;
-        if matches!(self.0.try_wait(), Ok(None)) {
-            unsafe { libc::kill(pid, libc::SIGTERM) };
-            let deadline = Instant::now() + Duration::from_secs(3);
-            while matches!(self.0.try_wait(), Ok(None)) && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(50));
-            }
-            if matches!(self.0.try_wait(), Ok(None)) {
-                unsafe { libc::kill(-pid, libc::SIGKILL) };
-            }
-        }
-        let _ = self.0.wait();
+        let _ = Self::stop();
     }
+}
+
+fn signal(pid: libc::pid_t, value: libc::c_int) -> std::io::Result<bool> {
+    if unsafe { libc::kill(pid, value) } == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) { Ok(false) } else { Err(error) }
+}
+
+fn leader_exited(pid: libc::pid_t) -> std::io::Result<bool> {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    loop {
+        if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) } == 0 {
+            return Ok(unsafe { info.si_pid() } == pid);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+fn stop_child(child: &mut Child) -> Result<()> {
+    let pid = child.id() as libc::pid_t;
+    signal(-pid, libc::SIGTERM)?;
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    while !leader_exited(pid)? && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    signal(-pid, libc::SIGKILL)?;
+    child.wait()?;
+    let deadline = Instant::now() + STOP_TIMEOUT;
+    while signal(-pid, 0)? {
+        ensure!(Instant::now() < deadline, "Raphael Keymaster process group {pid} has not exited");
+        thread::sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+pub fn stop_recovery_hal() -> Result<()> {
+    for service in ["gatekeeper-1-0-qti", "keymaster-4-1-qti", "qseecomd"] {
+        let state = format!("init.svc.{service}");
+        if !matches!(skyward_sys::prop(&state).as_deref(), None | Some("" | "stopped")) {
+            skyward_sys::set_prop("ctl.stop", service).with_context(|| format!("stop Raphael recovery service {service}"))?;
+            skyward_sys::wait_prop(&state, "stopped", STOP_TIMEOUT)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn with_binder<T>(work: impl FnOnce(&Binder) -> Result<T>) -> Result<T, String> {
     (|| {
-        let pid = HELPER.load(Ordering::Acquire);
-        ensure!(pid != 0, "the Raphael Keymaster services were not started");
+        let helper = HELPER.lock().map_err(|_| anyhow::anyhow!("Raphael Keymaster service lock was poisoned"))?;
+        let pid = helper.as_ref().context("the Raphael Keymaster services were not started")?.id();
         let root = format!("/proc/{pid}/root");
         let device = Path::new(&root).join("dev/skyward-keybinder/hwbinder");
         let deadline = Instant::now() + Duration::from_secs(13);
@@ -168,4 +222,42 @@ pub fn with_binder<T>(work: impl FnOnce(&Binder) -> Result<T>) -> Result<T, Stri
         };
         work(&binder)
     })().map_err(|err| format!("{err:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+
+    #[test]
+    fn stopping_the_helper_waits_for_its_worker_to_exit() {
+        let mut child = Command::new("/system/bin/sh")
+            .args(["-c", "sleep 30 & worker=$!; trap 'kill \"$worker\"; wait \"$worker\"; exit 0' TERM; echo \"$worker\"; wait \"$worker\""])
+            .process_group(0).stdout(Stdio::piped()).spawn().unwrap();
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+        let worker: libc::pid_t = ready.trim().parse().unwrap();
+        stop_child(&mut child).unwrap();
+        assert!(child.try_wait().unwrap().is_some());
+        assert_eq!(unsafe { libc::kill(worker, 0) }, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::ESRCH));
+    }
+
+    #[test]
+    fn stopping_the_helper_also_kills_workers_left_behind_by_the_leader() {
+        let mut child = Command::new("/system/bin/sh")
+            .args(["-c", "sleep 30 1>&2 & echo $!; exit 0"])
+            .process_group(0).stdout(Stdio::piped()).spawn().unwrap();
+        let mut ready = String::new();
+        BufReader::new(child.stdout.take().unwrap()).read_line(&mut ready).unwrap();
+        let worker: libc::pid_t = ready.trim().parse().unwrap();
+        let deadline = Instant::now() + STOP_TIMEOUT;
+        while !leader_exited(child.id() as libc::pid_t).unwrap() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(signal(worker, 0).unwrap());
+        stop_child(&mut child).unwrap();
+        assert!(!signal(worker, 0).unwrap());
+    }
 }

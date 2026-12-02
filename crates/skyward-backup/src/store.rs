@@ -7,8 +7,9 @@ use lz4_flex::frame::{BlockSize, FrameDecoder, FrameEncoder, FrameInfo};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use skyward_files::Ownership;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufReader, Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 /// The most one file holds: FAT, which USB drives often hold, takes no file
@@ -26,6 +27,15 @@ pub struct Stored {
     pub compressed: bool,
     /// The SHA-256 of what the part holds, in hex.
     pub sha256: String,
+}
+
+pub fn check_source_file(folder: &Path, name: &str) -> Result<()> {
+    let relative = Path::new(name);
+    ensure!(relative.file_name().is_some_and(|base| base == name), "invalid backup filename: {name}");
+    let path = folder.join(relative);
+    let meta = fs::symlink_metadata(&path).with_context(|| format!("stat {}", path.display()))?;
+    ensure!(meta.is_file() && meta.dev() == fs::metadata(folder)?.dev(), "{} is not a regular file on the backup volume", path.display());
+    Ok(())
 }
 
 /// Files in `folder` named `<name>.000` on, each cut at `limit` bytes and
@@ -242,6 +252,18 @@ mod tests {
     /// Bytes that compress some way but not all the way.
     fn sample(n: usize) -> Vec<u8> {
         (0..n).map(|i| (i % 251) as u8 ^ (i / 997) as u8).collect()
+    }
+
+    #[test]
+    fn restore_sources_are_direct_regular_files() {
+        let at = scratch("restore-source");
+        fs::write(at.join("boot.000"), b"image").unwrap();
+        std::os::unix::fs::symlink("boot.000", at.join("boot.001")).unwrap();
+        assert!(check_source_file(&at, "boot.000").is_ok());
+        for name in ["boot.001", "./boot.000", "../restore-source/boot.000", "boot.000/", "missing", ""] {
+            assert!(check_source_file(&at, name).is_err(), "accepted {name:?}");
+        }
+        fs::remove_dir_all(at).unwrap();
     }
 
     #[test]

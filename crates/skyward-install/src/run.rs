@@ -9,7 +9,7 @@ use crate::asked::Asked;
 use crate::blockmap::BlockMap;
 use crate::ffs::{Endpoints, Shared, Usb};
 use crate::fuse::{self, Fault, LocalFile, Mount};
-use crate::image::{self, Image, ImageKind, Layout, Place, Target};
+use crate::image::{self, Image, ImageKind, Layout, Place, RaphaelImageRoute, Target};
 use crate::keep::Kept;
 use crate::ota::{self, Log, Status};
 use crate::package::{self, Build, Package, Phone, RetrofitScript, Update};
@@ -432,13 +432,9 @@ fn conclude(done: Done, served: Result<Option<Fault>>, origin: Origin) -> Outcom
 /// of its file, where it is one on the phone.
 fn install<S>(ctx: &mut Context, mount: &Mount<S>, size: u64, file_name: Option<&str>) -> Result<Done> {
     let file = File::open(fuse::PACKAGE).context("open the package")?;
-    let package = package::identify(BufReader::with_capacity(1 << 16, file))?;
+    let retrofit = ctx.options.prepare_raphael_system.is_some();
+    let package = package::identify_for(BufReader::with_capacity(1 << 16, file), retrofit)?;
     let _ = kmsg(&format!("install: {}", describe(&package)));
-    if ctx.options.prepare_raphael_system.is_some() && !matches!(package, Package::Script | Package::Image(_) | Package::Unknown) {
-        return Ok(Done::Decided(failed(anyhow!(
-            "Raphael retrofit supports compatible update-binary ZIPs and partition images. This update format is unsupported."
-        ))));
-    }
     match package {
         Package::Update(update) => update_system(ctx, mount, &update),
         // The system asks for packages that install themselves, as Android's
@@ -450,9 +446,9 @@ fn install<S>(ctx: &mut Context, mount: &Mount<S>, size: u64, file_name: Option<
         }))),
         Package::Image(image) => flash_image(ctx, &image, file_name),
         Package::Script => {
-            let script = if ctx.options.prepare_raphael_system.is_some() {
+            let script = if retrofit || ctx.options.check_raphael_static.is_some() {
                 let file = File::open(fuse::PACKAGE).context("open the script package")?;
-                package::check_retrofit_script(BufReader::with_capacity(1 << 16, file))?
+                package::retrofit_script(BufReader::with_capacity(1 << 16, file))?
             } else {
                 RetrofitScript::Ordinary
             };
@@ -818,8 +814,8 @@ fn lines(from: impl Read, mut each: impl FnMut(&str) -> io::Result<()>) -> io::R
 /// system, and neither while an update is in flight, whose partitions
 /// they are.
 fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Result<Done> {
-    if ctx.options.prepare_raphael_system.is_some() {
-        return flash_raphael_image(ctx, image, file_name);
+    if let Some(route) = image::raphael_image_route(&ctx.options, image.kind) {
+        return flash_raphael_image(ctx, image, file_name, route);
     }
     let dir = Path::new(skyward_block::BY_NAME);
     let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
@@ -879,15 +875,15 @@ fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Res
     Ok(Done::Decided(Outcome::Flashed { partition, slots }))
 }
 
-fn flash_raphael_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Result<Done> {
-    ensure!(skyward_vab::current_slot()?.is_none(), "Raphael retrofit requires an unslotted device");
+fn flash_raphael_image(ctx: &mut Context, image: &Image, file_name: Option<&str>, route: RaphaelImageRoute) -> Result<Done> {
+    ensure!(skyward_vab::current_slot()?.is_none(), "Raphael image installation requires an unslotted device");
     if let Some(refusal) = short_of_charge(ctx.origin)? {
         return Ok(Done::Decided(Outcome::Refused(refusal)));
     }
     let dir = Path::new(skyward_block::BY_NAME);
-    ensure!(!dir.join("super").try_exists()?, "unexpected physical super on Raphael retrofit");
+    ensure!(!dir.join("super").try_exists()?, "unexpected physical super on Raphael");
     let layout = &image.layout;
-    let logical = matches!(image.kind, ImageKind::Filesystem(image::Filesystem::Ext4 | image::Filesystem::Erofs));
+    let logical = route == RaphaelImageRoute::Logical;
     let mut fitting = Vec::new();
     if logical {
         let metadata = raphael_metadata(dir)?;
@@ -1046,6 +1042,7 @@ fn run_script(ctx: &mut Context, size: u64, script: RetrofitScript) -> Result<Do
     if ctx.shared.cancelled() {
         return Ok(Done::Decided(Outcome::Cancelled));
     }
+    check_raphael_rom(&ctx.options, &script)?;
     // A script may write over any partition, so whoever is at the screen
     // agrees to it first; the system agreed to what it asked for.
     if !matches!(ctx.origin, Origin::Asked { .. }) {
@@ -1057,6 +1054,7 @@ fn run_script(ctx: &mut Context, size: u64, script: RetrofitScript) -> Result<Do
         }
     }
     let slot = skyward_vab::current_slot()?;
+    check_raphael_rom(&ctx.options, &script)?;
     if slot.is_none() {
         for dir in [skyward_block::BY_NAME, "/dev/block/bootdevice/by-name"] {
             ensure!(!Path::new(dir).join("super").try_exists()?, "cannot prepare dynamic partitions without a boot slot");
@@ -1068,12 +1066,20 @@ fn run_script(ctx: &mut Context, size: u64, script: RetrofitScript) -> Result<Do
         ensure!(slot.is_none(), "Raphael retrofit requires an unslotted device");
         match script {
             RetrofitScript::Magisk => Some(prepare().context("prepare Raphael's logical system for Magisk")?),
-            RetrofitScript::Ordinary => {
+            RetrofitScript::Ordinary | RetrofitScript::Dynamic(_) | RetrofitScript::Static(_) => {
                 detach_system(ctx)?;
+                if matches!(script, RetrofitScript::Dynamic(_)) {
+                    let prepare_legacy_ota = ctx.options.prepare_raphael_legacy_ota.context("no Raphael dynamic OTA handler")?;
+                    prepare_legacy_ota().context("prepare Raphael LP backing sizes for the dynamic installer")?;
+                }
                 None
             }
         }
     } else {
+        if matches!(script, RetrofitScript::Static(_)) {
+            let prepare = ctx.options.prepare_raphael_static.context("no Raphael static OTA handler")?;
+            prepare().context("release Raphael physical partitions for the static installer")?;
+        }
         None
     };
     let (code, wipe_cache) = match slot {
@@ -1081,6 +1087,30 @@ fn run_script(ctx: &mut Context, size: u64, script: RetrofitScript) -> Result<Do
         None => run_binary(ctx, true, system)?,
     };
     Ok(Done::Script { code, wipe_cache })
+}
+
+fn check_raphael_rom(options: &Options, script: &RetrofitScript) -> Result<()> {
+    script.check_waiting_for_rom(options.raphael_waiting_for_rom)?;
+    script.check_profile(
+        options.prepare_raphael_system.is_some() && options.check_raphael_dynamic.is_some() && options.prepare_raphael_legacy_ota.is_some(),
+        options.prepare_raphael_system.is_none() && options.check_raphael_static.is_some() && options.prepare_raphael_static.is_some(),
+    )?;
+    match script {
+        RetrofitScript::Dynamic(plan) => {
+            let check = options.check_raphael_dynamic.context("no Raphael dynamic OTA layout check")?;
+            ensure!(skyward_vab::current_slot()?.is_none(), "Raphael retrofit requires an unslotted device");
+            let dir = Path::new(skyward_block::BY_NAME);
+            let capacities = check()?;
+            let current = skyward_lp::read(&dir.join("system"), 0).context("a dynamic ROM requires an existing Raphael LP table; switch the layout manually first")?;
+            plan.check(current, capacities)?;
+        }
+        RetrofitScript::Static(required) => {
+            let check = options.check_raphael_static.context("no Raphael static OTA layout check")?;
+            package::check_static(*required, check()?)?;
+        }
+        RetrofitScript::Ordinary | RetrofitScript::Magisk => {}
+    }
+    Ok(())
 }
 
 fn run_slotted_script(ctx: &mut Context, slot: Slot) -> Result<(i32, bool)> {
