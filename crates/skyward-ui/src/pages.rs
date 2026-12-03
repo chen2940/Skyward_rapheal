@@ -855,14 +855,12 @@ fn code(cx: &Ctx, mut c: Canvas, user: u32, keys: Keys, checking: bool) -> Frame
     if keys != Keys::Pattern {
         widgets::code_dots(&mut c, t, x, bottom - m.dp(92.0), s.code.chars().count());
     }
-    if keys != Keys::Pattern {
-        let remember = Rect::new(m.margin, bottom - m.dp(150.0), m.w as f32 - m.margin * 2.0, m.dp(48.0));
-        let remember_text = l.among("记住密码（仅本次 Recovery）", "記住密碼（僅本次 Recovery）", "Remember for this Recovery session");
-        c.text_vc(&f.body, remember_text, remember.x + m.inner, remember.y + remember.h / 2.0, m.sub_px, t.pal.text, Some(remember.w - m.inner * 2.0 - m.switch_w));
-        widgets::switch(&mut c, t, remember.x + remember.w - m.inner, remember.y + remember.h / 2.0, s.remember_credential);
-        if !checking {
-            out.push(Hit { rect: remember, action: Action::Toggle(Switch::RememberCredential) });
-        }
+    let remember = Rect::new(m.margin, bottom - m.dp(150.0), m.w as f32 - m.margin * 2.0, m.dp(48.0));
+    let remember_text = l.among("长期记住密码", "長期記住密碼", "Remember password across Recovery starts");
+    c.text_vc(&f.body, remember_text, remember.x + m.inner, remember.y + remember.h / 2.0, m.sub_px, t.pal.text, Some(remember.w - m.inner * 2.0 - m.switch_w));
+    widgets::switch(&mut c, t, remember.x + remember.w - m.inner, remember.y + remember.h / 2.0, s.remember_credential);
+    if !checking {
+        out.push(Hit { rect: remember, action: Action::Toggle(Switch::RememberCredential) });
     }
     let skip_cy = bottom - m.dp(34.0);
     c.text_center(&f.heading, l.pick(texts::decrypt::NOT_NOW), x, skip_cy, m.row_title_px, t.pal.accent);

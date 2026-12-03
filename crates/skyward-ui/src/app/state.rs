@@ -119,7 +119,7 @@ pub struct State {
     /// lock its users' own files wait on.
     pub data: Data,
     pub code: String,
-    /// Keep a credential only in memory until this Recovery session ends.
+    /// Keep a credential in device-bound storage across Recovery starts.
     pub remember_credential: bool,
     pub calculator: Calculator,
     /// What is typed in the search field.

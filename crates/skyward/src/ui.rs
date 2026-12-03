@@ -1397,6 +1397,9 @@ struct Pages<'a> {
     decryptor: Option<Decryptor>,
     closed: Vec<Closed>,
     remembered_credentials: BTreeMap<u32, Vec<u8>>,
+    credentials_dirty: bool,
+    credentials_write_failed: bool,
+    remembered_enabled: bool,
     pending_unlock: Option<(u32, Vec<u8>, bool)>,
     /// Work on whole partitions under way.
     part_worker: Option<partwork::Worker>,
@@ -1527,6 +1530,18 @@ impl<'a> Pages<'a> {
         let locale = request.locale.as_deref().or(info.locale.as_deref());
         let named = locale.map(Lang::for_locale).transpose()?;
         app.take_settings(kept.settings(), named);
+        let remembered_credentials = if app.state.remember_credential {
+            match settings::read_credentials() {
+                Ok(credentials) => credentials,
+                Err(error) => {
+                    skyward_sys::kmsg(&format!("remembered credentials were not read: {error:#}"))?;
+                    BTreeMap::new()
+                }
+            }
+        } else {
+            BTreeMap::new()
+        };
+        let remembered_enabled = app.state.remember_credential;
         match backup::Layout::for_device(cfg) {
             backup::Layout::RaphaelRetrofit => app.enable_raphael_backup(true),
             backup::Layout::RaphaelStandard => {
@@ -1658,7 +1673,10 @@ impl<'a> Pages<'a> {
             rescue_erasing: false,
             decryptor: None,
             closed: Vec::new(),
-            remembered_credentials: BTreeMap::new(),
+            remembered_credentials,
+            credentials_dirty: false,
+            credentials_write_failed: false,
+            remembered_enabled,
             pending_unlock: None,
             part_worker: None,
             layout_restart_required: false,
@@ -2532,6 +2550,12 @@ impl Pages<'_> {
     /// may, nor while an install, a merge, erasing, a backup or work on
     /// whole partitions is under way.
     fn keep_settings(&mut self, now: u64) -> Result<()> {
+        if self.remembered_enabled && !self.app.state.remember_credential {
+            self.remembered_credentials.clear();
+            self.credentials_dirty = true;
+            self.credentials_write_failed = false;
+        }
+        self.remembered_enabled = self.app.state.remember_credential;
         let metadata_busy = self.fastboot
             || self.installer.is_some()
             || self.merger.is_some()
@@ -2551,6 +2575,19 @@ impl Pages<'_> {
                     skyward_sys::kmsg(&format!("the settings were not kept: {e:#}"))?;
                     self.keeper.failed();
                 }
+            }
+        }
+        if !metadata_busy && self.credentials_dirty {
+            match settings::write_credentials(&self.remembered_credentials) {
+                Ok(()) => {
+                    self.credentials_dirty = false;
+                    self.credentials_write_failed = false;
+                }
+                Err(error) if !self.credentials_write_failed => {
+                    skyward_sys::kmsg(&format!("remembered credentials were not kept: {error:#}"))?;
+                    self.credentials_write_failed = true;
+                }
+                Err(_) => {}
             }
         }
         Ok(())
@@ -2677,18 +2714,22 @@ impl Pages<'_> {
             decrypt::Ended::Unlocked(Ok(still)) => {
                 if let Some((user, credential, _)) = self.pending_unlock.take()
                     && self.app.state.remember_credential
+                    && self.remembered_credentials.get(&user) != Some(&credential)
                 {
                     self.remembered_credentials.insert(user, credential);
+                    self.credentials_dirty = true;
+                    self.credentials_write_failed = false;
                 }
                 self.closed = still;
                 show_closed(&mut self.app, &self.closed)?;
                 self.try_remembered_unlock(now)?;
             }
             decrypt::Ended::Unlocked(Err(why)) => {
-                if let Some((user, _, automatic)) = self.pending_unlock.take()
-                    && automatic
+                if let Some((user, _, _)) = self.pending_unlock.take()
+                    && self.remembered_credentials.remove(&user).is_some()
                 {
-                    self.remembered_credentials.remove(&user);
+                    self.credentials_dirty = true;
+                    self.credentials_write_failed = false;
                 }
                 skyward_sys::kmsg(&format!("what was entered did not open the user's files: {why}"))?;
                 self.app.unlock_failed(why, now);

@@ -117,7 +117,7 @@ impl App {
         vec![Effect::Unlock { user, code }]
     }
 
-    /// Reuse a credential held only by the running recovery process.
+    /// Reuse a credential loaded from device-bound persistent storage.
     pub fn unlock_cached(&mut self, code: String) -> Vec<Effect> {
         self.unlock(code)
     }
