@@ -127,6 +127,11 @@ OTG 整包通过为用户实测确认，早先 test45/test50 的取消日志仍�
 - Skyward 在线更新：标准和动态模式都寻找 `raphael-dual` 发布资产，只写同一个无槽 `recovery`，不接受 dynamic-only 镜像。自 r4 起正式发布只提供一个双布局包；r3 及以前的仅动态版在线更新器找不到新的资产名，须先手动更新 Recovery 镜像一次，不需要切换分区或清空 Data。这不涉及 ROM OTA。
 - GitHub 标签构建需配置 `RAPHAEL_STOCK_BASE_ASSET_ID` 或 `RAPHAEL_STOCK_BASE_URL` 指向固定哈希的原厂 Recovery。未配置时工作流只跑测试，正式包可用 `build-raphael.sh --dual` 构建，再用 `package-raphael-dynamic.sh --dual` 打包并上传到对应标签。
 
+### r5 中断安装恢复修复
+
+- 标准布局切换到动态布局时若 USB 线在安装中途断开，系统可能留下 `/odm -> /vendor/odm -> /odm` 的别名循环。Recovery 现在在已读到有效 `/vendor/etc/fstab.qcom` 后跳过次级 fstab 别名的 `ELOOP`，不再因为 `read /odm/etc/fstab.qcom: Too many symbolic links` 阻塞启动；没有任何有效 fstab 时仍然报错，避免盲目继续。
+- 该修复不回滚已写入的分区内容，也不自动格式化 Data。先用 r5 Recovery 启动并导出日志，再重新执行布局检查或安装。
+
 ## ROM 矩阵
 
 | ROM | 安装路径 | 3.5 / 1.5 GiB 物理 system/vendor | 6 / 5 GiB 扩容布局 |

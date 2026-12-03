@@ -69,12 +69,17 @@ fn table() -> Result<Vec<Entry>> {
 }
 
 fn installed_table() -> Result<Vec<Entry>> {
+    read_tables(FILES.iter().map(Path::new))
+}
+
+fn read_tables<'a>(files: impl IntoIterator<Item = &'a Path>) -> Result<Vec<Entry>> {
     let mut out = Vec::new();
-    for file in FILES {
+    for file in files {
         let text = match std::fs::read_to_string(file) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e).with_context(|| format!("read {file}")),
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) && !out.is_empty() => continue,
+            Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
         };
         out.extend(entries(&text));
     }
@@ -137,6 +142,24 @@ pub fn mount(name: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_looped_secondary_fstab_alias_does_not_hide_a_valid_vendor_table() {
+        use std::os::unix::fs::symlink;
+
+        let root = std::env::temp_dir().join(format!("skyward-fstab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("vendor/etc")).unwrap();
+        std::fs::create_dir_all(root.join("odm")).unwrap();
+        std::fs::write(root.join("vendor/etc/fstab.qcom"), "/dev/block/by-name/userdata /data ext4 rw wait\n").unwrap();
+        symlink("../odm/etc", root.join("odm/etc")).unwrap();
+        let files = [root.join("vendor/etc/fstab.qcom"), root.join("odm/etc/fstab.qcom")];
+        let found = read_tables(files.iter().map(PathBuf::as_path)).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].mount_point, "/data");
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     const TABLE: &str = "\
 # a comment
