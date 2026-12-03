@@ -2001,7 +2001,9 @@ pub fn backup_job(cx: &Ctx) -> Frame {
         let heading = l.pick(if job.restore { texts::restore::CONTENTS } else { texts::backup::CONTENTS });
         let y0 = widgets::section(&mut c, t, f, y, heading);
         let states: Vec<String> = (0..job.plan.len()).map(|k| part_state(l, job, k)).collect();
-        let rows: Vec<Row> = job.plan.iter().zip(&states).map(|((name, _), state)| Row::new(name).trail(Trail::Text(state))).collect();
+        let rows: Vec<Row> = job.plan.iter().zip(&states)
+            .map(|((name, _), state)| Row::new(fmt::backup_item_name(l, name)).trail(Trail::Text(state)))
+            .collect();
         y = widgets::list(&mut c, t, f, y0, &rows).bottom;
     }
     let title = l.pick(match (&job.outcome, job.restore) {
@@ -2131,6 +2133,7 @@ fn fs_held(l: Lang, row: &FsRow, data: &Data) -> String {
     match (&row.filesystem, row.name == DATA_PARTITION) {
         (Some(filesystem), _) => filesystem.clone(),
         (None, true) => fmt::data(l, data).into(),
+        (None, false) if row.inspect_only && row.mount_point == "—" => l.among("不适用", "不適用", "Not applicable").into(),
         (None, false) => l.pick(texts::filesystems::UNRECOGNIZED).into(),
     }
 }
@@ -2152,9 +2155,9 @@ pub fn filesystem(cx: &Ctx) -> Frame {
     ];
     let y = widgets::info_card(&mut c, t, f, top, &facts);
     if row.inspect_only {
-        let note = l.among("此物理分区仅供查看，不在此页修复或格式化。",
-            "此實體分割區僅供檢視，不在此頁修復或格式化。",
-            "This physical partition can be inspected, but not repaired or formatted here.");
+        let note = l.among("此分区仅供查看，不在此页修复或格式化。",
+            "此分割區僅供檢視，不在此頁修復或格式化。",
+            "This partition can be inspected, but not repaired or formatted here.");
         let y = widgets::footnote(&mut c, t, f, y, note);
         return Frame::new(t, fit(c, t, y), out, l.pick(texts::page::FILESYSTEMS), top);
     }
@@ -2218,6 +2221,9 @@ pub fn part_work(cx: &Ctx) -> Frame {
     use crate::app::{ItemEnd, ItemState, PartKind};
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let work = s.part_work.as_ref().expect("the page of partition work shows work");
+    if work.kind == PartKind::SwitchLayout {
+        return layout_progress(cx, work);
+    }
     let mut c = long_page(cx);
     let (mut out, mut rows) = (Vec::new(), None);
     let top = t.m.content_top;
@@ -2228,6 +2234,7 @@ pub fn part_work(cx: &Ctx) -> Frame {
         PartKind::Unshare => (texts::parts::title::UNSHARE, true),
         PartKind::Repair => (texts::parts::title::REPAIR, false),
         PartKind::Remake(_) => (texts::parts::title::FORMAT, false),
+        PartKind::SwitchLayout => unreachable!(),
     };
     let failed = |state: &ItemState| matches!(state, ItemState::Ended(ItemEnd::Failed(_)));
     let short = matches!(work.outcome, Some(Err(_))) || work.items.iter().any(|(_, state)| failed(state));
@@ -2324,6 +2331,42 @@ pub fn part_work(cx: &Ctx) -> Frame {
     }
     let back = work.outcome.is_some() && !work.asked;
     Frame { rows, back, ..Frame::new(t, fit(c, t, y), out, l.pick(title), top) }
+}
+
+fn layout_progress(cx: &Ctx, work: &crate::app::PartWork) -> Frame {
+    let (theme, fonts, lang) = (cx.t, cx.f, cx.state.lang);
+    let mut canvas = long_page(cx);
+    let top = theme.m.content_top;
+    let title = lang.among("切换分区类型", "切換分割區類型", "Switch partition layout");
+    let stages = [
+        lang.among("检查并卸载分区", "檢查並卸載分割區", "Checking and unmounting partitions"),
+        lang.among("格式化 Data", "格式化 Data", "Formatting Data"),
+        lang.among("准备元数据分区", "準備中繼資料分割區", "Preparing metadata"),
+        lang.among("写入分区头", "寫入分割區標頭", "Writing partition headers"),
+        lang.among("验证目标布局", "驗證目標配置", "Verifying the target layout"),
+    ];
+    let phase = work.layout_stage.min(stages.len() - 1);
+    let (heading, detail, progress) = match &work.outcome {
+        None => (title, stages[phase], phase as f32 / stages.len() as f32),
+        Some(Ok(())) => (lang.among("切换完成", "切換完成", "Layout switched"),
+            lang.among("即将重启到恢复模式", "即將重新啟動到復原模式", "Restarting into recovery"), 1.0),
+        Some(Err(_)) => (lang.among("切换失败", "切換失敗", "Layout switch failed"), stages[phase],
+            phase as f32 / stages.len() as f32),
+    };
+    let mut bottom = widgets::progress_card(&mut canvas, theme, fonts, top, heading, detail, Some(progress));
+    let mut actions = Vec::new();
+    if let Some(Err(stop)) = &work.outcome {
+        let (message, reason) = fmt::part_stop(lang, stop, &cx.info.codename);
+        bottom = widgets::footnote(&mut canvas, theme, fonts, bottom, &message);
+        if let Some(reason) = reason {
+            bottom = widgets::footnote(&mut canvas, theme, fonts, bottom, &reason);
+        }
+        let restart = [Row::new(lang.pick(texts::reboot::target::RECOVERY)).trail(Trail::None)];
+        let row = widgets::list(&mut canvas, theme, fonts, bottom + theme.m.card_gap, &restart);
+        actions = hits(&row.rows, &[Action::RebootTo(Target::Recovery)]);
+        bottom = row.bottom;
+    }
+    Frame::new(theme, fit(canvas, theme, bottom), actions, title, top)
 }
 
 /// The system on the phone now; the newest system the phone maker's
@@ -2509,11 +2552,15 @@ fn skyward_online(c: &mut Canvas, cx: &Ctx, y: f32, out: &mut Vec<Hit>) -> f32 {
         SkywardCheck::Answered(n) => n,
         other => {
             let mut row = Row::new(l.pick(texts::update::CHECK));
-            if !s.online() {
+            if s.wlan_needs_rom {
+                row = row.subtitle(wlan_needs_rom(l)).trail(Trail::None);
+            } else if !s.online() {
                 row = row.subtitle(l.pick(texts::update::WLAN_FIRST));
             }
             let check = widgets::list(c, t, f, y, &[row]);
-            out.extend(hits(&check.rows, &[Action::CheckSkyward]));
+            if !s.wlan_needs_rom {
+                out.extend(hits(&check.rows, &[Action::CheckSkyward]));
+            }
             return match other {
                 SkywardCheck::Failed(why) => widgets::footnote(c, t, f, check.bottom, &fmt::unanswered(l, why)),
                 _ => check.bottom,
@@ -2603,6 +2650,12 @@ fn skyward_online(c: &mut Canvas, cx: &Ctx, y: f32, out: &mut Vec<Hit>) -> f32 {
     }
 }
 
+fn wlan_needs_rom(lang: Lang) -> &'static str {
+    lang.among("请先安装 ROM。Recovery WLAN 需要 ROM 的无线组件。",
+        "請先安裝 ROM。Recovery WLAN 需要 ROM 的無線元件。",
+        "Install a ROM first. Recovery WLAN needs its wireless components.")
+}
+
 /// The WLAN switch; then the network chosen and how joining it goes, and
 /// the networks in range, strongest first.
 pub fn wlan(cx: &Ctx) -> Frame {
@@ -2611,6 +2664,11 @@ pub fn wlan(cx: &Ctx) -> Frame {
     let mut c = long_page(cx);
     let mut out = Vec::new();
     let top = t.m.content_top;
+    if s.wlan_needs_rom {
+        let row = widgets::list(&mut c, t, f, top, &[Row::new(l.pick(texts::page::WLAN)).trail(Trail::None)]);
+        let bottom = widgets::footnote(&mut c, t, f, row.bottom, wlan_needs_rom(l));
+        return Frame::new(t, fit(c, t, bottom), out, l.pick(texts::page::WLAN), top);
+    }
     let on = !matches!(w.power, Power::Off | Power::Failed(_));
     let switch = widgets::list(&mut c, t, f, top, &[Row::new(l.pick(texts::page::WLAN)).trail(Trail::Switch(on))]);
     out.extend(hits(&switch.rows, &[Action::Toggle(Switch::Wlan)]));

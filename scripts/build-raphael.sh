@@ -63,6 +63,13 @@ if [[ -n "$kernel_build" ]]; then
 fi
 
 cd -- "$root"
+for helper in crates/skyward/src/raphael_{keys,radio}.sh; do
+    if LC_ALL=C grep -q $'\r' "$helper"; then
+        printf 'Expected LF line endings in embedded Android shell script: %s\n' "$helper" >&2
+        exit 1
+    fi
+    bash -n "$helper"
+done
 font_dir="$build_dir/raphael-font"
 mkdir -p -- "$font_dir" "$(dirname -- "$out")"
 font_source=https://hyperos.mi.com/font-download/MiSans.zip

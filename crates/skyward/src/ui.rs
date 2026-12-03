@@ -126,6 +126,7 @@ struct Backlight {
     path: PathBuf,
     /// The raw level at the top of the slider: the panel's normal maximum.
     top: u32,
+    stock_range: bool,
     /// The raw level last written; at first the one the bootloader left.
     level: u32,
 }
@@ -154,13 +155,13 @@ impl Backlight {
         let max = read("max_brightness")?;
         let top = if stock_range { max } else { normal_max(max)? };
         let level = read("brightness")?;
-        Ok(Backlight { path: dir.join("brightness"), top, level })
+        Ok(Backlight { path: dir.join("brightness"), top, level, stock_range })
     }
 
     /// Light the panel at `level` of its normal maximum, or turn it off
     /// with `None`. The file is written only when the raw level changes.
     fn show(&mut self, level: Option<f32>) -> Result<()> {
-        let raw = level.map_or(0, |v| ((v.clamp(0.0, 1.0) * self.top as f32).round() as u32).max(1));
+        let raw = crate::backlight::level(level, self.top, self.stock_range);
         if raw != self.level {
             fs::write(&self.path, raw.to_string()).with_context(|| format!("write {}", self.path.display()))?;
             eprintln!("backlight {raw}");
@@ -874,18 +875,26 @@ fn read_filesystems(cfg: &DeviceConfig) -> Result<Vec<FsRow>> {
     }
     if standard {
         let ready = crate::standalone::rom_ready(cfg)?;
-        for (name, point) in [("system", "/system_root"), ("vendor", "/vendor"), ("cust", "/cust"),
-            ("boot", "—"), ("recovery", "—"), ("dtbo", "—"), ("vbmeta", "—")]
-        {
+        for (name, point) in [("system", "/system_root"), ("vendor", "/vendor"), ("cust", "/cust")] {
             if !crate::standalone::present(name)? { continue; }
             let path = crate::standalone::device(name)?;
             let size = skyward_block::size_bytes(&path)?;
-            let filesystem = if ready && point != "—" {
+            let filesystem = if ready {
                 if name == "system" && crate::standalone::old_system_needed(&path)? {
                     Some("ext4 (legacy)".to_string())
                 } else { probe::filesystem(&path)? }
             } else { None };
             rows.push(FsRow { name: name.into(), mount_point: point.into(), filesystem, size, others: Vec::new(), inspect_only: true });
+        }
+    } else if cfg.raphael_retrofit {
+        rows.extend(crate::retrofit::filesystem_rows()?);
+    }
+    if cfg.raphael_image() {
+        for name in ["boot", "recovery", "dtbo", "vbmeta"] {
+            if !crate::standalone::present(name)? { continue; }
+            let path = crate::standalone::device(name)?;
+            rows.push(FsRow { name: name.into(), mount_point: "—".into(), filesystem: None,
+                size: skyward_block::size_bytes(&path)?, others: Vec::new(), inspect_only: true });
         }
     }
     Ok(rows)
@@ -1280,6 +1289,22 @@ pub fn run(cfg: &DeviceConfig, programs: &[Service], font: &Path, mono: &Path, r
     // A uevent may be a charger or a computer attached or taken away: the
     // battery is read at once, and the phone stays awake until it is.
     let uevents = uevent::Listener::open()?;
+    if let Some(until) = pages.startup_until.take() {
+        std::thread::sleep(until.saturating_duration_since(Instant::now()));
+        pages.inputs.read()?;
+        pages.show(monotonic_ms())?;
+        pages.surface.settle()?;
+        let _ = skyward_sys::kmsg("startup page presented after splash");
+        let battery = skyward_info::battery_now();
+        untaken(&mut pages.unread.battery, "the battery", battery.as_ref().err())?;
+        if let Ok(battery) = battery
+            && battery != pages.info.battery
+        {
+            pages.info.battery = battery;
+            pages.app.refresh();
+        }
+        plug(&mut pages.app, &None, &pages.info.battery, monotonic_ms())?;
+    }
     loop {
         pages.turn(&sleeper, &uevents)?;
     }
@@ -1305,6 +1330,8 @@ struct Pages<'a> {
     surface: KmsSurface,
     /// The frame last drawn.
     screen: Canvas,
+    startup_until: Option<Instant>,
+    boot_frames: u8,
     inputs: Inputs,
     started: Instant,
     /// Whether the wait for a touch panel to come up is over.
@@ -1371,6 +1398,7 @@ struct Pages<'a> {
     closed: Vec<Closed>,
     /// Work on whole partitions under way.
     part_worker: Option<partwork::Worker>,
+    layout_restart_required: bool,
     /// Copying, moving or deleting under way.
     worker: Option<filework::Worker>,
     /// Giving the data partition's files their SELinux labels under way.
@@ -1422,21 +1450,39 @@ impl<'a> Pages<'a> {
         let mut unread = Untaken::default();
         let battery = skyward_info::battery_now();
         untaken(&mut unread.battery, "the battery", battery.as_ref().err())?;
-        let info = skyward_info::collect_with(cfg, battery.unwrap_or_default())?;
         let fonts = Fonts::load(font, 0, mono)?;
         let mut surface = KmsSurface::open("/dev/dri/card0", cfg.display.synchronous_kms)?;
         let (w, h) = surface.size();
+        let mut screen = Canvas::new(w, h);
+        let mut backlight = Backlight::open(cfg.display.stock_backlight_range)?;
         // A touch controller that follows the panel wakes as the panel goes
         // from rest to running, and at no other time. The recovery service
         // running again finds it as the earlier run left it, at rest where the
         // panel rested then, so the panel is put to rest and woken with a dark
         // frame, as every later wake wakes it, before the touchscreen is taken
         // in and told its settings: a controller at rest answers none of them.
-        if skyward_sys::runs_again() {
+        let startup = cfg.raphael_dual_layout && matches!(request.work, Work::Menu) && dump.is_none();
+        if startup {
+            backlight.show(None)?;
+            surface.turn_off()?;
+        } else if skyward_sys::runs_again() {
             surface.rest()?;
-            surface.present(&Canvas::new(w, h))?;
+            surface.present(&screen)?;
             surface.settle()?;
         }
+        let startup_until = if startup {
+            let _affinity = RenderAffinity::enter(&cfg.display.render_cpus);
+            App::draw_startup(&mut screen, &fonts, cfg.display.density as f32 / 160.0);
+            surface.present(&screen)?;
+            surface.settle()?;
+            backlight.show(Some(0.25))?;
+            let _ = skyward_sys::kmsg("startup splash presented");
+            surface.speed_up()?;
+            Some(Instant::now() + Duration::from_millis(450))
+        } else {
+            None
+        };
+        let info = skyward_info::collect_with(cfg, battery.unwrap_or_default())?;
         eprintln!("display {}", surface.describe());
         let inputs = Inputs::open(w, h, cfg.touch.writes.clone())?;
         let started = Instant::now();
@@ -1448,7 +1494,6 @@ impl<'a> Pages<'a> {
                 None
             }
         });
-        let backlight = Backlight::open(cfg.display.stock_backlight_range)?;
         let first = match &request.work {
             Work::Fastboot => Screen::Fastboot,
             Work::PromptWipeData => Screen::CantStart,
@@ -1466,7 +1511,11 @@ impl<'a> Pages<'a> {
             | Work::SystemStopped => start,
         };
         let mut app = App::new(first, w, h, cfg.display.density as f32 / 160.0);
+        if cfg.raphael_dual_layout {
+            app.enable_wake_lock();
+        }
         app.state.raphael_layout = cfg.raphael_dual_layout.then_some(cfg.raphael_retrofit);
+        app.state.wlan_needs_rom = cfg.raphael_dual_layout && cfg.raphael_waiting_for_rom;
         app.set_screen_corners(cfg.display.corner_radius as f32);
         // The settings kept from the starts before are back before the first
         // frame. The pages speak the language chosen then, or else the one the
@@ -1506,7 +1555,6 @@ impl<'a> Pages<'a> {
             app.set_boot_slots(read_slots());
         }
         app.set_asked(asked(&request));
-        let screen = Canvas::new(w, h);
         // A page sliding over another draws on three screens' worth of canvas
         // besides the panel's: made ready now, the first slide finds them so.
         Canvas::keep_ready(w, h, 3);
@@ -1575,6 +1623,8 @@ impl<'a> Pages<'a> {
             fonts,
             surface,
             screen,
+            startup_until,
+            boot_frames: if cfg.raphael_dual_layout { 20 } else { 0 },
             inputs,
             started,
             touch_known: false,
@@ -1607,6 +1657,7 @@ impl<'a> Pages<'a> {
             decryptor: None,
             closed: Vec::new(),
             part_worker: None,
+            layout_restart_required: false,
             worker: None,
             relabeler: None,
             backuper: None,
@@ -1785,6 +1836,11 @@ impl<'a> Pages<'a> {
                 Slept::Refused(why) => skyward_sys::kmsg(&format!("the phone did not sleep: {why}"))?,
             }
         }
+        if self.layout_restart_required {
+            uevents.heard()?;
+            self.parts_told(now)?;
+            return self.take_in(None, now);
+        }
         if uevents.heard()? {
             self.readings.ask();
             self.asked = Some(Instant::now());
@@ -1890,15 +1946,24 @@ impl<'a> Pages<'a> {
         let panel = self.app.panel(now);
         let mut shown = false;
         if panel.is_some() {
+            if self.cfg.raphael_dual_layout && !self.surface.is_on() {
+                self.boot_frames = 12;
+            }
             // A display turned off comes on again with a frame drawn for it.
             if self.app.take_dirty() || !self.surface.is_on() {
                 let t0 = Instant::now();
-                {
+                let composed_ms = {
                     let _affinity = RenderAffinity::enter(&self.cfg.display.render_cpus);
                     self.app.compose(&mut self.screen, &self.fonts, &self.info, &self.shown_clock, now);
+                    let elapsed = t0.elapsed().as_millis();
                     self.surface.present(&self.screen)?;
-                }
+                    elapsed
+                };
                 eprintln!("frame {:?} in {} ms", self.app.screen(), t0.elapsed().as_millis());
+                if self.boot_frames > 0 {
+                    self.boot_frames -= 1;
+                    let _ = skyward_sys::kmsg(&format!("frame {:?}: compose {composed_ms} ms, present {} ms", self.app.screen(), t0.elapsed().as_millis().saturating_sub(composed_ms)));
+                }
                 if let Some(path) = self.dump {
                     fs::write(path, &self.screen.data).with_context(|| format!("write {}", path.display()))?;
                 }
@@ -1966,7 +2031,7 @@ impl<'a> Pages<'a> {
         if let Some(i) = &self.installer {
             fds.push(i.fd());
         }
-        if let Some(c) = &self.control {
+        if !self.layout_restart_required && let Some(c) = &self.control {
             fds.push(c.fd());
         }
         if let Some(e) = &self.eraser {
@@ -2118,9 +2183,11 @@ impl Pages<'_> {
                     match crate::standalone::rom_ready(self.cfg) {
                         Ok(true) => {
                             self.raphael_waiting_for_rom = false;
+                            self.app.state.wlan_needs_rom = false;
                             if !self.app.state.system_backup_available {
                                 self.app.set_system_backup_available(true);
                             }
+                            self.app.refresh();
                             skyward_sys::kmsg("Raphael ROM confirmed in the selected layout")?;
                         }
                         Ok(false) => skyward_sys::kmsg("Raphael still awaits a ROM after installing")?,
@@ -2288,6 +2355,7 @@ impl Pages<'_> {
             match ev {
                 partwork::Event::Listed(names) => self.app.part_listed(names),
                 partwork::Event::At(index) => self.app.part_at(index),
+                partwork::Event::LayoutStage(stage) => self.app.layout_stage(stage),
                 partwork::Event::Ended(index, item, said) => {
                     skyward_sys::kmsg(&format!("partition work: item {index} ended as {item:?}"))?;
                     self.app.part_ended(index, item_end(item), &said);
@@ -2298,6 +2366,7 @@ impl Pages<'_> {
                     let whole = done.is_ok() && !work.items.iter().any(|(_, s)| matches!(s, ItemState::Ended(ItemEnd::Failed(_))));
                     let data = work.items.iter().any(|(name, _)| name == DATA_PARTITION);
                     let asked = work.asked;
+                    let switching = matches!(work.kind, PartKind::SwitchLayout);
                     // What the system asked for is done with either way,
                     // and the phone leaves on its own once it went
                     // through every partition.
@@ -2308,8 +2377,12 @@ impl Pages<'_> {
                         }
                     }
                     // Work on the data partition leaves it closed.
-                    if data {
+                    if data || switching {
                         self.closed.clear();
+                    }
+                    if switching && whole {
+                        self.leave = Target::Recovery;
+                        self.leave_at = Some(now + LEAVE_AFTER_MS);
                     }
                     self.app.part_work_ended(done.map_err(part_stop), now);
                     parted = true;
@@ -2695,9 +2768,10 @@ impl Pages<'_> {
     /// turn comes, and touches and keys. What the pages ask for is done in
     /// the order they ask.
     fn take_in(&mut self, drive_told: Option<Option<UsbDrive>>, now: u64) -> Result<()> {
-        let requests = match &self.control {
-            Some(c) => c.requests()?,
-            None => Vec::new(),
+        let requests = if !self.layout_restart_required && let Some(control) = &self.control {
+            control.requests()?
+        } else {
+            Vec::new()
         };
         let incoming = self
             .arriving
@@ -2732,6 +2806,11 @@ impl Pages<'_> {
     /// Do what a page asks for, and give what the pages ask for in answer
     /// to it.
     fn effect(&mut self, fx: Effect, now: u64) -> Result<Vec<Effect>> {
+        if self.layout_restart_required && !matches!(fx, Effect::Haptic | Effect::Ticks)
+            && !(self.part_worker.is_none() && matches!(fx, Effect::Reboot(Target::Recovery)))
+        {
+            return Ok(Vec::new());
+        }
         let cfg = self.cfg;
         match fx {
             // Leaving is the user's answer to whatever the request
@@ -2741,7 +2820,7 @@ impl Pages<'_> {
                 power(target)?
             }
             Effect::SwitchLayout(dynamic) => {
-                if let Err(error) = self.switch_raphael_layout(dynamic, now) {
+                if let Err(error) = self.switch_raphael_layout(dynamic) {
                     skyward_sys::kmsg(&format!("Raphael layout switch: {error:#}"))?;
                     self.app.report(&format!("{error:#}"), now);
                 }
@@ -3037,20 +3116,37 @@ impl Pages<'_> {
         (detach, options)
     }
 
-    fn switch_raphael_layout(&mut self, dynamic: bool, now: u64) -> Result<()> {
-        ensure!(self.cfg.raphael_dual_layout && self.cfg.raphael_retrofit != dynamic, "choose a different Raphael layout");
+    fn switch_raphael_layout(&mut self, dynamic: bool) -> Result<()> {
+        let lang = self.app.state.lang;
+        ensure!(self.cfg.raphael_dual_layout && self.cfg.raphael_retrofit != dynamic, "{}", lang.among(
+            "请选择不同的目标分区类型。", "請選擇不同的目標分割區類型。", "Choose a different target partition layout.",
+        ));
         ensure!(self.installer.is_none() && self.pending.is_none() && self.backuper.is_none() && self.eraser.is_none()
             && self.part_worker.is_none() && self.decryptor.is_none() && self.skyward_updater.is_none() && self.downloader.is_none()
-            && !self.fastboot && !self.sideloading, "wait for recovery work to finish before switching layout");
-        ensure!(!self.wlan.as_ref().is_some_and(wlan::Worker::uses_partitions), "turn off Wi-Fi before switching layout");
+            && self.worker.is_none() && self.relabeler.is_none() && self.merger.is_none() && self.shell.is_none()
+            && !self.systems_worker.as_ref().is_some_and(systems::Worker::busy)
+            && !self.fastboot && !self.sideloading, "{}", lang.among(
+                "请等待恢复模式中的操作完成后再切换分区类型。", "請等待復原模式中的操作完成後再切換分割區類型。",
+                "Wait for current recovery operations to finish before switching layouts.",
+            ));
+        ensure!(!self.wlan.as_ref().is_some_and(wlan::Worker::uses_partitions), "{}", lang.among(
+            "请关闭 WLAN，并等待它完全停止后再切换分区类型。", "請關閉 WLAN，並等待它完全停止後再切換分割區類型。",
+            "Turn off WLAN and wait for it to stop before switching layouts.",
+        ));
+        ensure!(crate::raphael_layout::battery_ready()?, "{}", lang.among(
+            "电量必须达到 40% 才能切换分区类型。", "電量必須達到 40% 才能切換分割區類型。",
+            "At least 40% battery is required to switch partition layouts.",
+        ));
         if let Some(transfer) = self.transfer.take() {
             self.app.state.file_transfer = false;
             transfer.stop(true).context("stop file transfer before formatting Data")?;
         }
         self.done_with_request()?;
-        self.app.report(self.app.state.lang.among("正在格式化 Data 并切换分区", "正在格式化 Data 並切換分割區", "Formatting Data and switching layout"), now);
-        crate::raphael_layout::switch(self.cfg, dynamic)?;
-        power(Target::Recovery).context("layout switched; reboot to Recovery before using the device")
+        let worker = partwork::Worker::start(partwork::Task::SwitchLayout { current: Box::new(self.cfg.clone()), dynamic })?;
+        self.app.part_work_started(PartKind::SwitchLayout, false);
+        self.part_worker = Some(worker);
+        self.layout_restart_required = true;
+        Ok(())
     }
 
     /// Keep partition operations exclusive on retrofit, including the time a

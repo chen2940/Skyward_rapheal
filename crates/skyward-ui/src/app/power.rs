@@ -3,7 +3,40 @@
 
 use super::*;
 
+pub(super) struct UnlockSwipe {
+    start: (f32, f32),
+    qualifies: bool,
+}
+
 impl App {
+    pub fn enable_wake_lock(&mut self) {
+        self.wake_lock = true;
+    }
+
+    pub(super) fn unlock_touch(&mut self, event: Touch, now: u64) {
+        match event {
+            Touch::Down(x, y) => {
+                self.stir(now);
+                self.unlock_swipe = (!self.just_woke(now) && y >= self.h as f32 * 0.5)
+                    .then_some(UnlockSwipe { start: (x, y), qualifies: false });
+            }
+            Touch::Move(x, y) => {
+                if let Some(swipe) = &mut self.unlock_swipe {
+                    let rise = swipe.start.1 - y;
+                    let side = (swipe.start.0 - x).abs();
+                    swipe.qualifies = rise >= self.h as f32 * 0.15 && side <= rise * 0.6;
+                }
+            }
+            Touch::Up => {
+                if self.unlock_swipe.take().is_some_and(|swipe| swipe.qualifies) {
+                    self.wake_locked = false;
+                    self.stir(now);
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
     pub fn display_on(&self) -> bool {
         self.display_on
     }
@@ -31,6 +64,7 @@ impl App {
     pub(super) fn wake(&mut self, now: u64) {
         if !self.display_on {
             self.display_on = true;
+            self.wake_locked = self.wake_lock;
             self.dirty = true;
             self.darkening = None;
             self.curtain.set(true, now);
@@ -97,6 +131,7 @@ impl App {
         self.darkening = self.panel(now);
         self.curtain.set(false, now);
         self.display_on = false;
+        self.unlock_swipe = None;
         self.bright = full_brightness();
         match std::mem::replace(&mut self.drag, Drag::Idle) {
             Drag::Confirm { .. } => {
@@ -136,6 +171,30 @@ mod tests {
     use super::*;
     use crate::app::testing::*;
     use skyward_info::Charge;
+
+    #[test]
+    fn wake_lock_consumes_taps_and_unlocks_only_with_an_upward_swipe() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        app.enable_wake_lock();
+        app.frame(&fonts, &info);
+        app.sleep(1000);
+        app.wake(2000);
+        let down = Touch::Down(W as f32 * 0.5, H as f32 * 0.8);
+        for event in [down, Touch::Up, down, Touch::Move(W as f32 * 0.95, H as f32 * 0.5), Touch::Up] {
+            assert!(app.touch(event, &fonts, 3000).is_empty());
+        }
+        assert!(app.wake_locked);
+        for event in [down, Touch::Move(W as f32 * 0.5, H as f32 * 0.5), Touch::Up] {
+            assert!(app.touch(event, &fonts, 3100).is_empty());
+        }
+        assert!(!app.wake_locked);
+        assert_eq!(app.screen(), Screen::Home);
+        app.sleep(4000);
+        app.wake(5000);
+        app.touchscreen_missing();
+        assert!(!app.wake_locked);
+    }
 
     #[test]
     fn power_key_turns_the_panel_off_and_on() {

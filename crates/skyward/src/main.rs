@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 #[cfg(target_os = "android")]
 mod backup;
 #[cfg(any(target_os = "android", test))]
+mod backlight;
+#[cfg(any(target_os = "android", test))]
 mod boot_font;
 #[cfg(target_os = "android")]
 mod decrypt;
@@ -43,7 +45,7 @@ mod services;
 mod settings;
 #[cfg(any(target_os = "android", test))]
 mod standalone;
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", test))]
 mod raphael_layout;
 #[cfg(any(target_os = "android", test))]
 mod retrofit;

@@ -39,6 +39,7 @@ impl BackupEntry {
                 else if state.system_backup_available { [held.parts[0], held.parts[SYSTEM_PART], files[DATA_PART], files[MEDIA_PART], false] }
                 else { files }
             }
+            (true, None, Some(_)) if state.only_a_internal_backup => files,
             (true, None, None) if state.only_a_internal_backup || self.place == Place::UsbDrive => files,
             (false, Some(_), None) => held.parts,
             _ => [false; 5],
@@ -58,9 +59,11 @@ fn raw_raphael_restore_groups_follow_the_recorded_layout_and_rom_state() {
     app.set_system_backup_available(false);
     assert_eq!(entry.restorable_parts(&app.state), [false, false, true, true, false]);
     app.enable_raphael_backup(true);
-    assert_eq!(entry.restorable_parts(&app.state), [false; 5]);
+    assert_eq!(entry.restorable_parts(&app.state), [false, false, true, true, false]);
     entry.held.as_mut().unwrap().raphael_layout = Some(true);
     assert_eq!(entry.restorable_parts(&app.state), [true; 5]);
+    app.enable_raphael_backup(false);
+    assert_eq!(entry.restorable_parts(&app.state), [false, false, true, true, false]);
     entry.held.as_mut().unwrap().raphael_layout = None;
     assert_eq!(entry.restorable_parts(&app.state), [false, false, true, true, false]);
 }

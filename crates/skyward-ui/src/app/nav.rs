@@ -166,6 +166,10 @@ impl App {
             // partition may hold another filesystem, and what is to be done
             // to it is chosen afresh.
             Screen::PartWork => {
+                if self.state.part_work.as_ref().is_some_and(|w| w.kind == PartKind::SwitchLayout && w.outcome.is_some()) {
+                    self.say(l.among("请先重启到恢复模式。", "請先重新啟動到復原模式。", "Restart into recovery first."), now);
+                    return fx;
+                }
                 if self.state.part_work.as_ref().is_some_and(|w| w.outcome.is_none()) {
                     self.say(l.pick(texts::toast::back::WAIT), now);
                     return fx;

@@ -19,6 +19,10 @@ impl App {
             }
             return Vec::new();
         }
+        if self.wake_locked {
+            self.unlock_touch(ev, now);
+            return Vec::new();
+        }
         // A finger landing just after the panel lit only keeps it awake.
         if matches!(ev, Touch::Down(..)) && self.just_woke(now) {
             self.stir(now);
@@ -316,6 +320,9 @@ impl App {
     /// No touchscreen answers: the keys work the pages, their light shown
     /// from now on.
     pub fn touchscreen_missing(&mut self) {
+        self.wake_lock = false;
+        self.wake_locked = false;
+        self.unlock_swipe = None;
         self.keys = true;
         self.dirty = true;
     }
@@ -328,6 +335,16 @@ impl App {
     /// goes down first waits [`CHORD_MS`] for the other, or until it is let
     /// go, and then does what it does alone, as pressed when it went down.
     pub fn key(&mut self, key: Key, now: u64) -> Vec<Effect> {
+        if self.wake_locked && self.display_on {
+            if key == Key::Power && !self.just_woke(now) {
+                self.sleep(now);
+                return vec![Effect::Ticks];
+            }
+            if self.charge_shown() {
+                self.dismiss_charging(now);
+            }
+            return Vec::new();
+        }
         // Any button stops a gliding page, and brings a sliding one to rest.
         self.fling = None;
         self.end_turn();

@@ -97,6 +97,26 @@ mod tests {
     use crate::color::over;
 
     #[test]
+    fn raphael_wlan_and_online_update_wait_for_a_rom_in_both_layouts() {
+        let (fonts, info) = (fonts(), info());
+        for dynamic in [false, true] {
+            let mut app = App::new(Screen::Wlan, W, H, PPD);
+            app.state.wlan = Some(Wlan::default());
+            app.state.raphael_layout = Some(dynamic);
+            app.state.wlan_needs_rom = true;
+            assert!(!app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::Toggle(Switch::Wlan)));
+            assert!(app.act(Action::Toggle(Switch::Wlan), 500).is_empty());
+            app.act(Action::Open(Screen::SkywardUpdate), 1000);
+            assert!(!app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::CheckSkyward));
+            app.state.wlan_needs_rom = false;
+            app.refresh();
+            assert!(app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::CheckSkyward));
+            app.act(Action::Open(Screen::Wlan), 1500);
+            assert_eq!(tap(&mut app, &fonts, &info, Action::Toggle(Switch::Wlan)), vec![Effect::Wlan(true)]);
+        }
+    }
+
+    #[test]
     fn the_wlan_page_joins_a_network_with_its_password_and_leaves_it() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Home, W, H, PPD);

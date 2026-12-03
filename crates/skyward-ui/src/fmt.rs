@@ -468,7 +468,7 @@ impl Verb {
             PartKind::Disable => Verb::Wipe,
             PartKind::Unshare => Verb::Unshare,
             PartKind::Repair => Verb::Repair,
-            PartKind::Remake(_) => Verb::Format,
+            PartKind::Remake(_) | PartKind::SwitchLayout => Verb::Format,
         }
     }
 
@@ -762,6 +762,14 @@ pub fn file_line(l: Lang, f: &FileRow, now: i64, zone: &TimeZone) -> String {
 /// The parts a backup holds: `启动分区、系统分区`.
 pub fn parts(l: Lang, held: &[bool; 5]) -> String {
     list(l, BACKUP_PARTS.iter().zip(held).filter(|&(_, &on)| on).map(|(name, _)| l.pick(*name)))
+}
+
+pub fn backup_item_name(lang: Lang, name: &str) -> &str {
+    match name {
+        "data" => lang.pick(texts::backup::part::DATA),
+        "media" => lang.pick(texts::backup::part::MEDIA),
+        _ => name,
+    }
 }
 
 /// What an image is, and what it holds.
@@ -1171,6 +1179,16 @@ pub const TERMINAL_BUSY: Text = texts::terminal::BUSY;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn backup_results_translate_file_groups_but_keep_image_names() {
+        for lang in [super::Lang::Hans, super::Lang::Hant, super::Lang::En] {
+            for (name, label) in [("media", super::texts::backup::part::MEDIA), ("data", super::texts::backup::part::DATA)] {
+                assert_eq!(super::backup_item_name(lang, name), lang.pick(label));
+            }
+            assert_eq!(super::backup_item_name(lang, "system_ext"), "system_ext");
+        }
+    }
+
     use super::*;
     use crate::app::listed;
 

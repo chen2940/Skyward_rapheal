@@ -627,8 +627,9 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<
         return Err(Refusal::OtherPhone(manifest.device).into());
     }
     let slot = if t.layout.only_a() {
-        ensure!(manifest.slot == t.layout.static_marker() || manifest.slot == skyward_backup::STATIC_SLOT,
-            "this backup belongs to another partition layout");
+        ensure!(manifest.slot == skyward_backup::STATIC_SLOT || (t.layout.raphael_internal()
+            && matches!(manifest.slot.as_str(), skyward_backup::RAPHAEL_STANDARD_SLOT | skyward_backup::RAPHAEL_RETROFIT_SLOT)),
+            "this backup does not belong to a supported Only-A layout");
         if [Part::Boot, Part::System, Part::Efs].into_iter().any(|part| t.parts[index(part)]) {
             ensure!(t.layout.raphael_internal() && manifest.slot == t.layout.static_marker(),
                 "raw partition restore requires a backup marked for this Raphael layout");

@@ -23,8 +23,8 @@ keep_kms_active = true
 render_cpus = [4, 5, 6, 7]
 
 [haptics]
-qti_waveform = 0
-strength = { lightest = 0.5, strongest = 1.0 }
+qti_waveform = 3
+strength = { lightest = 0.55, strongest = 1.0 }
 
 [modules]
 sources = ["vendor"]

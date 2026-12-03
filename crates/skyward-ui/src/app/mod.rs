@@ -47,6 +47,7 @@ mod manager;
 mod mount;
 mod nav;
 mod power;
+use power::UnlockSwipe;
 mod prefs;
 mod reboot;
 mod relabel;
@@ -1141,6 +1142,9 @@ pub struct App {
     /// while other pages show.
     term: Option<Term>,
     display_on: bool,
+    wake_lock: bool,
+    wake_locked: bool,
+    unlock_swipe: Option<UnlockSwipe>,
     /// When the screen was last touched or a key pressed; set on the first
     /// tick, so the time before the UI started does not count.
     active: Option<u64>,
@@ -1240,6 +1244,9 @@ impl App {
             glow: None,
             term: None,
             display_on: true,
+            wake_lock: false,
+            wake_locked: false,
+            unlock_swipe: None,
             active: None,
             woke_at: None,
             bright: full_brightness(),

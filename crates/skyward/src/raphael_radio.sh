@@ -16,6 +16,11 @@ loops=''
 old_system_node=''
 old_system_mounted=0
 requested=0
+stamp() {
+    read -r uptime idle < /proc/uptime
+    printf '[%s] %s\n' "$uptime" "$1"
+}
+stamp 'Starting Raphael radio setup'
 wlan_command() {
     # The kernel control device expects the whole NUL-terminated command
     # in one write. A shell printf can write it in pieces.
@@ -49,14 +54,19 @@ trap 'trap - EXIT; trap "" TERM HUP INT; cleanup; exit 1' TERM HUP INT
 mkdir "$base/dev" "$base/binder"
 mount --bind /dev "$base/dev"
 mount -t tmpfs -o mode=0755 tmpfs /dev
-for node in "$base/dev"/*; do
-    name=${node##*/}
-    case "$name" in
-        binder|hwbinder|vndbinder) ;;
-        block|__properties__|socket) mkdir "/dev/$name"; mount --bind "$node" "/dev/$name" ;;
-        *) ln -s "$node" "/dev/$name" ;;
-    esac
-done
+copy_device_links() {
+    for node in "$base/dev"/*; do
+        name=${node##*/}
+        case "$name" in
+            binder|hwbinder|vndbinder) ;;
+            block|__properties__|socket) mkdir "/dev/$name"; mount --bind "$node" "/dev/$name" ;;
+            *) set -- "$@" "$node" ;;
+        esac
+    done
+    ln -s "$@" /dev/
+}
+copy_device_links
+stamp 'Private radio devices ready'
 mount -t binder binder "$base/binder"
 for node in binder hwbinder vndbinder; do
     test -c "$base/binder/$node"
@@ -145,7 +155,6 @@ start "$vendor_lib" /vendor/bin/qrtr-ns -f
 sleep 1
 start "$vendor_lib" /vendor/bin/pd-mapper
 start "$vendor_lib" /vendor/bin/tftp_server
-sleep 1
 
 mkdir -p "$base/rmt-dev/bootdevice/by-name"
 ln -s bootdevice/by-name "$base/rmt-dev/by-name"
@@ -170,13 +179,14 @@ done
     exec "$@"
 ' rmt "$base/rmt-dev" "$vendor_lib" "$linker" /vendor/bin/rmt_storage &
 children="$children $!"
-sleep 1
+sleep 0.25
 # Stock ipa_fws.rc starts IPA before the modem. ICNSS can report FW ready
 # without IPA, but the factory WLAN module fails its probe in that state.
 test -c /dev/ipa
 printf 1 > /dev/ipa
 firmware_started_at=$(cut -d " " -f1 /proc/uptime)
 start "$vendor_lib" /vendor/bin/pm-service
+stamp 'Started modem firmware service'
 sleep 1
 start "$vendor_lib" /vendor/bin/pm-proxy
 start "$vendor_lib" /vendor/bin/cnss-daemon -n -l
@@ -190,14 +200,17 @@ check_children() {
     done
 }
 
-remaining=25
-while [ "$remaining" -gt 0 ]; do
+read -r uptime idle < /proc/uptime
+deadline=$((${uptime%%.*} + 26))
+while :; do
+    read -r uptime idle < /proc/uptime
+    [ "${uptime%%.*}" -lt "$deadline" ] || break
     check_children
     if [ "$wlan_control" = builtin ]; then
         # QRTR service 69 appears before ICNSS has loaded the board data.
         # An early ON can return success without starting the built-in driver.
         # Ignore ready messages left behind by earlier Wi-Fi sessions.
-        if [ "$requested" = 0 ] && dmesg | awk -v start="$firmware_started_at" '
+        if [ "$requested" = 0 ] && [ -c /dev/wlan ] && dmesg | awk -v start="$firmware_started_at" '
             /icnss: WLAN FW is ready/ {
                 t=$0
                 sub(/^\[ */, "", t)
@@ -205,11 +218,9 @@ while [ "$remaining" -gt 0 ]; do
             }
             END { exit !found }
         '; then
-            sleep 2
-            test -c /dev/wlan
             requested=1
             wlan_command ON
-            echo 'Requested WLAN driver start after ICNSS firmware ready'
+            stamp 'Requested WLAN driver start after ICNSS firmware ready'
         fi
         if [ "$requested" = 1 ] && [ -d /sys/class/net/wlan0 ]; then
             touch "$ready"
@@ -222,10 +233,10 @@ while [ "$remaining" -gt 0 ]; do
             break
         fi
     fi
-    remaining=$((remaining - 1))
-    sleep 1
+    sleep 0.2
 done
 test -f "$ready" || { echo 'WLFW did not bring up wlan0'; exit 1; }
+stamp 'wlan0 ready'
 while :; do
     check_children
     sleep 1 &

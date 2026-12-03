@@ -167,12 +167,33 @@ impl App {
     pub fn compose(&mut self, out: &mut Canvas, f: &Fonts, info: &DeviceInfo, clock: &str, now: u64) {
         let charge = self.charging.as_ref().map_or(0.0, |c| c.shown.level(now));
         if charge < 1.0 {
-            self.compose_page(out, f, info, clock, now);
+            if self.wake_locked {
+                let theme = self.theme();
+                let lang = self.state.lang;
+                let center = out.w as f32 * 0.5;
+                let height = out.h as f32;
+                out.clear(theme.pal.bg);
+                out.text_center(&f.display, "Skyward", center, height * 0.4, theme.m.dp(38.0), theme.pal.text);
+                out.text_center(&f.body, lang.among("向上滑动解锁", "向上滑動解鎖", "Swipe up to unlock"), center,
+                    height * 0.78, theme.m.dp(16.0), theme.pal.text);
+            } else {
+                self.compose_page(out, f, info, clock, now);
+            }
         }
         if charge > 0.0 {
             self.compose_charging(out, f, info, charge, now);
         }
         out.dim(self.curtain.level(now));
+    }
+
+    pub fn draw_startup(out: &mut Canvas, fonts: &Fonts, density: f32) {
+        let width = out.w as usize;
+        let height = out.h as usize;
+        let clock = GlowClock::new(&glow::DARK, 0);
+        let field = glow::sample(&clock, width, height, FIELD_CELL, 0.0, Rgba::rgb(9, 10, 20), 1.0);
+        glow::paint_band(out, &field, 0, &glow::Dither::new(width, height));
+        out.text_center(&fonts.display, "Skyward", width as f32 * 0.5, height as f32 * 0.47, density * 38.0,
+            Rgba::rgb(246, 245, 255));
     }
 
     /// The charging screen, `level` of the way over the page drawn on `out`.

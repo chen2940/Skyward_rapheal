@@ -118,6 +118,23 @@ mod android {
         Ok(rows)
     }
 
+    pub fn filesystem_rows() -> Result<Vec<skyward_ui::app::FsRow>> {
+        let layout = layout()?;
+        let mut rows = Vec::new();
+        for (name, point) in POINTS {
+            let Some(partition) = layout.metadata.partition(name).filter(|part| !part.extents.is_empty()) else { continue };
+            let filesystem = match mount::visible(Path::new(point))? {
+                Some(visible) if visible.read_only && visible.root == Path::new("/")
+                    && dm::status(&mapping(name))? == Some(visible.device) => Some(visible.filesystem),
+                _ => None,
+            };
+            rows.push(skyward_ui::app::FsRow {
+                name: name.into(), mount_point: point.into(), filesystem, size: partition.bytes(), others: Vec::new(), inspect_only: true,
+            });
+        }
+        Ok(rows)
+    }
+
     pub fn backup_devices(boot: bool, system: bool, efs: bool) -> Result<Vec<(skyward_backup::Part, &'static str, PathBuf)>> {
         layout()?;
         // Copy the two backing partitions in full, including the LP metadata.
@@ -454,4 +471,4 @@ mod android {
 }
 
 #[cfg(target_os = "android")]
-pub use android::{backup_devices, change, check_legacy_ota, physical_entries, prepare_fstab_partitions, prepare_info_partitions, prepare_legacy_ota, prepare_script_system, release_for_install, release_install_firmware, rows};
+pub use android::{backup_devices, change, check_legacy_ota, filesystem_rows, physical_entries, prepare_fstab_partitions, prepare_info_partitions, prepare_legacy_ota, prepare_script_system, release_for_install, release_install_firmware, rows};

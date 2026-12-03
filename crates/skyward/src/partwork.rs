@@ -41,6 +41,7 @@ pub enum Task {
     Repair(Part),
     /// Make a partition's filesystem afresh as this one.
     Remake(Part, String),
+    SwitchLayout { current: Box<skyward_config::DeviceConfig>, dynamic: bool },
 }
 
 /// A partition the filesystem page works on.
@@ -83,6 +84,7 @@ pub enum Event {
     /// The partition at this index ended this way, the program working on
     /// it having said what follows.
     Ended(usize, Item, String),
+    LayoutStage(usize),
     /// Every partition has ended, or the work stopped before them.
     Done(Result<(), Stop>),
 }
@@ -103,6 +105,9 @@ impl Worker {
                 Task::Unshare { slot } => unshare(slot, &mut tell),
                 Task::Repair(part) => repair(part, &mut tell),
                 Task::Remake(part, filesystem) => remake(part, &filesystem, &mut tell),
+                Task::SwitchLayout { current, dynamic } => crate::raphael_layout::switch(&current, dynamic, |index| {
+                    tell(Event::LayoutStage(index));
+                }).map_err(|error| Stop::Failed(said(&error))),
             };
             tell(Event::Done(done));
         })?;

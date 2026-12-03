@@ -45,6 +45,7 @@ pub enum FsChoice {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PartWork {
     pub kind: PartKind,
+    pub layout_stage: usize,
     /// The system asked for it before the recovery started: done, the phone
     /// leaves on its own.
     pub asked: bool,
@@ -67,6 +68,7 @@ pub enum PartKind {
     Repair,
     /// Make the partition afresh as this filesystem.
     Remake(String),
+    SwitchLayout,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,7 +123,7 @@ impl App {
     /// `asked` says, has its page as the only one; the filesystem page's
     /// opens over it, to go back to once the work has ended.
     pub fn part_work_started(&mut self, kind: PartKind, asked: bool) {
-        self.state.part_work = Some(PartWork { kind, asked, items: Vec::new(), output: Vec::new(), outcome: None });
+        self.state.part_work = Some(PartWork { kind, asked, items: Vec::new(), output: Vec::new(), outcome: None, layout_stage: 0 });
         match asked {
             true => {
                 self.stack = vec![(Screen::PartWork, 0.0, Focus::Unset)];
@@ -146,6 +148,13 @@ impl App {
         self.refresh();
     }
 
+    pub fn layout_stage(&mut self, stage: usize) {
+        if let Some(work) = self.state.part_work.as_mut().filter(|work| work.kind == PartKind::SwitchLayout) {
+            work.layout_stage = stage;
+            self.refresh();
+        }
+    }
+
     /// The partition at `index` ended as `end`, the program working on it
     /// having said `said`.
     pub fn part_ended(&mut self, index: usize, end: ItemEnd, said: &str) {
@@ -166,7 +175,8 @@ impl App {
         let work = self.state.part_work.as_mut().expect("only work under way ends");
         let failed = outcome.is_err() || work.items.iter().any(|(_, s)| matches!(s, ItemState::Ended(ItemEnd::Failed(_))));
         let lit = failed || !work.asked;
-        let data = work.kind == PartKind::Repair && work.items.iter().any(|(name, _)| name == DATA_PARTITION);
+        let data = work.kind == PartKind::SwitchLayout
+            || (work.kind == PartKind::Repair && work.items.iter().any(|(name, _)| name == DATA_PARTITION));
         work.outcome = Some(outcome);
         if data && self.state.data != Data::Erased {
             self.state.data = Data::Closed;
@@ -183,6 +193,25 @@ mod tests {
     use super::*;
     use crate::app::testing::*;
 
+    #[test]
+    fn layout_switch_progress_blocks_navigation_and_failure_offers_recovery_restart() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = App::new(Screen::PartitionLayout, W, H, PPD);
+        app.state.raphael_layout = Some(true);
+        app.state.data = Data::Open;
+        app.part_work_started(PartKind::SwitchLayout, false);
+        app.layout_stage(2);
+        assert_eq!(app.state.part_work.as_ref().unwrap().layout_stage, 2);
+        assert!(app.back(1000).is_empty());
+        assert_eq!(app.screen(), Screen::PartWork);
+        assert!(!app.frame(&fonts, &info).hits.iter().any(|hit| matches!(hit.action, Action::RebootTo(_))));
+        app.part_work_ended(Err(PartStop::Failed("failed to write".into())), 1100);
+        assert_eq!(app.state.data, Data::Closed);
+        assert!(app.back(1200).is_empty());
+        assert_eq!(app.screen(), Screen::PartWork);
+        assert!(app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::RebootTo(Target::Recovery)));
+    }
+
     /// The filesystem page's partitions on a phone with a cache partition:
     /// the data partition closed, and a cache partition its table lets hold
     /// either filesystem.
@@ -196,6 +225,24 @@ mod tests {
             others: others.iter().map(|o| o.to_string()).collect(),
         };
         vec![row("data", None, &[]), row("metadata", Some("f2fs"), &[]), row("cache", Some("ext4"), &["f2fs"])]
+    }
+
+    #[test]
+    fn raphael_system_details_have_no_filesystem_actions_in_either_layout() {
+        let (fonts, info) = (fonts(), info());
+        for dynamic in [false, true] {
+            let mut app = App::new(Screen::Filesystems, W, H, PPD);
+            app.state.raphael_layout = Some(dynamic);
+            app.set_filesystems(Ok(vec![FsRow {
+                name: "system".into(), mount_point: "/system_root".into(),
+                filesystem: Some(if dynamic { "erofs" } else { "ext4" }.into()),
+                size: 3 << 30, others: Vec::new(), inspect_only: true,
+            }]));
+            tap(&mut app, &fonts, &info, Action::OpenFilesystem(0));
+            assert_eq!(app.screen(), Screen::Filesystem);
+            assert!(!app.frame(&fonts, &info).hits.iter().any(|hit| matches!(hit.action, Action::ChooseFs(_) | Action::Confirm(Confirm::Filesystem))));
+            assert!(app.confirmed(Confirm::Filesystem, 500).is_empty());
+        }
     }
 
     #[test]
