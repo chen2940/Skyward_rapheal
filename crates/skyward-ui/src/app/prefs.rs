@@ -33,6 +33,8 @@ pub enum Switch {
     ShowPassword,
     /// Keep the time zone the installed system is set to.
     SystemTimeZone,
+    /// Remember a data unlock credential for this Recovery session only.
+    RememberCredential,
 }
 
 /// How long the screen stays on with nothing touched, in milliseconds, in

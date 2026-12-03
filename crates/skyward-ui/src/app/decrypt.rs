@@ -117,6 +117,11 @@ impl App {
         vec![Effect::Unlock { user, code }]
     }
 
+    /// Reuse a credential held only by the running recovery process.
+    pub fn unlock_cached(&mut self, code: String) -> Vec<Effect> {
+        self.unlock(code)
+    }
+
     /// Add the dot under the finger to the pattern being drawn.
     pub(super) fn trace(&mut self, t: &Theme, x: f32, y: f32) {
         let Some((cx, cy, span)) = self.frame.as_ref().and_then(|fr| fr.pattern) else { return };

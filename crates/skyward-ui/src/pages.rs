@@ -1,5 +1,5 @@
 use crate::app::{
-    Action, BackupAt, BackupEnd, BackupJob, Check, ClashChoice, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind,
+    Action, BackupAt, BackupEnd, BackupJob, CalcKey, Check, ClashChoice, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind,
     FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, Keys, Pick, Place, Region, Rows,
     Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target, UsbDrive, UsbLink, Wipe,
     ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, SYSTEM_PART, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, starting,
@@ -63,6 +63,9 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
     match screen {
         Screen::Decrypt => decrypt(cx),
         Screen::Home => home(cx),
+        Screen::Tools => tools(cx),
+        Screen::Clock => clock(cx),
+        Screen::Calculator => calculator(cx),
         Screen::Settings => settings(cx),
         Screen::Reboot => reboot(cx),
         Screen::Wipe => wipe(cx),
@@ -148,6 +151,9 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
 
 /// The home page's large title.
 pub const HOME_TITLE: &str = "Skyward";
+const TOOLS_TITLE: Text = ["工具软件", "工具軟件", "Tools", "Araçlar", "Инструменты", "Українські інструменти", "Herramientas", "Ferramentas", "Alat", "Công cụ", "Werkzeuge", "Outils", "Strumenti", "Narzędzia", "ツール"];
+const CLOCK_TITLE: Text = ["时钟", "時鐘", "Clock", "Saat", "Часы", "Годинник", "Reloj", "Relógio", "Jam", "Đồng hồ", "Uhr", "Horloge", "Orologio", "Zegar", "時計"];
+const CALCULATOR_TITLE: Text = ["计算器", "計算機", "Calculator", "Hesap makinesi", "Калькулятор", "Калькулятор", "Calculadora", "Calculadora", "Kalkulator", "Máy tính", "Rechner", "Calculatrice", "Calcolatrice", "Kalkulator", "電卓"];
 
 /// Where the phone can restart to, and what is said under the name of one
 /// that wants it.
@@ -274,26 +280,26 @@ pub fn home(cx: &Ctx) -> Frame {
         Row::new(l.pick(texts::page::BACKUP)).icon(BLUE, Icon::Backup),
         Row::new(l.pick(texts::page::RESTORE)).icon(PURPLE, Icon::Restore),
         Row::new(l.pick(texts::page::MOUNT)).icon(SLATE, Icon::Mount),
-        Row::new(l.pick(texts::page::DECRYPT)).icon(BLUE, Icon::Lock).trail(Trail::Value(fmt::data(l, &cx.state.data))),
     ]);
     out.extend(hits(&tools.rows, &[
         Action::Open(Screen::Install),
         Action::Open(Screen::Backup),
         Action::Open(Screen::Restore),
         Action::Open(Screen::Mount),
-        Action::Open(Screen::Decrypt),
     ]));
     y = tools.bottom + t.m.card_gap;
     let target = l.pick(REBOOT_TARGETS[cx.state.reboot].0);
     let system = widgets::list(&mut c, t, f, y, &[
         Row::new(l.pick(texts::page::WIPE)).icon(RED, Icon::Wipe),
         Row::new(l.pick(texts::page::ADVANCED)).icon(SLATE, Icon::More),
+        Row::new(l.pick(TOOLS_TITLE)).icon(BLUE, Icon::Clock),
         Row::new(l.pick(texts::page::SETTINGS)).icon(SLATE, Icon::Gear),
         Row::new(l.pick(texts::page::REBOOT)).icon(ORANGE, Icon::Power).trail(Trail::Value(target)),
     ]);
     out.extend(hits(&system.rows, &[
         Action::Open(Screen::Wipe),
         Action::Open(Screen::Advanced),
+        Action::Open(Screen::Tools),
         Action::Open(Screen::Settings),
         Action::Open(Screen::Reboot),
     ]));
@@ -301,6 +307,71 @@ pub fn home(cx: &Ctx) -> Frame {
     // away.
     let height = fitted(t, system.bottom).max(t.m.h + fold.span.ceil() as u32);
     Frame { back: false, fold: Some(fold), ..Frame::new(t, c.crop_height(height), out, HOME_TITLE, cards_top) }
+}
+
+pub fn tools(cx: &Ctx) -> Frame {
+    let (t, f, l) = (cx.t, cx.f, cx.state.lang);
+    let mut c = page(cx);
+    let top = t.m.content_top;
+    let list = widgets::list(&mut c, t, f, top, &[
+        Row::new(l.pick(CLOCK_TITLE)).icon(ORANGE, Icon::Clock),
+        Row::new(l.pick(CALCULATOR_TITLE)).icon(BLUE, Icon::More),
+    ]);
+    let out = hits(&list.rows, &[Action::Open(Screen::Clock), Action::Open(Screen::Calculator)]);
+    Frame::new(t, c, out, l.pick(TOOLS_TITLE), top)
+}
+
+pub fn clock(cx: &Ctx) -> Frame {
+    let (t, f, l) = (cx.t, cx.f, cx.state.lang);
+    let mut c = page(cx);
+    let x = t.m.w as f32 / 2.0;
+    let top = t.m.content_top + t.m.dp(110.0);
+    c.text_center(&f.display, &fmt::clock(cx.state.now, cx.state.zone()), x, top, t.m.dp(62.0), t.pal.text);
+    c.text_center(&f.body, &fmt::date(l, cx.state.now, cx.state.zone()), x, top + t.m.dp(72.0), t.m.dp(18.0), t.pal.subtitle);
+    c.text_center(&f.body, cx.state.zone_name(), x, top + t.m.dp(106.0), t.m.dp(16.0), t.pal.subtitle);
+    Frame::new(t, c, Vec::new(), l.pick(CLOCK_TITLE), t.m.content_top)
+}
+
+pub fn calculator(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = page(cx);
+    let m = &t.m;
+    let top = m.content_top;
+    let display = Rect::new(m.margin, top, m.w as f32 - 2.0 * m.margin, m.dp(120.0));
+    c.fill_round_rect(display.x, display.y, display.w, display.h, m.card_radius, t.pal.card);
+    let text = s.calculator.display();
+    let width = c.text_width(&f.display, text, m.dp(38.0));
+    c.text_vc(&f.display, text, display.x + display.w - m.dp(28.0) - width, display.y + display.h * 0.58, m.dp(38.0), t.pal.text, None);
+    let labels = [
+        ["C", "±", "%", "÷"],
+        ["7", "8", "9", "×"],
+        ["4", "5", "6", "−"],
+        ["1", "2", "3", "+"],
+        ["DEL", "0", ".", "="],
+    ];
+    let keys = [
+        [CalcKey::Clear, CalcKey::Sign, CalcKey::Percent, CalcKey::Divide],
+        [CalcKey::Digit(7), CalcKey::Digit(8), CalcKey::Digit(9), CalcKey::Multiply],
+        [CalcKey::Digit(4), CalcKey::Digit(5), CalcKey::Digit(6), CalcKey::Subtract],
+        [CalcKey::Digit(1), CalcKey::Digit(2), CalcKey::Digit(3), CalcKey::Add],
+        [CalcKey::Backspace, CalcKey::Digit(0), CalcKey::Decimal, CalcKey::Equals],
+    ];
+    let gap = m.dp(10.0);
+    let grid_top = display.y + display.h + m.dp(18.0);
+    let cell_w = (display.w - gap * 3.0) / 4.0;
+    let cell_h = m.dp(58.0);
+    let mut out = Vec::new();
+    for row in 0..5 {
+        for col in 0..4 {
+            let r = Rect::new(display.x + col as f32 * (cell_w + gap), grid_top + row as f32 * (cell_h + gap), cell_w, cell_h);
+            let key = keys[row][col];
+            let accent = col == 3 || (row == 4 && col == 3);
+            c.fill_round_rect(r.x, r.y, r.w, r.h, r.h / 2.0, if accent { t.pal.accent } else { t.pal.card });
+            c.text_center(&f.heading, labels[row][col], r.x + r.w / 2.0, r.y + r.h / 2.0, m.dp(22.0), if accent { Rgba::rgb(255, 255, 255) } else { t.pal.text });
+            out.push(Hit { rect: r, action: Action::Calculator(key) });
+        }
+    }
+    Frame::new(t, fit(c, t, grid_top + 5.0 * cell_h + 4.0 * gap), out, l.pick(CALCULATOR_TITLE), top)
 }
 
 /// What the home page says beside its entry to the systems: the one that
@@ -451,8 +522,15 @@ pub fn mount(cx: &Ctx) -> Frame {
                 .iter()
                 .zip(&subs)
                 .map(|(m, sub)| {
-                    let trail = if m.holders.is_empty() { Trail::Switch(m.mounted) } else { Trail::Text(l.pick(texts::mount::IN_USE)) };
-                    Row::new(&m.base).subtitle(sub).trail(trail)
+                    let trail = if m.base == "data" {
+                        Trail::Value(fmt::data(l, &s.data))
+                    } else if m.holders.is_empty() {
+                        Trail::Switch(m.mounted)
+                    } else {
+                        Trail::Text(l.pick(texts::mount::IN_USE))
+                    };
+                    let title = if m.base == "data" { "Data" } else { &m.base };
+                    Row::new(title).subtitle(sub).trail(trail)
                 })
                 .collect();
             let list = widgets::list(&mut c, t, f, y, &rows);
@@ -776,6 +854,15 @@ fn code(cx: &Ctx, mut c: Canvas, user: u32, keys: Keys, checking: bool) -> Frame
     // own showing of what has been drawn.
     if keys != Keys::Pattern {
         widgets::code_dots(&mut c, t, x, bottom - m.dp(92.0), s.code.chars().count());
+    }
+    if keys != Keys::Pattern {
+        let remember = Rect::new(m.margin, bottom - m.dp(150.0), m.w as f32 - m.margin * 2.0, m.dp(48.0));
+        let remember_text = l.among("记住密码（仅本次 Recovery）", "記住密碼（僅本次 Recovery）", "Remember for this Recovery session");
+        c.text_vc(&f.body, remember_text, remember.x + m.inner, remember.y + remember.h / 2.0, m.sub_px, t.pal.text, Some(remember.w - m.inner * 2.0 - m.switch_w));
+        widgets::switch(&mut c, t, remember.x + remember.w - m.inner, remember.y + remember.h / 2.0, s.remember_credential);
+        if !checking {
+            out.push(Hit { rect: remember, action: Action::Toggle(Switch::RememberCredential) });
+        }
     }
     let skip_cy = bottom - m.dp(34.0);
     c.text_center(&f.heading, l.pick(texts::decrypt::NOT_NOW), x, skip_cy, m.row_title_px, t.pal.accent);

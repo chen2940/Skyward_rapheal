@@ -152,10 +152,10 @@ start "$system_lib" "$system/bin/servicemanager"
 start "$system_lib" "$system/bin/hwservicemanager"
 start "$vendor_lib" "$vndservicemanager" /dev/vndbinder
 start "$vendor_lib" /vendor/bin/qrtr-ns -f
-sleep 1
-start "$vendor_lib" /vendor/bin/pd-mapper
-start "$vendor_lib" /vendor/bin/tftp_server
 
+# Preparing the modem's writable partitions takes about as long as the
+# service managers need to become ready, so do it while they initialize
+# instead of waiting for a fixed second first.
 mkdir -p "$base/rmt-dev/bootdevice/by-name"
 ln -s bootdevice/by-name "$base/rmt-dev/by-name"
 for name in modemst1 modemst2 fsg fsc; do
@@ -171,6 +171,17 @@ for name in modemst1 modemst2 fsg fsc; do
     set -- $(stat -c '%t %T' "$loop")
     mknod "$base/rmt-dev/bootdevice/by-name/$name" b "$((0x$1))" "$((0x$2))"
 done
+check_children() {
+    for child in $children; do
+        if ! kill -0 "$child" 2>/dev/null; then
+            echo "Stock radio service (PID $child) exited"
+            return 1
+        fi
+    done
+}
+check_children
+start "$vendor_lib" /vendor/bin/pd-mapper
+start "$vendor_lib" /vendor/bin/tftp_server
 # Hide real block devices from rmt_storage, even though its inputs are RAM copies.
 /system/bin/unshare -m /system/bin/sh -c '
     mount --bind "$1" /dev/block || exit
@@ -190,15 +201,6 @@ stamp 'Started modem firmware service'
 sleep 1
 start "$vendor_lib" /vendor/bin/pm-proxy
 start "$vendor_lib" /vendor/bin/cnss-daemon -n -l
-
-check_children() {
-    for child in $children; do
-        if ! kill -0 "$child" 2>/dev/null; then
-            echo "Stock radio service (PID $child) exited"
-            return 1
-        fi
-    done
-}
 
 read -r uptime idle < /proc/uptime
 deadline=$((${uptime%%.*} + 26))

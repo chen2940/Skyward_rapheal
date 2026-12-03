@@ -56,6 +56,7 @@ mod skyward;
 mod state;
 mod systems;
 mod terminal;
+mod tools;
 #[cfg(test)]
 mod testing;
 mod update;
@@ -77,6 +78,7 @@ pub use skyward::*;
 pub use state::*;
 pub use systems::*;
 pub use terminal::*;
+pub use tools::*;
 pub use update::*;
 pub use wipe::*;
 pub use wlan::*;
@@ -86,6 +88,9 @@ pub use wlan::*;
 pub enum Screen {
     Decrypt,
     Home,
+    Tools,
+    Clock,
+    Calculator,
     Settings,
     Reboot,
     Wipe,
@@ -245,6 +250,7 @@ pub enum Action {
     Back,
     Theme { dark: bool },
     Toggle(Switch),
+    Calculator(CalcKey),
     RebootTarget(usize),
     LayoutTarget(bool),
     /// Choose or leave out what the wipe page erases.

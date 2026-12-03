@@ -119,6 +119,9 @@ pub struct State {
     /// lock its users' own files wait on.
     pub data: Data,
     pub code: String,
+    /// Keep a credential only in memory until this Recovery session ends.
+    pub remember_credential: bool,
+    pub calculator: Calculator,
     /// What is typed in the search field.
     pub search: String,
     /// The on-screen keyboard's layer.
@@ -257,6 +260,8 @@ impl Default for State {
             system_notice: None,
             data: Data::Closed,
             code: String::new(),
+            remember_credential: false,
+            calculator: Calculator::default(),
             search: String::new(),
             layer: Layer::Letters,
             held: None,

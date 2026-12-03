@@ -45,7 +45,7 @@ use skyward_ui::settings::Keeper;
 use skyward_ui::surface::kms::KmsSurface;
 use skyward_ui::{Canvas, Fonts, Lang, Surface};
 use skyward_vab::{Merge, Standing};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::MetadataExt;
@@ -1396,6 +1396,8 @@ struct Pages<'a> {
     /// and the users whose own files are still closed once it is open.
     decryptor: Option<Decryptor>,
     closed: Vec<Closed>,
+    remembered_credentials: BTreeMap<u32, Vec<u8>>,
+    pending_unlock: Option<(u32, Vec<u8>, bool)>,
     /// Work on whole partitions under way.
     part_worker: Option<partwork::Worker>,
     layout_restart_required: bool,
@@ -1656,6 +1658,8 @@ impl<'a> Pages<'a> {
             rescue_erasing: false,
             decryptor: None,
             closed: Vec::new(),
+            remembered_credentials: BTreeMap::new(),
+            pending_unlock: None,
             part_worker: None,
             layout_restart_required: false,
             worker: None,
@@ -2656,6 +2660,7 @@ impl Pages<'_> {
                     self.app.select_old_userdata_backup();
                 }
                 show_closed(&mut self.app, &self.closed)?;
+                self.try_remembered_unlock(now)?;
                 follow_system_zone(&mut self.app, kept_time_zone()?.as_deref(), &self.info)?;
             }
             decrypt::Ended::Opened(Err(why)) => {
@@ -2670,10 +2675,21 @@ impl Pages<'_> {
                 self.app.data_failed(why);
             }
             decrypt::Ended::Unlocked(Ok(still)) => {
+                if let Some((user, credential, _)) = self.pending_unlock.take()
+                    && self.app.state.remember_credential
+                {
+                    self.remembered_credentials.insert(user, credential);
+                }
                 self.closed = still;
                 show_closed(&mut self.app, &self.closed)?;
+                self.try_remembered_unlock(now)?;
             }
             decrypt::Ended::Unlocked(Err(why)) => {
+                if let Some((user, _, automatic)) = self.pending_unlock.take()
+                    && automatic
+                {
+                    self.remembered_credentials.remove(&user);
+                }
                 skyward_sys::kmsg(&format!("what was entered did not open the user's files: {why}"))?;
                 self.app.unlock_failed(why, now);
             }
@@ -2702,6 +2718,24 @@ impl Pages<'_> {
                     self.installer = Some(install_asked(detach, options, wanted)?);
                 }
             }
+        }
+        Ok(())
+    }
+
+    fn try_remembered_unlock(&mut self, now: u64) -> Result<()> {
+        if !self.app.state.remember_credential {
+            return Ok(());
+        }
+        let user = match self.app.state.data {
+            Data::Locked { user, .. } => user,
+            _ => return Ok(()),
+        };
+        let Some(credential) = self.remembered_credentials.get(&user).cloned() else { return Ok(()) };
+        let code = String::from_utf8(credential.clone()).unwrap_or_default();
+        let effects = self.app.unlock_cached(code);
+        self.pending_unlock = Some((user, credential, true));
+        for effect in effects {
+            self.effect(effect, now)?;
         }
         Ok(())
     }
@@ -2796,7 +2830,10 @@ impl Pages<'_> {
             // after it.
             let mut queue = VecDeque::from(effects);
             while let Some(fx) = queue.pop_front() {
-                eprintln!("effect {fx:?}");
+                match &fx {
+                    Effect::Unlock { user, .. } => eprintln!("effect Unlock {{ user: {user}, code: [redacted] }}"),
+                    _ => eprintln!("effect {fx:?}"),
+                }
                 queue.extend(self.effect(fx, now)?);
             }
         }
@@ -2913,7 +2950,11 @@ impl Pages<'_> {
             }
             Effect::Unlock { user, code } => {
                 ensure!(self.decryptor.is_none(), "the data partition is being opened already");
-                let job = decrypt::Job::Unlock { closed: self.closed.clone(), user, credential: code.into_bytes() };
+                let credential = code.into_bytes();
+                if self.pending_unlock.as_ref().is_none_or(|(pending, _, automatic)| *pending != user || !*automatic) {
+                    self.pending_unlock = Some((user, credential.clone(), false));
+                }
+                let job = decrypt::Job::Unlock { closed: self.closed.clone(), user, credential };
                 self.decryptor = Some(Decryptor::start(job)?);
             }
             Effect::ReadDir(folder) => list(&mut self.app, folder)?,

@@ -63,6 +63,10 @@ impl App {
                 self.refresh();
             }
             Action::Toggle(Switch::FileTransfer) if !self.state.data.storage_open() => {}
+            Action::Toggle(Switch::RememberCredential) => {
+                self.state.remember_credential = !self.state.remember_credential;
+                self.refresh();
+            }
             Action::Toggle(switch) => {
                 let on = match switch {
                     Switch::Vibrate => &mut self.state.vibrate,
@@ -72,9 +76,13 @@ impl App {
                     Switch::Signature => &mut self.state.check_signature,
                     Switch::KeepRecovery => &mut self.state.keep_recovery,
                     Switch::ShowPassword => &mut self.state.show_password,
-                    Switch::Wlan | Switch::SystemTimeZone => unreachable!("the switch is turned above"),
+                    Switch::Wlan | Switch::SystemTimeZone | Switch::RememberCredential => unreachable!("the switch is turned above"),
                 };
                 *on = !*on;
+                self.refresh();
+            }
+            Action::Calculator(key) => {
+                self.state.calculator.press(key);
                 self.refresh();
             }
             Action::MountToggle(i) => {
@@ -83,7 +91,7 @@ impl App {
                 }
                 let row = &self.state.mounts.as_ref().expect("a partition toggled is one the page lists")[i];
                 let base = row.base.clone();
-                if base == "data" && !row.mounted && (self.state.raphael_layout.is_some() || self.state.raphael_retrofit) {
+                if base == "data" && !row.mounted {
                     self.open(Screen::Decrypt);
                     return self.arrive_at(Screen::Decrypt);
                 }

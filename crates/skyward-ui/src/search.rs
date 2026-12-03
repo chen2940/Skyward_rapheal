@@ -44,6 +44,9 @@ const INSTALL: Text = page::INSTALL;
 const ADVANCED: Text = page::ADVANCED;
 const SETTINGS: Text = page::SETTINGS;
 const MOUNT: Text = page::MOUNT;
+const TOOLS: Text = ["工具软件", "工具軟件", "Tools", "Araçlar", "Инструменты", "Українські інструменти", "Herramientas", "Ferramentas", "Alat", "Công cụ", "Werkzeuge", "Outils", "Strumenti", "Narzędzia", "ツール"];
+const CLOCK: Text = ["时钟", "時鐘", "Clock", "Saat", "Часы", "Годинник", "Reloj", "Relógio", "Jam", "Đồng hồ", "Uhr", "Horloge", "Orologio", "Zegar", "時計"];
+const CALCULATOR: Text = ["计算器", "計算機", "Calculator", "Hesap makinesi", "Калькулятор", "Калькулятор", "Calculadora", "Calculadora", "Kalkulator", "Máy tính", "Rechner", "Calculatrice", "Calcolatrice", "Kalkulator", "電卓"];
 
 pub const ENTRIES: &[Entry] = &[
     entry(page::WLAN, HOME, Screen::Wlan, keys::WLAN),
@@ -55,6 +58,9 @@ pub const ENTRIES: &[Entry] = &[
     entry(page::BACKUP, HOME, Screen::Backup, keys::BACKUP),
     entry(page::RESTORE, HOME, Screen::Restore, keys::RESTORE),
     entry(MOUNT, HOME, Screen::Mount, keys::MOUNT),
+    entry(TOOLS, HOME, Screen::Tools, same("tools")),
+    entry(CLOCK, TOOLS, Screen::Clock, same("clock time")),
+    entry(CALCULATOR, TOOLS, Screen::Calculator, same("calculator calc")),
     entry(page::WIPE, HOME, Screen::Wipe, keys::WIPE),
     entry(ADVANCED, HOME, Screen::Advanced, keys::ADVANCED),
     entry(page::FILES, ADVANCED, Screen::Files, keys::FILES),
