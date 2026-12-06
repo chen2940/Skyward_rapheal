@@ -432,6 +432,17 @@ impl Canvas {
                 if was == is {
                     continue;
                 }
+                if *d == *was && was[3] < 255 {
+                    let alpha = was[3] as f32 * (1.0 - k) + is[3] as f32 * k;
+                    if alpha > 0.0 {
+                        for channel in 0..3 {
+                            d[channel] = ((was[channel] as f32 * was[3] as f32 * (1.0 - k)
+                                + is[channel] as f32 * is[3] as f32 * k) / alpha).round() as u8;
+                        }
+                    }
+                    d[3] = alpha.round() as u8;
+                    continue;
+                }
                 if was[3] == 255 {
                     for c in 0..3 {
                         let o = d[c] as i32;

@@ -2,6 +2,12 @@
 
 use super::*;
 
+impl State {
+    pub(crate) fn layout_resize_mask(&self) -> usize {
+        usize::from(self.layout_resize[0]) | (usize::from(self.layout_resize[1]) << 1)
+    }
+}
+
 /// Choices the pages show and the user changes, and where installing
 /// stands.
 #[derive(Clone, Debug, PartialEq)]
@@ -12,6 +18,8 @@ pub struct State {
     /// start, where otherwise it is the one the system names.
     pub language_chosen: bool,
     pub dark: bool,
+    pub wallpaper: Option<(String, crate::wallpaper::Wallpaper)>,
+    pub wallpapers: Result<Vec<String>, String>,
     pub brightness: f32,
     /// How long the screen stays on with nothing touched, by its place in
     /// [`SCREEN_OFF`].
@@ -73,21 +81,30 @@ pub struct State {
     pub mount_failure: Option<MountFailure>,
     /// Which of [`BACKUP_PARTS`] a backup takes.
     pub backup: [bool; 5],
+    pub backup_images: Vec<(String, u64, bool)>,
+    pub backup_images_selected: std::collections::BTreeSet<String>,
     pub system_backup_available: bool,
     pub stock_backup: bool,
     pub only_a_internal_backup: bool,
     pub raphael_retrofit: bool,
     pub raphael_layout: Option<bool>,
     pub layout_target: Option<bool>,
+    pub layout_resize: [bool; 2],
+    pub layout_resize_choices: [Option<bool>; 2],
+    pub layout_resize_valid: [bool; 4],
     /// Where a backup goes.
     pub backup_to: Place,
     pub compress: bool,
     pub verify: bool,
+    pub encrypt_backup: bool,
+    pub backup_password: BackupPassword,
+    pub backup_password_first: Option<BackupPassword>,
     /// The backups found, newest first, those that cannot be read last.
     pub backups: Vec<BackupEntry>,
     /// The backup the restore page shows, as it was found, and which of its
     /// parts to restore.
     pub restore: Option<(BackupEntry, [bool; 5])>,
+    pub restore_images: std::collections::BTreeSet<String>,
     /// Backing up or restoring under way, or how it last ended.
     pub backup_job: Option<BackupJob>,
     /// Which logs to export: the recovery's, the kernel's.
@@ -121,7 +138,9 @@ pub struct State {
     pub code: String,
     /// Keep a credential in device-bound storage across Recovery starts.
     pub remember_credential: bool,
+    pub data_has_credential: bool,
     pub calculator: Calculator,
+    pub clock_tools: ClockTools,
     /// What is typed in the search field.
     pub search: String,
     /// The on-screen keyboard's layer.
@@ -131,6 +150,7 @@ pub struct State {
     pub held: Option<Action>,
     /// The folder the file manager shows.
     pub files: Folder,
+    pub file_location: FileLocation,
     /// The folder of internal storage a file to install is chosen in, its
     /// path from the top of the storage.
     pub storage: Folder,
@@ -179,6 +199,8 @@ pub struct State {
     /// recovery does not bring up.
     pub wlan: Option<Wlan>,
     pub wlan_needs_rom: bool,
+    pub saved_wlan: Vec<SavedNetwork>,
+    pub save_network: bool,
     /// The network the password page is for, and what is typed there.
     pub joining: Option<Network>,
     /// The network the details page is of, as it was found.
@@ -210,6 +232,8 @@ impl Default for State {
             lang: Lang::Hans,
             language_chosen: false,
             dark: false,
+            wallpaper: None,
+            wallpapers: Ok(Vec::new()),
             brightness: SLIDER_START,
             // Two minutes.
             screen_off: 3,
@@ -218,7 +242,7 @@ impl Default for State {
             system_zone: None,
             now: 0,
             vibrate: true,
-            vibration: SLIDER_START,
+            vibration: SLIDER_STEP,
             file_transfer: false,
             reboot: 0,
             wipe: [false; WIPES.len()],
@@ -237,17 +261,26 @@ impl Default for State {
             mounts: Ok(Vec::new()),
             mount_failure: None,
             backup: [true, true, false, false, true],
+            backup_images: Vec::new(),
+            backup_images_selected: Default::default(),
             system_backup_available: true,
             stock_backup: false,
             only_a_internal_backup: false,
             raphael_retrofit: false,
             raphael_layout: None,
             layout_target: None,
+            layout_resize: [false; 2],
+            layout_resize_choices: [None; 2],
+            layout_resize_valid: [false; 4],
             backup_to: Place::Storage,
             compress: false,
             verify: true,
+            encrypt_backup: false,
+            backup_password: BackupPassword::default(),
+            backup_password_first: None,
             backups: Vec::new(),
             restore: None,
+            restore_images: Default::default(),
             backup_job: None,
             logs: [true, true],
             logs_to: 0,
@@ -261,11 +294,14 @@ impl Default for State {
             data: Data::Closed,
             code: String::new(),
             remember_credential: false,
+            data_has_credential: false,
             calculator: Calculator::default(),
+            clock_tools: ClockTools::default(),
             search: String::new(),
             layer: Layer::Letters,
             held: None,
             files: Folder::new("/"),
+            file_location: FileLocation::Root,
             storage: Folder::new(""),
             usb_drive: None,
             drive: Folder::new(""),
@@ -287,6 +323,8 @@ impl Default for State {
             update: Standing::None,
             wlan: None,
             wlan_needs_rom: false,
+            saved_wlan: Vec::new(),
+            save_network: false,
             joining: None,
             details: None,
             adding: None,
@@ -382,10 +420,11 @@ impl State {
     /// phone also keeps its recovery in a partition of each slot.
     pub fn offers(&self, screen: Screen) -> bool {
         match screen {
-            Screen::Wlan => self.wlan.is_some(),
+            Screen::Wlan | Screen::WlanSaved => self.wlan.is_some(),
             Screen::PartitionLayout => self.raphael_layout.is_some(),
             Screen::SkywardUpdate => self.wlan.is_some() && (self.recovery_partitions || self.raphael_retrofit || self.raphael_layout.is_some()),
-            Screen::Systems => self.dual_boot,
+            Screen::Systems => cfg!(feature = "ab") && self.dual_boot,
+            Screen::Slot | Screen::Relabel | Screen::Update => cfg!(feature = "ab"),
             _ => true,
         }
     }

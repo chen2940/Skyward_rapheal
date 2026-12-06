@@ -14,6 +14,10 @@ Skyward 是使用 Rust 编写的 recovery，从零开始编写。
 
 ## 功能
 
+### 主题壁纸
+
+内部存储可写后，Skyward 会自动补齐 `/sdcard/Skyward` 下的 `wallpaper`、`logs`、`backups` 目录，以及相册使用的 `/sdcard/DCIM/Screenshots`。将 JPG、JPEG 或 PNG 图片放进 `wallpaper`，在“设置 → 常规 → 主题壁纸”中选择。壁纸会居中裁切，并随亮暗模式调整遮罩。已应用的副本与 Skyward 配置一起保存在 `/metadata/skyward`，删除原图或重启后尚未解锁 Data 不影响显示；可在同一页面恢复默认背景。
+
 ### 双系统
 
 ![一台手机可以安装两个系统](slides/zh-CN/out/01-dual-boot.png)
@@ -34,11 +38,17 @@ Skyward 是使用 Rust 编写的 recovery，从零开始编写。
 
 分区镜像按内容识别：boot、init_boot、vendor_boot、recovery、dtbo、vbmeta 和整个 super 的镜像各自刷入对应的分区；包含 erofs、ext4 或 f2fs 文件系统的镜像可以刷入当前槽位在 super 中的任何一个逻辑分区，刷入前这个逻辑分区会调整为镜像的大小，和 fastbootd 的做法相同。内容无法识别的镜像按文件名刷入同名的分区，例如 `modem.img` 刷入 modem，这个分区必须在两个槽位各有一份，或者是 super 中的逻辑分区。sparse 格式的镜像在刷入时展开。系统更新尚未合并的时候，暂不刷入 super 和其中的逻辑分区。
 
+上面的槽位说明适用于 A/B 设备。Redmi K20 Pro 使用单槽规则，不会在动态布局下自动扩展逻辑分区，也不会把物理动态承载设备作为单刷目标；具体支持范围见 [Raphael 单镜像刷写](docs/raphael-rom-preflight.md#单镜像刷写标准与动态布局)。
+
 ### 在线更新
 
 ![系统和 Skyward 都能在线更新](slides/zh-CN/out/05-updates.png)
 
 ### 备份和恢复
+
+【完成后校验】可独立开启或关闭，只控制备份完成后的回读；恢复前仍会校验所有选中的内容。开启【密码加密】后，需输入并确认备份密码。恢复加密备份时，输入同一个密码，而不是设备锁屏密码。密码不会保存，忘记后无法恢复。备份日期、机型和分区清单等摘要仍可见，文件内容和镜像数据均加密。新版仍可恢复旧的未加密 Skyward 备份；旧版不支持新加密格式。
+
+Redmi K20 Pro 可在【恢复】中勾选已有备份的自定义镜像。目标须与备份机型、布局及分区大小匹配；标准布局写独立物理分区，动态布局的 `system`、`product` 和 `system_ext` 写对应逻辑分区。动态布局的 `cust` 仅在不承载逻辑分区时可选。基带及 `persist` 不提供自定义写回；动态布局下的 `vendor` 和 `odm` 自定义镜像也只供导出。
 
 ![系统、应用、照片和 IMEI 都可以备份](slides/zh-CN/out/06-backup.png)
 

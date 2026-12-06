@@ -8,6 +8,7 @@ use std::path::Path;
 /// The programs a recovery ramdisk carries for making the two filesystems.
 const MAKE_F2FS: &str = "make_f2fs";
 const MAKE_EXT4: &str = "mke2fs";
+const MIUI_RESERVED_BLOCKS: u64 = (128 << 20) / BLOCK;
 
 /// How much of a partition's start is written over with zeros once it is
 /// discarded: well past where any filesystem a phone uses keeps its
@@ -67,9 +68,49 @@ pub fn make(device: &Path, filesystem: &str, extras: &[String], casefold: bool) 
         // takes as just as large.
         args.push((length / BLOCK).to_string());
     }
+    run_make(program, &args)
+}
+
+/// Check the tools and geometry before discarding MIUI userdata.
+pub struct RaphaelIceExt4 {
+    make: tools::Tool,
+    tune: tools::Tool,
+    device: String,
+    args: Vec<String>,
+}
+
+impl RaphaelIceExt4 {
+    pub fn prepare(device: &Path) -> Result<Self> {
+        let args = raphael_ice_ext4_args(device, crate::size_bytes(device)?)?;
+        Ok(Self { make: tools::find(MAKE_EXT4)?, tune: tools::find("tune2fs")?, device: tools::path(device)?, args })
+    }
+
+    pub fn make(self) -> Result<()> {
+        run_tool(&self.make, &self.args)?;
+        run_tool(&self.tune, &["-r".into(), MIUI_RESERVED_BLOCKS.to_string(), self.device])
+    }
+}
+
+/// MIUI reserves 128 MiB inside ext4 and leaves a 16 KiB footer outside it.
+fn raphael_ice_ext4_args(device: &Path, bytes: u64) -> Result<Vec<String>> {
+    const FOOTER: u64 = 16 * 1024;
+    ensure!(bytes % BLOCK == 0 && bytes > FOOTER + MIUI_RESERVED_BLOCKS * BLOCK,
+        "{} cannot hold the MIUI userdata layout", device.display());
+    let (_, mut args) = command(device, "ext4", &[], false, BLOCK)?;
+    args.extend(["-O", "encrypt,quota", "-m", "0"].map(String::from));
+    args.push(tools::path(device)?);
+    args.push(((bytes - FOOTER) / BLOCK).to_string());
+    Ok(args)
+}
+
+fn run_make(program: &str, args: &[String]) -> Result<()> {
     let tool = tools::find(program)?;
-    let ran = tool.run(&args)?;
-    ensure!(ran.status == 0, "{} ended with {}: {}", tool.describe(&args), ran.status, ran.said.trim());
+    run_tool(&tool, args)
+}
+
+fn run_tool(tool: &tools::Tool, args: &[String]) -> Result<()> {
+    let ran = tool.run(args)?;
+    ensure!(ran.status == 0, "{} ended with {}: {}", tool.describe(args), ran.status, ran.said.trim());
     Ok(())
 }
 
@@ -160,6 +201,15 @@ mod tests {
 
     fn extras(list: &[&str]) -> Vec<String> {
         list.iter().map(|e| e.to_string()).collect()
+    }
+
+    #[test]
+    fn miui_ext4_keeps_its_crypto_footer_and_reserved_blocks() {
+        let device = Path::new("/dev/block/by-name/userdata");
+        let args = raphael_ice_ext4_args(device, 503_224_184_832).unwrap();
+        assert_eq!(args, extras(&["-F", "-t", "ext4", "-b", "4096", "-I", "512", "-O", "encrypt,quota",
+            "-m", "0", "/dev/block/by-name/userdata", "122857463"]));
+        assert!(raphael_ice_ext4_args(device, 128 << 20).is_err());
     }
 
     #[test]

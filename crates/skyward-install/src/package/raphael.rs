@@ -40,6 +40,8 @@ pub(crate) struct Dynamic {
     group: String,
     limit: u64,
     partitions: Vec<(String, u64)>,
+    pub(crate) cust_bytes: Option<u64>,
+    pub(crate) install_scratch: Option<u64>,
 }
 
 fn read<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str, limit: u64) -> Result<Vec<u8>> {
@@ -68,7 +70,7 @@ pub(super) fn identify<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<Retrof
     if !op_lists.is_empty() || script.contains("update_dynamic_partitions(") || zip.index_for_name(HELPER).is_some() {
         let [ops] = op_lists.as_slice() else { bail!("expected exactly one Raphael dynamic partition operation list") };
         let (dir, _) = ops.rsplit_once('/').context("unsupported Raphael dynamic package directory")?;
-        ensure!(matches!(dir, "System" | "image"), "unsupported Raphael dynamic package directory {dir}");
+        ensure!(matches!(dir, "System" | "image" | "super"), "unsupported Raphael dynamic package directory {dir}");
         ensure!(script.contains(&format!("update_dynamic_partitions(package_extract_file(\"{ops}\"))")),
             "the updater does not use the recognized Raphael operation list");
         ensure!(format!("{:x}", Sha256::digest(read(zip, HELPER, 4096)?)) == HELPER_DIGEST,
@@ -80,10 +82,29 @@ pub(super) fn identify<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<Retrof
             Ok(dummy.get(start..end).context("truncated LP template")?.to_vec())
         }, 0)?;
         ensure!(raphael::legacy_backing_sizes(&template), "unsupported Raphael dynamic backing template");
-        let plan = dynamic(&read(zip, ops, 64 << 10)?)?;
+        let mut plan = dynamic(&read(zip, ops, 64 << 10)?)?;
         for (name, size) in &plan.partitions {
             let end = transfer(zip, &format!("{dir}/{name}"))?;
             ensure!(end <= *size, "{name} transfer list writes through byte {end}, beyond its {size}-byte logical partition");
+        }
+        if dir == "super" {
+            let cust = "install/firmware-update/cust.img";
+            ensure!(script.contains("package_extract_dir(\"install\", \"/tmp/install\")")
+                && script.contains(&format!("package_extract_file(\"{cust}\", \"/dev/block/bootdevice/by-name/cust\")")),
+                "unrecognized Raphael super ROM scratch or physical CUST write");
+            let entry = zip.by_name(cust)?;
+            ensure!(entry.is_file() && !entry.is_symlink() && entry.size() > 0, "invalid Raphael CUST image");
+            plan.cust_bytes = Some(entry.size());
+            drop(entry);
+            let mut bytes = 0u64;
+            for index in 0..zip.len() {
+                let entry = zip.by_index(index)?;
+                if entry.name()?.starts_with("install/") {
+                    ensure!(!entry.is_symlink() && entry.enclosed_name().is_some(), "unsafe Raphael install staging path");
+                    bytes = bytes.checked_add(entry.size()).context("Raphael install scratch size overflow")?;
+                }
+            }
+            plan.install_scratch = Some(bytes);
         }
         return Ok(RetrofitScript::Dynamic(plan));
     }
@@ -138,7 +159,7 @@ fn dynamic(bytes: &[u8]) -> Result<Dynamic> {
     }
     ensure!(added.contains(&"system") && added.contains(&"vendor") && partitions.len() == added.len(),
         "incomplete Raphael logical partition sizes");
-    Ok(Dynamic { group: group.to_string(), limit, partitions })
+    Ok(Dynamic { group: group.to_string(), limit, partitions, cust_bytes: None, install_scratch: None })
 }
 
 impl Dynamic {
@@ -293,12 +314,16 @@ mod tests {
             }
             super::super::retrofit_script(open())
         };
-        for name in ["Raphael_MIUI14_3.8_by_KameYuki.zip", "Raphael_HyperOS2_R8.7_KameYuki.zip", "Raphael_HyperOS4.0.0.16_V2.5_KameYuki.zip"] {
+        for name in ["Raphael_MIUI14_3.8_by_KameYuki.zip", "Raphael_HyperOS2_R8.7_KameYuki.zip", "Raphael_HyperOS4.0.0.16_V2.5_KameYuki.zip", "Raphael_ColorOS16.0.7.200.PLZ110_dynamic_Test16.zip"] {
             let script = inspect(name).unwrap_or_else(|error| panic!("{name}: {error:#}"));
             script.check_waiting_for_rom(true).unwrap();
             script.check_profile(true, false).unwrap();
             assert!(script.check_profile(false, true).is_err(), "{name}");
             let RetrofitScript::Dynamic(plan) = script else { panic!("not dynamic: {name}") };
+            if name.contains("ColorOS") {
+                assert_eq!(plan.cust_bytes, Some(3_859_906_560));
+                assert!(plan.install_scratch.unwrap() > plan.cust_bytes.unwrap());
+            }
             for capacities in [raphael::LEGACY_CAPACITIES, raphael::EXPANDED_CAPACITIES] {
                 plan.check(fixture(), capacities).unwrap_or_else(|error| panic!("{name} on {capacities:?}: {error:#}"));
                 let prefix = raphael::bootstrap(capacities).unwrap();

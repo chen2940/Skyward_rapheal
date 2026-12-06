@@ -5,6 +5,7 @@ use skyward_programs::loaded;
 use skyward_programs::script::{Socket, SocketKind};
 use skyward_programs::secure::Started;
 use skyward_sys::ueventd;
+#[cfg(feature = "ab")]
 use skyward_vab::Mounted;
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, CString};
@@ -487,6 +488,7 @@ fn command(s: &Service, who: &Credentials, given: &Given, handed: &[(String, Own
 /// the `mounted` partitions, so they keep working once those partitions
 /// are written over, and give the mount points the files are on. The
 /// locked mappings stay for the rest of the recovery's life.
+#[cfg(feature = "ab")]
 pub fn pin(services: &[Service], mounted: &[Mounted]) -> Result<Vec<PathBuf>> {
     let mut files = BTreeSet::new();
     // A program run once has ended, and one between restarts has nothing in

@@ -20,6 +20,7 @@ pub const VERSION: &str = match option_env!("SKYWARD_BUILD_VERSION") {
 const CPU: &str = "/sys/devices/system/cpu";
 const POWER_SUPPLY: &str = "/sys/class/power_supply";
 const SYS_BLOCK: &str = "/sys/class/block";
+pub const RAPHAEL_PREMIUM_MODEL: &str = "Redmi K20 Pro Premium Edition";
 
 /// What the recovery shows about the device. A source that may legitimately
 /// be absent (no battery driver loaded, build properties missing from the
@@ -159,13 +160,14 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
         Some(other) => bail!("androidboot.vbmeta.device_state {other:?}"),
     };
     let system = SystemProps::current(cfg)?;
+    let cpu = cpu(Path::new(CPU))?;
+    let market_name = system.get("ro.product.marketname");
+    let (model, soc) = hardware_names(cfg, cpu.max_khz, market_name.as_deref());
     Ok(DeviceInfo {
-        // The system names the exact edition; the configured model covers a
-        // system whose partitions are not mounted.
-        model: system.get("ro.product.marketname").unwrap_or_else(|| cfg.device.model.clone()),
+        model,
         codename: cfg.device.codename.clone(),
-        soc: cfg.device.soc.clone(),
-        cpu: cpu(Path::new(CPU))?,
+        soc,
+        cpu,
         ram_kib: mem_total(&read("/proc/meminfo")?)?,
         panel: (d.width > 0 && d.height > 0).then_some((d.width, d.height)),
         screen: d.diagonal,
@@ -177,11 +179,35 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
         kernel: kernel_release()?,
         storage: storage()?,
         battery,
-        slot: skyward_vab::current_slot()?,
+        #[cfg(feature = "ab")]
+        slot: if cfg.device.ab { skyward_vab::current_slot()? } else { None },
+        #[cfg(not(feature = "ab"))]
+        slot: None,
         // Only A/B devices track update snapshots for the home page.
+        #[cfg(feature = "ab")]
         snapshot: if cfg.device.ab { skyward_vab::snapshot_state()? } else { SnapshotState::None },
+        #[cfg(not(feature = "ab"))]
+        snapshot: SnapshotState::None,
         boot: Boot { unlocked, verified: skyward_block::boot_param("androidboot.verifiedbootstate")? },
     })
+}
+
+fn hardware_names(cfg: &DeviceConfig, max_khz: Option<u32>, market_name: Option<&str>) -> (String, Option<skyward_config::Names>) {
+    if cfg.device.codename == "raphael" {
+        match max_khz {
+            Some(2_956_800) => return (RAPHAEL_PREMIUM_MODEL.into(), Some(skyward_config::Names {
+                hans: "高通骁龙 855+".into(),
+                hant: "高通驍龍 855+".into(),
+                en: "Qualcomm Snapdragon 855+".into(),
+            })),
+            Some(2_841_600) => {
+                let model = market_name.filter(|name| name.eq_ignore_ascii_case("Mi 9T Pro")).unwrap_or(&cfg.device.model);
+                return (model.into(), cfg.device.soc.clone());
+            }
+            _ => {}
+        }
+    }
+    (market_name.filter(|name| !name.is_empty()).unwrap_or(&cfg.device.model).into(), cfg.device.soc.clone())
 }
 
 /// The property Android keeps its time zone under, by the zone's name in
@@ -247,11 +273,16 @@ impl SystemProps {
         if !skyward_config::ramdisk::in_recovery() {
             return Ok(SystemProps::Running);
         }
-        let read = match skyward_vab::current_slot()? {
+        #[cfg(feature = "ab")]
+        let slot = if cfg.device.ab { skyward_vab::current_slot()? } else { None };
+        #[cfg(not(feature = "ab"))]
+        let slot: Option<Slot> = None;
+        let read = match slot {
+            #[cfg(feature = "ab")]
             Some(slot) => installed_props(slot),
             None if cfg.raphael_retrofit => retrofit_props(),
             None if cfg.device.codename == "raphael" && cfg.standalone_vendor => raphael_standard_props(),
-            None => Ok(HashMap::new()),
+            _ => Ok(HashMap::new()),
         };
         let why = read.as_ref().err().map(|e| format!("{e:#}"));
         if PROPS_UNREAD.lock().expect("nothing panics while it is held").untold(why.as_deref()) {
@@ -270,6 +301,7 @@ impl SystemProps {
 
 /// The order init reads build.prop files in at boot; later files override
 /// earlier ones.
+#[cfg(feature = "ab")]
 const PROP_ORDER: [&str; 8] = ["system", "system_ext", "system_dlkm", "vendor", "vendor_dlkm", "odm_dlkm", "odm", "product"];
 
 /// What init names the properties the bootloader passes.
@@ -281,6 +313,7 @@ const BOOT_PROPS: &str = "ro.boot.";
 /// passes before it reads any of these, and a file may import another named
 /// after them, as Xiaomi's odm imports what each hardware version sets; so
 /// they come first here too, the same in a recovery as in the system.
+#[cfg(feature = "ab")]
 pub fn installed_props(slot: Slot) -> Result<HashMap<String, String>> {
     let base = |m: &skyward_vab::Mounted| -> String {
         m.partition.strip_suffix(slot.suffix()).expect("mounted partitions carry the slot suffix").to_string()
@@ -522,6 +555,22 @@ fn said_online(read: std::io::Result<String>) -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raphael_reports_the_cpu_edition_without_trusting_the_rom_name() {
+        let cfg = DeviceConfig::parse(include_str!("../../../devices/local/raphael.toml")).unwrap();
+        let (model, soc) = hardware_names(&cfg, Some(2_956_800), Some("Redmi K20 Pro"));
+        assert_eq!(model, RAPHAEL_PREMIUM_MODEL);
+        assert_eq!(soc.unwrap().en, "Qualcomm Snapdragon 855+");
+        assert_eq!(hardware_names(&cfg, Some(2_956_800), None).0, RAPHAEL_PREMIUM_MODEL);
+        let (model, soc) = hardware_names(&cfg, Some(2_841_600), Some(RAPHAEL_PREMIUM_MODEL));
+        assert_eq!(model, "Redmi K20 Pro");
+        assert_eq!(soc.unwrap().en, "Qualcomm Snapdragon 855");
+        assert_eq!(hardware_names(&cfg, Some(2_841_600), Some("Mi 9T Pro")).0, "Mi 9T Pro");
+        assert_eq!(hardware_names(&cfg, None, None).0, "Redmi K20 Pro");
+        let other = DeviceConfig::parse("[device]\ncodename = \"other\"\n").unwrap();
+        assert_eq!(hardware_names(&other, Some(2_956_800), Some("Other")).0, "Other");
+    }
 
     #[test]
     fn cpulist_ranges_and_singles() {

@@ -30,6 +30,22 @@ pub struct BackupEntry {
 }
 
 impl BackupEntry {
+    pub(crate) fn restorable_images<'a>(&'a self, state: &State) -> Vec<&'a str> {
+        let Ok(held) = &self.held else { return Vec::new() };
+        let dynamic = state.raphael_retrofit;
+        if !state.only_a_internal_backup || held.device != "raphael" || held.raphael_layout != Some(dynamic) {
+            return Vec::new();
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        held.images.iter().map(String::as_str).filter(|&name| {
+            skyward_backup::raphael_image_target(dynamic, name).is_some_and(|target| {
+                state.backup_images.iter().any(|(available, _, logical)| {
+                    available == name && *logical == (target == skyward_backup::RaphaelImageTarget::Logical)
+                })
+            }) && seen.insert(name)
+        }).collect()
+    }
+
     pub(crate) fn restorable_parts(&self, state: &State) -> [bool; 5] {
         let Ok(held) = &self.held else { return [false; 5] };
         let files = [false, false, held.parts[DATA_PART], held.parts[MEDIA_PART], false];
@@ -53,7 +69,8 @@ fn raw_raphael_restore_groups_follow_the_recorded_layout_and_rom_state() {
     let mut app = App::new(Screen::Restore, 1080, 2340, 3.0);
     app.enable_raphael_backup(false);
     let mut entry = BackupEntry { place: Place::Storage, name: "sample".into(), held: Ok(Held {
-        made: 0, size: 0, parts: [true; 5], device: "raphael".into(), system: None, slot: None, raphael_layout: Some(false),
+        encrypted: false,
+        made: 0, size: 0, parts: [true; 5], images: Vec::new(), device: "raphael".into(), system: None, slot: None, raphael_layout: Some(false),
     }) };
     assert_eq!(entry.restorable_parts(&app.state), [true, true, true, true, false]);
     app.set_system_backup_available(false);
@@ -71,18 +88,35 @@ fn raw_raphael_restore_groups_follow_the_recorded_layout_and_rom_state() {
 /// What a backup holds, and where it was made.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Held {
+    pub encrypted: bool,
     /// When it was made, in Unix seconds.
     pub made: i64,
     /// The bytes its files take.
     pub size: u64,
     /// Which of [`BACKUP_PARTS`] it holds.
     pub parts: [bool; 5],
+    pub images: Vec<String>,
     /// The phone it was made on, by its codename, the system it ran, as
     /// its version reads, and the slot it was made from.
     pub device: String,
     pub system: Option<String>,
     pub slot: Option<Slot>,
     pub raphael_layout: Option<bool>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct BackupPassword(zeroize::Zeroizing<String>);
+
+impl BackupPassword {
+    pub fn as_str(&self) -> &str { &self.0 }
+
+    pub(super) fn input(&mut self) -> &mut String { &mut self.0 }
+}
+
+impl std::fmt::Debug for BackupPassword {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("BackupPassword([redacted])")
+    }
 }
 
 /// Backing up or restoring, as its page shows it.
@@ -134,6 +168,7 @@ pub enum BackupEnd {
 /// Why backing up or restoring did not start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BackupRefusal {
+    UnlockBackup,
     /// Too little room where the backup goes: the bytes it takes, and the
     /// bytes free.
     Room { needed: u64, free: u64 },
@@ -265,7 +300,7 @@ mod tests {
     use crate::app::testing::*;
 
     #[test]
-    fn a_stock_backup_uses_usb_and_verifies_while_data_is_locked() {
+    fn a_stock_backup_uses_usb_and_respects_verification_while_data_is_locked() {
         let (f, i) = (fonts(), info());
         let mut app = opened(Screen::Backup, &f, &i);
         app.enable_stock_backup();
@@ -275,7 +310,7 @@ mod tests {
         assert!(swipe(&mut app, &f, &i, Confirm::Backup).is_empty());
         app.set_usb_drive(Some(UsbDrive::Shown));
         assert_eq!(swipe(&mut app, &f, &i, Confirm::Backup), vec![Effect::Backup {
-            parts: [true, true, false, false, false], place: Place::UsbDrive, compress: false, verify: true,
+            parts: [true, true, false, false, false], place: Place::UsbDrive, compress: false, verify: false,
         }]);
     }
 
@@ -315,9 +350,11 @@ mod tests {
     /// A backup found in `place`, made at `made`, holding `parts`.
     fn found(place: Place, made: i64, parts: [bool; 5]) -> BackupEntry {
         let held = Held {
+            encrypted: false,
             made,
             size: 6_200_000_000,
             parts,
+            images: Vec::new(),
             device: "ishtar".into(),
             system: Some("OS3.0.305.0.WMACNXM".into()),
             slot: Some(Slot::B),
@@ -427,6 +464,9 @@ mod tests {
             assert!(matches!(&swipe(&mut app, &fonts, &info, Confirm::Backup)[..], [Effect::Backup {
                 place: Place::Storage, compress: true, verify: true, ..
             }]));
+            tap(&mut app, &fonts, &info, Action::Toggle(Switch::Verify));
+            assert!(matches!(&swipe(&mut app, &fonts, &info, Confirm::Backup)[..], [Effect::Backup { verify: false, .. }]));
+            tap(&mut app, &fonts, &info, Action::Toggle(Switch::Verify));
         }
         assert!(app.state.compress);
         assert_eq!(app.state.backup_to, Place::Storage);
@@ -434,6 +474,92 @@ mod tests {
         app.select_old_userdata_backup();
         assert_eq!(app.state.backup_to, Place::UsbDrive);
         assert!(!app.state.only_a_internal_backup);
+    }
+
+    #[test]
+    fn password_protecting_a_backup_requires_matching_entries() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = opened(Screen::Backup, &fonts, &info);
+        app.enable_raphael_backup(false);
+        app.data_waiting(None);
+        tap(&mut app, &fonts, &info, Action::ToggleBackupEncryption);
+        assert!(swipe(&mut app, &fonts, &info, Confirm::Backup).is_empty());
+        assert_eq!(app.screen(), Screen::BackupPassword);
+        for password in ["good password", "does not match", "good password"] {
+            app.state.backup_password.input().push_str(password);
+            assert!(tap(&mut app, &fonts, &info, Action::Type(Cap::Enter)).is_empty());
+        }
+        app.state.backup_password.input().push_str("good password");
+        let effects = tap(&mut app, &fonts, &info, Action::Type(Cap::Enter));
+        assert!(matches!(&effects[..], [Effect::BackupProtected { password, .. }] if password.as_str() == "good password"));
+        assert!(!format!("{effects:?}").contains("good password"));
+        assert!(app.state.backup_password_first.is_none() && app.state.backup_password.as_str().is_empty());
+        assert_eq!(app.screen(), Screen::Backup);
+    }
+
+    #[test]
+    fn restoring_a_protected_backup_prompts_for_a_password_and_can_cancel() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = opened(Screen::Restore, &fonts, &info);
+        let mut entry = found(Place::Storage, 1_792_348_260, [true, false, false, false, false]);
+        entry.held.as_mut().unwrap().encrypted = true;
+        app.set_backups(vec![entry]);
+        tap(&mut app, &fonts, &info, Action::OpenBackup(0));
+        assert!(swipe(&mut app, &fonts, &info, Confirm::Restore).is_empty());
+        assert_eq!(app.screen(), Screen::RestorePassword);
+        app.state.backup_password.input().push_str("cancelled");
+        assert!(app.back(0).is_empty());
+        assert!(app.state.backup_password.as_str().is_empty());
+        assert!(swipe(&mut app, &fonts, &info, Confirm::Restore).is_empty());
+        app.state.backup_password.input().push_str("good password");
+        assert!(matches!(&tap(&mut app, &fonts, &info, Action::Type(Cap::Enter))[..],
+            [Effect::RestoreProtected { password, .. }] if password.as_str() == "good password"));
+        assert_eq!(app.screen(), Screen::RestoreBackup);
+    }
+
+    #[test]
+    fn custom_images_are_opt_in_and_restore_with_the_backup_password() {
+        let (fonts, mut info) = (fonts(), info());
+        info.codename = "raphael".into();
+        let mut app = opened(Screen::Restore, &fonts, &info);
+        app.enable_raphael_backup(true);
+        app.state.backup_images = vec![("system".into(), 4096, true), ("persist".into(), 4096, false), ("vendor".into(), 4096, true)];
+        let mut entry = found(Place::UsbDrive, 1_792_348_260, [false; 5]);
+        let held = entry.held.as_mut().unwrap();
+        held.device = "raphael".into();
+        held.raphael_layout = Some(true);
+        held.slot = None;
+        held.encrypted = true;
+        held.images = vec!["system".into(), "persist".into(), "vendor".into()];
+        assert_eq!(entry.restorable_images(&app.state), ["system"]);
+        app.set_backups(vec![entry]);
+        tap(&mut app, &fonts, &info, Action::OpenBackup(0));
+        assert!(app.state.restore_images.is_empty());
+        assert!(swipe(&mut app, &fonts, &info, Confirm::Restore).is_empty());
+        assert_eq!(app.screen(), Screen::RestoreBackup);
+        tap(&mut app, &fonts, &info, Action::RestoreImage(0));
+        assert!(swipe(&mut app, &fonts, &info, Confirm::Restore).is_empty());
+        assert_eq!(app.screen(), Screen::RestorePassword);
+        app.state.backup_password.input().push_str("good password");
+        assert!(matches!(&tap(&mut app, &fonts, &info, Action::Type(Cap::Enter))[..],
+            [Effect::RestoreWithImages { parts, images, password: Some(password), .. }]
+            if *parts == [false; 5] && images == &["system"] && password.as_str() == "good password"));
+    }
+
+    #[test]
+    fn raphael_can_back_up_only_the_checked_partition_images() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = opened(Screen::Backup, &fonts, &info);
+        app.enable_raphael_backup(true);
+        app.data_waiting(None);
+        app.state.backup = [false; 5];
+        app.state.backup_images = vec![("boot".into(), 64 << 20, false), ("odm".into(), 32 << 20, true)];
+        app.act(Action::BackupImage(1), 0);
+        assert!(matches!(&swipe(&mut app, &fonts, &info, Confirm::Backup)[..], [Effect::BackupWithImages {
+            parts, images, ..
+        }] if *parts == [false; 5] && images == &["odm"]));
+        app.act(Action::BackupImage(1), 0);
+        assert!(swipe(&mut app, &fonts, &info, Confirm::Backup).is_empty());
     }
 
     #[test]

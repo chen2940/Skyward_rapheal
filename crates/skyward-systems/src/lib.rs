@@ -6,15 +6,45 @@
 
 use std::collections::HashMap;
 
+#[cfg(feature = "runtime")]
 pub mod boot;
+#[cfg(feature = "runtime")]
 pub mod install;
+#[cfg(feature = "runtime")]
 pub mod package;
+#[cfg(feature = "runtime")]
 pub mod state;
+#[cfg(feature = "runtime")]
 pub mod store;
+#[cfg(feature = "runtime")]
 pub mod switch;
 
-pub use state::{State, Who};
-pub use switch::Held;
+#[cfg(feature = "runtime")]
+pub use state::State;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "runtime", derive(serde::Serialize, serde::Deserialize), serde(rename_all = "lowercase"))]
+pub enum Who {
+    /// The system in the phone's own partitions.
+    Installed,
+    /// The system in the data partition's area.
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// What the state says.
+    Recorded,
+    /// The other system's boot set by the state, and something another
+    /// hand wrote since in fact: the installed system's saved boot set is
+    /// not written over that unasked.
+    Rewritten,
+    /// The installed system's boot set by the state, and in fact an
+    /// init_boot image that starts a system from the data partition: the
+    /// state that said so is gone, and the installed system's saved boot
+    /// set with it where the data partition was erased as well.
+    Unrecorded,
+}
 
 /// What the pages show of the systems.
 #[derive(Debug, Clone, PartialEq, Eq)]

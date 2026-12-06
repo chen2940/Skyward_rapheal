@@ -73,7 +73,24 @@ for node in binder hwbinder vndbinder; do
     ln -s "$base/binder/$node" "/dev/$node"
 done
 
-if [ "$runtime" = ramdisk ]; then
+if [ "$runtime" = standalone ]; then
+    bundle=/skyward/raphael-radio
+    test -x "$bundle/bin/qrtr-ns"
+    mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /vendor
+    ln -s "$bundle/bin" "$bundle/lib64" "$bundle/etc" /vendor/
+    (umask 022; mkdir -p /vendor/firmware_mnt /vendor/rfs/msm/mpss/readonly/vendor)
+    mount --bind /firmware /vendor/firmware_mnt
+    ln -s /etc/firmware /vendor/firmware
+    ln -s /vendor/firmware_mnt /vendor/rfs/msm/mpss/readonly/firmware
+    ln -s /vendor/firmware /vendor/rfs/msm/mpss/readonly/vendor/firmware
+    ln -s /mnt/vendor/persist/hlos_rfs/shared /vendor/rfs/msm/mpss/hlos
+    ln -s /mnt/vendor/persist/rfs/shared /vendor/rfs/msm/mpss/shared
+    ln -s /mnt/vendor/persist/rfs/msm/mpss /vendor/rfs/msm/mpss/readwrite
+    ln -s /data/vendor/tombstones/rfs/modem /vendor/rfs/msm/mpss/ramdumps
+    echo 'Raphael WLAN runtime: standalone recovery (no installed vendor)'
+fi
+
+if [ "$runtime" = ramdisk ] || [ "$runtime" = standalone ]; then
     system=/system
     linker=/system/bin/linker64
     system_lib=/system/lib64

@@ -103,14 +103,7 @@ pub struct Switching {
     pub saved: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Who {
-    /// The system in the phone's own partitions.
-    Installed,
-    /// The system in the data partition's area.
-    Other,
-}
+pub use crate::Who;
 
 impl Who {
     /// How a request in misc names it: the installed system by a word, the

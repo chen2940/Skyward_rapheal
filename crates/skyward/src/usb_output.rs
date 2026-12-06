@@ -42,6 +42,23 @@ fn check_dirs(mount: &Path, into: &Path, volume: Option<u64>, allow_missing: boo
     Ok(())
 }
 
+pub(crate) fn ensure_storage_dirs(root: &Path, into: &Path, create: impl Fn(&Path) -> Result<()>) -> Result<()> {
+    direct_dirs_on_volume(root, into, true)?;
+    let relative = into.strip_prefix(root)?;
+    let mut path = root.to_path_buf();
+    for component in relative.components() {
+        path.push(component);
+        if let Err(error) = fs::symlink_metadata(&path) {
+            if error.kind() != ErrorKind::NotFound {
+                return Err(error).with_context(|| format!("look at {}", path.display()));
+            }
+            create(&path)?;
+        }
+        direct_dirs_on_volume(root, &path, false)?;
+    }
+    Ok(())
+}
+
 /// Run the write and put the drive back into its usual read-only state.
 #[cfg(target_os = "android")]
 pub fn writable<T>(mount: &Path, write: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -57,6 +74,43 @@ pub fn writable<T>(mount: &Path, write: impl FnOnce() -> Result<T>) -> Result<T>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shared_output_folders_are_created_once_and_existing_contents_are_kept() -> Result<()> {
+        let storage = tempfile::tempdir()?;
+        let root = storage.path();
+        let paths = ["Skyward/logs", "Skyward/backups", "Skyward/wallpaper", "DCIM/Screenshots"];
+        for relative in paths {
+            ensure_storage_dirs(root, &root.join(relative), |path| Ok(fs::create_dir(path)?))?;
+        }
+        let log = root.join("Skyward/logs/old.log");
+        fs::write(&log, b"keep")?;
+        for relative in paths {
+            ensure_storage_dirs(root, &root.join(relative), |_| panic!("directory already exists"))?;
+        }
+        assert_eq!(fs::read(log)?, b"keep");
+        Ok(())
+    }
+
+    #[test]
+    fn shared_output_folders_do_not_follow_links_or_replace_files() -> Result<()> {
+        let storage = tempfile::tempdir()?;
+        let outside = tempfile::tempdir()?;
+        let root = storage.path();
+        let skyward = root.join("Skyward");
+        std::os::unix::fs::symlink(outside.path(), &skyward)?;
+        let create = |path: &Path| Ok(fs::create_dir(path)?);
+        assert!(ensure_storage_dirs(root, &skyward.join("logs"), create).is_err());
+        assert!(!outside.path().join("logs").exists());
+        fs::remove_file(&skyward)?;
+        fs::create_dir(&skyward)?;
+        let blocked = skyward.join("logs");
+        fs::write(&blocked, b"user file")?;
+        assert!(ensure_storage_dirs(root, &blocked, create).is_err());
+        assert_eq!(fs::read(blocked)?, b"user file");
+        ensure_storage_dirs(root, &skyward.join("wallpaper"), create)?;
+        Ok(())
+    }
 
     #[test]
     fn usb_output_rejects_paths_that_leave_the_mount() {

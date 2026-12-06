@@ -56,7 +56,7 @@ pub fn legacy_backing_sizes(md: &Metadata) -> bool {
 
 pub fn expand_legacy_backing_sizes(md: &Metadata, capacities: [u64; 2]) -> Result<Option<Metadata>> {
     ensure!(capacities == EXPANDED_CAPACITIES, "unsupported Raphael expansion for a legacy dynamic OTA");
-    validate_extents(md, capacities)?;
+    validate_extents(md, &capacities)?;
     if md.block_devices.iter().map(|device| device.size).eq(capacities) {
         return Ok(None);
     }
@@ -65,11 +65,26 @@ pub fn expand_legacy_backing_sizes(md: &Metadata, capacities: [u64; 2]) -> Resul
     for (device, capacity) in expanded.block_devices.iter_mut().zip(capacities) {
         device.size = capacity;
     }
-    validate_extents(&expanded, capacities)?;
+    validate_extents(&expanded, &capacities)?;
     Ok(Some(expanded))
 }
 
 pub fn validate(md: &Metadata, capacities: [u64; 2]) -> Result<()> {
+    validate_installed(md, &capacities)
+}
+
+pub fn installed_backing_names(md: &Metadata) -> Result<&'static [&'static str]> {
+    let names: &[&str] = match md.block_devices.len() {
+        2 => &["system", "vendor"],
+        3 => &["system", "vendor", "cust"],
+        _ => anyhow::bail!("Raphael retrofit requires system, vendor, and optionally cust"),
+    };
+    ensure!(md.header_flags == 0 && md.block_devices.iter().map(|device| device.partition_name.as_str()).eq(names.iter().copied()),
+        "unexpected Raphael retrofit backing devices or LP flags");
+    Ok(names)
+}
+
+pub fn validate_installed(md: &Metadata, capacities: &[u64]) -> Result<()> {
     validate_extents(md, capacities)?;
     for name in ["system", "vendor"] {
         ensure!(md.partition(name).is_some_and(|part| !part.extents.is_empty()), "missing logical {name}");
@@ -92,17 +107,14 @@ pub fn expanded_legacy_ota_changes(primary: &Metadata, secondary: &Metadata, cap
     ])
 }
 
-fn validate_extents(md: &Metadata, capacities: [u64; 2]) -> Result<()> {
-    let [system, vendor] = md.block_devices.as_slice() else {
-        anyhow::bail!("Raphael retrofit requires exactly two LP backing devices");
-    };
-    ensure!(system.partition_name == "system" && vendor.partition_name == "vendor" && md.header_flags == 0,
-        "unexpected Raphael retrofit backing devices or LP flags");
-    for (device, capacity) in md.block_devices.iter().zip(capacities) {
+fn validate_extents(md: &Metadata, capacities: &[u64]) -> Result<()> {
+    let names = installed_backing_names(md)?;
+    ensure!(names.len() == capacities.len(), "Raphael LP backing count does not match the physical devices");
+    for (device, &capacity) in md.block_devices.iter().zip(capacities) {
         // This community table can describe less space than the corresponding GPT entries.
         ensure!(device.size <= capacity, "LP backing device {} exceeds its GPT capacity", device.partition_name);
     }
-    let mut ranges = [Vec::new(), Vec::new()];
+    let mut ranges = vec![Vec::new(); capacities.len()];
     let mut names = std::collections::BTreeSet::new();
     for part in &md.partitions {
         ensure!(names.insert(&part.name) && part.attributes & !ATTR_READONLY == 0,
@@ -129,6 +141,44 @@ fn validate_extents(md: &Metadata, capacities: [u64; 2]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::Partition;
+
+    #[test]
+    fn installed_three_device_table_checks_cust_without_opening_the_write_path() -> Result<()> {
+        let mut metadata = empty_layout(LEGACY_CAPACITIES)?;
+        let [system, vendor] = LEGACY_CAPACITIES;
+        let capacities = [system, vendor, 1024 * MIB];
+        metadata.block_devices.push(BlockDevice {
+            partition_name: "cust".into(), first_logical_sector: 2048, alignment: MIB as u32,
+            alignment_offset: 0, size: capacities[2],
+        });
+        metadata.partitions = ["system", "vendor", "product", "odm", "system_ext"].into_iter().enumerate().map(|(index, name)| {
+            Partition { name: name.into(), attributes: ATTR_READONLY, group: 0, extents: vec![
+                Extent::Linear { sectors: 2048, device: index % 2, sector: (1 + index as u64) * 2048 },
+            ] }
+        }).collect();
+
+        assert_eq!(installed_backing_names(&metadata)?, ["system", "vendor", "cust"]);
+        validate_installed(&metadata, &capacities)?;
+        assert!(validate(&metadata, LEGACY_CAPACITIES).is_err());
+        assert!(expand_legacy_backing_sizes(&metadata, EXPANDED_CAPACITIES).is_err());
+        assert!(validate_installed(&metadata, &[system, vendor]).is_err());
+        assert!(validate_installed(&metadata, &[system, vendor, capacities[2] - 512]).is_err());
+
+        metadata.partitions[2].extents.push(Extent::Linear { sectors: 2048, device: 2, sector: 2048 });
+        validate_installed(&metadata, &capacities)?;
+        let mut invalid = metadata.clone();
+        invalid.block_devices[2].partition_name = "userdata".into();
+        assert!(validate_installed(&invalid, &capacities).is_err());
+        invalid = metadata.clone();
+        invalid.block_devices.swap(0, 1);
+        assert!(validate_installed(&invalid, &capacities).is_err());
+        invalid = metadata.clone();
+        invalid.partitions[3].extents.push(Extent::Linear { sectors: 2048, device: 2, sector: 2048 });
+        assert!(validate_installed(&invalid, &capacities).is_err());
+        metadata.partitions[2].extents[1] = Extent::Linear { sectors: 8, device: 2, sector: capacities[2] / 512 - 1 };
+        assert!(validate_installed(&metadata, &capacities).is_err());
+        Ok(())
+    }
 
     #[test]
     fn bootstrap_has_two_complete_slots_on_both_layouts() {

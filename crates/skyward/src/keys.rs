@@ -5,12 +5,19 @@
 //! otherwise after an update is followed as it is.
 
 use anyhow::{Context, Result};
+#[cfg(feature = "ab")]
 use skyward_config::Service;
+#[cfg(feature = "ab")]
 use skyward_programs::naming::{self, Does};
+#[cfg(feature = "ab")]
 use skyward_programs::phone::{self, Partition, Phone, PARTITIONS};
+#[cfg(feature = "ab")]
 use skyward_programs::secure::{self, Driver, Step};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "ab")]
+use std::path::PathBuf;
+#[cfg(feature = "ab")]
 use std::time::Duration;
 
 use skyward_crypto::keymaster::DEVICE as LEGACY_KEYMASTER;
@@ -97,6 +104,7 @@ fn report_qsee_environment() {
 
 /// What the partitions of an installed system say that the recovery acts
 /// on.
+#[cfg(feature = "ab")]
 pub struct Found {
     /// Every service of the newer kind the phone describes: what its own
     /// service directory takes from the programs that register them, and
@@ -117,6 +125,7 @@ pub struct Found {
 /// `libraries` is where the libraries the phone's partitions were built
 /// against are opened, on a phone that carries them as a bundle of their
 /// own: each of its programs is given the folder among its own.
+#[cfg(feature = "ab")]
 pub fn found(slot: skyward_vab::Slot, libraries: Option<&Path>) -> Result<Found> {
     let mut phone = read(slot, libraries)?;
     let unnamed = naming::steps(&phone)?;
@@ -132,6 +141,7 @@ pub fn found(slot: skyward_vab::Slot, libraries: Option<&Path>) -> Result<Found>
 /// bootloader's, with those the recovery has set beside them as the
 /// phone's init sets them, and the installed build's. `libraries` is as
 /// [`found`] takes it.
+#[cfg(feature = "ab")]
 fn read(slot: skyward_vab::Slot, libraries: Option<&Path>) -> Result<Phone> {
     let properties = skyward_info::installed_props(slot)?;
     let mounted = skyward_vab::mounted_partitions(slot)?;
@@ -149,6 +159,7 @@ fn read(slot: skyward_vab::Slot, libraries: Option<&Path>) -> Result<Phone> {
 /// value as the properties stand by then, the programs having set theirs.
 /// Init goes on however a program ends, and a property whose value names
 /// one nobody has set stays unset, as init leaves it.
+#[cfg(feature = "ab")]
 fn name(does: &[Does]) -> Result<()> {
     for one in does {
         match one {
@@ -169,11 +180,13 @@ fn name(does: &[Does]) -> Result<()> {
 }
 
 /// The programs among `steps`, as the recovery keeps them running.
+#[cfg(feature = "ab")]
 pub fn programs(steps: &[Step]) -> Vec<Service> {
     secure::programs(steps).into_iter().map(|started| started.service.clone()).collect()
 }
 
 /// Whether the recovery serves the secure element service among `steps`.
+#[cfg(feature = "ab")]
 pub fn serves_elements(steps: &[Step]) -> bool {
     steps.contains(&Step::ServeElements)
 }
@@ -181,12 +194,14 @@ pub fn serves_elements(steps: &[Step]) -> bool {
 /// How long a driver may take to have its node made once its module is
 /// loaded: it makes its device as it takes its chip up, and ueventd makes
 /// the node once the kernel has told it of the device.
+#[cfg(feature = "ab")]
 const NODE_MADE: Duration = Duration::from_secs(5);
 
 /// Load the module of `driver` from the first of the `modules` folders
 /// that has it, wait for the node it makes, and give the node the owner
 /// and permissions the phone's own rules give it, which the secure
 /// element's service opens it by.
+#[cfg(feature = "ab")]
 fn drive(driver: &Driver, modules: &[PathBuf]) -> Result<()> {
     for path in skyward_modules::load(modules, &[driver.module.to_string()])? {
         skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
@@ -203,6 +218,7 @@ fn drive(driver: &Driver, modules: &[PathBuf]) -> Result<()> {
 /// own services have registered and before the weaver that reaches its
 /// secure element through it starts. Each program names every folder its
 /// libraries are looked for in.
+#[cfg(feature = "ab")]
 pub fn start(steps: &[Step], modules: &[PathBuf]) -> Result<()> {
     for step in steps {
         match step {
@@ -218,6 +234,7 @@ pub fn start(steps: &[Step], modules: &[PathBuf]) -> Result<()> {
 }
 
 /// What `steps` are, a line each, as the `keys` command prints them.
+#[cfg(feature = "ab")]
 pub fn describe(steps: &[Step]) -> Vec<String> {
     let mut lines = Vec::new();
     for step in steps {

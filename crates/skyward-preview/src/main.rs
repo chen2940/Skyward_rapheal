@@ -355,7 +355,7 @@ fn main() -> Result<()> {
 
     // The pages the remaining features open, each with what it would show.
     let made = |place, made, size, parts, system: &str| {
-        let held = Held { made, size, parts, device: cfg.device.codename.clone(), system: Some(system.into()), slot: Some(Slot::B), raphael_layout: None };
+        let held = Held { made, size, parts, images: Vec::new(), device: cfg.device.codename.clone(), system: Some(system.into()), slot: Some(Slot::B), raphael_layout: None, encrypted: false };
         BackupEntry { place, name: fmt::stamp(made, State::default().zone()), held: Ok(held) }
     };
     let backups = vec![

@@ -3,6 +3,7 @@
 //! takes, with a digest of what it holds to check it by.
 
 use anyhow::{ensure, Context, Result};
+use crate::protection::BackupKey;
 use lz4_flex::frame::{BlockSize, FrameDecoder, FrameEncoder, FrameInfo};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -94,9 +95,39 @@ impl Write for Files {
     }
 }
 
-enum Sink {
+enum Output {
     Plain(Files),
-    Lz4(FrameEncoder<Files>),
+    Encrypted(age::stream::StreamWriter<Files>),
+}
+
+impl Output {
+    fn finish(self) -> io::Result<Files> {
+        match self {
+            Self::Plain(files) => Ok(files),
+            Self::Encrypted(writer) => writer.finish(),
+        }
+    }
+}
+
+impl Write for Output {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(files) => files.write(data),
+            Self::Encrypted(writer) => writer.write(data),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(files) => files.flush(),
+            Self::Encrypted(writer) => writer.flush(),
+        }
+    }
+}
+
+enum Sink {
+    Plain(Output),
+    Lz4(FrameEncoder<Output>),
 }
 
 /// A part being written to its files.
@@ -114,16 +145,31 @@ impl Writer {
     }
 
     fn cut_at(folder: &Path, name: &str, compress: bool, ownership: Ownership, limit: u64) -> Writer {
+        Self::create_with(folder, name, compress, ownership, None, limit).expect("a plain writer needs no header")
+    }
+
+    pub fn create_with(folder: &Path, name: &str, compress: bool, ownership: Ownership, key: Option<&BackupKey>, limit: u64) -> Result<Self> {
         let files =
             Files { folder: folder.to_path_buf(), name: name.into(), ownership, limit, open: None, in_open: 0, names: Vec::new(), written: 0 };
+        let output = match key {
+            Some(key) => {
+                let recipient = key.to_public();
+                let encryptor = age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))?;
+                let mut writer = encryptor.wrap_output(files).context("write encrypted backup header")?;
+                writer.write_all(name.as_bytes())?;
+                writer.write_all(&[0])?;
+                Output::Encrypted(writer)
+            }
+            None => Output::Plain(files),
+        };
         let sink = match compress {
             true => {
                 let info = FrameInfo::new().block_size(BlockSize::Max4MB).content_checksum(true);
-                Sink::Lz4(FrameEncoder::with_frame_info(info, files))
+                Sink::Lz4(FrameEncoder::with_frame_info(info, output))
             }
-            false => Sink::Plain(files),
+            false => Sink::Plain(output),
         };
-        Writer { sink, digest: Sha256::new(), size: 0 }
+        Ok(Writer { sink, digest: Sha256::new(), size: 0 })
     }
 
     /// Write the rest to the storage, and give what the part's files keep.
@@ -132,7 +178,7 @@ impl Writer {
             Sink::Plain(files) => (files, false),
             Sink::Lz4(encoder) => (encoder.finish().context("finish compressing")?, true),
         };
-        let (files, stored) = files.finish().context("write the backup's files")?;
+        let (files, stored) = files.finish().context("finish encrypting the backup")?.finish().context("write the backup's files")?;
         Ok(Stored { files, size: self.size, stored, compressed, sha256: hex::encode(self.digest.finalize()) })
     }
 }
@@ -185,23 +231,55 @@ impl Read for Joined {
 /// A part read back from its files, what it holds counted and digested as
 /// it goes.
 pub struct Reader {
-    source: Box<dyn Read + Send>,
+    source: Source,
+    encrypted: bool,
     digest: Sha256,
     size: u64,
 }
 
+enum Source {
+    Plain(Box<dyn Read + Send>),
+    Lz4(FrameDecoder<Box<dyn Read + Send>>),
+}
+
 impl Reader {
     pub fn open(folder: &Path, stored: &Stored) -> Reader {
+        Self::open_with(folder, stored, None).expect("a plain reader needs no header")
+    }
+
+    pub fn open_with(folder: &Path, stored: &Stored, key: Option<&BackupKey>) -> Result<Self> {
+        if key.is_some() {
+            let mut bytes = 0u64;
+            for name in &stored.files {
+                check_source_file(folder, name)?;
+                bytes = bytes.checked_add(fs::metadata(folder.join(name))?.len()).context("encrypted backup size overflow")?;
+            }
+            ensure!(bytes == stored.stored, "encrypted backup files have the wrong size");
+        }
         let joined = Joined { folder: folder.to_path_buf(), names: stored.files.clone(), next: 0, open: None };
-        let source: Box<dyn Read + Send> = match stored.compressed {
-            true => Box::new(FrameDecoder::new(joined)),
-            false => Box::new(joined),
+        let input: Box<dyn Read + Send> = match key {
+            Some(key) => {
+                let prefix = stored.files.first().and_then(|name| name.strip_suffix(".000")).context("missing encrypted backup part name")?;
+                let mut reader = age::Decryptor::new(joined)?.decrypt(std::iter::once(key as &dyn age::Identity))?;
+                let mut binding = vec![0; prefix.len() + 1];
+                reader.read_exact(&mut binding)?;
+                ensure!(binding.ends_with(&[0]) && &binding[..prefix.len()] == prefix.as_bytes(), "encrypted backup part name does not match");
+                Box::new(reader)
+            }
+            None => Box::new(joined),
         };
-        Reader { source, digest: Sha256::new(), size: 0 }
+        let source = if stored.compressed { Source::Lz4(FrameDecoder::new(input)) } else { Source::Plain(input) };
+        Ok(Reader { source, encrypted: key.is_some(), digest: Sha256::new(), size: 0 })
     }
 
     /// Once all of it is read: whether it is what was stored.
-    pub fn check(self, stored: &Stored) -> Result<()> {
+    pub fn check(mut self, stored: &Stored) -> Result<()> {
+        if self.encrypted {
+            ensure!(self.read(&mut [0])? == 0, "the backup holds more than was stored");
+            if let Source::Lz4(decoder) = &mut self.source {
+                ensure!(decoder.get_mut().read(&mut [0])? == 0, "encrypted backup has extra data");
+            }
+        }
         ensure!(self.size == stored.size, "the backup holds {} bytes where {} were stored", self.size, stored.size);
         let digest = hex::encode(self.digest.finalize());
         ensure!(digest == stored.sha256, "the backup does not hold what was stored: its digest is {digest}, {} was stored", stored.sha256);
@@ -211,7 +289,10 @@ impl Reader {
 
 impl Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let n = self.source.read(buf)?;
+        let n = match &mut self.source {
+            Source::Plain(input) => input.read(buf)?,
+            Source::Lz4(decoder) => decoder.read(buf)?,
+        };
         self.digest.update(&buf[..n]);
         self.size += n as u64;
         Ok(n)

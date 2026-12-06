@@ -22,6 +22,27 @@ pub enum Place {
     UsbDrive,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileLocation {
+    Storage,
+    Usb,
+    Root,
+}
+
+impl FileLocation {
+    pub fn root(self) -> &'static str {
+        match self { Self::Storage => "/sdcard", Self::Usb => USB_DRIVE, Self::Root => "/" }
+    }
+
+    pub fn depth(self) -> usize {
+        std::path::Path::new(self.root()).components().filter(|part| matches!(part, std::path::Component::Normal(_))).count()
+    }
+
+    pub fn available(self, state: &State) -> bool {
+        match self { Self::Storage => state.place_open(Place::Storage), Self::Usb => state.place_open(Place::UsbDrive), Self::Root => true }
+    }
+}
+
 /// The USB drive plugged in, as the runtime found it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UsbDrive {
@@ -204,6 +225,20 @@ pub(super) fn file_name(path: &str) -> Option<String> {
 }
 
 impl App {
+    pub(super) fn browse_files(&mut self, location: FileLocation) -> Vec<Effect> {
+        if self.screen() != Screen::FilePlaces {
+            return Vec::new();
+        }
+        if location == FileLocation::Storage && !location.available(&self.state) {
+            self.open(Screen::Decrypt);
+            return self.arrive_at(Screen::Decrypt);
+        }
+        self.state.file_location = location;
+        self.state.files = Folder::new(location.root());
+        self.open(Screen::Files);
+        self.arrive_at(Screen::Files)
+    }
+
     /// Open what can be done with entry `i` of the folder shown, held long
     /// enough to, with a tap of the motor.
     pub(super) fn held_entry(&mut self, i: usize) -> Vec<Effect> {
@@ -307,6 +342,30 @@ impl App {
         }
         self.state.usb_drive = drive;
         self.state.drive = Folder::new("");
+        if self.state.clip.as_ref().is_some_and(|clip| std::path::Path::new(&clip.path).starts_with(USB_DRIVE)) {
+            self.state.clip = None;
+        }
+        if self.state.file_location == FileLocation::Usb {
+            self.state.files = Folder::new(USB_DRIVE);
+            if let Some(index) = self.stack.iter().rposition(|&(screen, ..)| screen == Screen::Files) {
+                let was = self.screen();
+                let mut at = 0;
+                self.stack.retain(|&(screen, ..)| {
+                    let keep = at <= index || !matches!(screen, Screen::FileInfo | Screen::Rename | Screen::Permissions | Screen::Editor);
+                    at += 1;
+                    keep
+                });
+                if self.screen() != was {
+                    self.settle_page();
+                }
+            }
+            if self.screen() == Screen::Files {
+                self.top_mut().1 = 0.0;
+                self.settle_page();
+                self.refresh();
+                return self.arrive_at(Screen::Files);
+            }
+        }
         self.refresh();
         let gone = !self.state.place_open(Place::UsbDrive) && self.state.restore.as_ref().is_some_and(|(e, _)| e.place == Place::UsbDrive);
         match self.screen() {
@@ -384,8 +443,9 @@ mod tests {
     #[test]
     fn the_file_manager_walks_folders_and_back_up_to_the_root() {
         let (f, i) = (fonts(), info());
-        let mut app = App::new(Screen::Advanced, W, H, PPD);
-        assert_eq!(tap(&mut app, &f, &i, Action::Open(Screen::Files)), vec![Effect::ReadDir("/".into())]);
+        let mut app = App::new(Screen::Tools, W, H, PPD);
+        assert!(tap(&mut app, &f, &i, Action::Open(Screen::FilePlaces)).is_empty());
+        assert_eq!(tap(&mut app, &f, &i, Action::BrowseFiles(FileLocation::Root)), vec![Effect::ReadDir("/".into())]);
         let link = FileKind::Link { target: "/storage/self/primary".into(), folder: true };
         app.set_files("/".into(), Ok(vec![entry("sdcard", link), entry("vendor", folder(12)), entry("init.rc", FileKind::File)]), LISTED);
         assert_eq!(tap(&mut app, &f, &i, Action::OpenEntry(1)), vec![Effect::ReadDir("/vendor".into())]);
@@ -402,7 +462,32 @@ mod tests {
         app.key(Key::Back, 0);
         assert_eq!(app.state.file, None);
         assert!(app.key(Key::Back, 0).is_empty(), "at the root, back leaves");
-        assert_eq!(app.screen(), Screen::Advanced);
+        assert_eq!(app.screen(), Screen::FilePlaces);
+    }
+
+    #[test]
+    fn internal_storage_locks_and_usb_waits_without_reading_the_underlying_directory() {
+        let (fonts, device) = (fonts(), info());
+        let mut app = App::new(Screen::FilePlaces, W, H, PPD);
+        assert_eq!(tap(&mut app, &fonts, &device, Action::BrowseFiles(FileLocation::Storage)), vec![Effect::OpenData]);
+        assert_eq!(app.screen(), Screen::Decrypt);
+        app.data_waiting(None);
+        assert_eq!(app.act(Action::Skip, 1000), vec![Effect::ReadDir("/sdcard".into())]);
+        app.set_files("/sdcard/DCIM".into(), Ok(Vec::new()), LISTED);
+        assert_eq!(app.act(Action::OpenAncestor(0), 2000), vec![Effect::ReadDir("/sdcard".into())]);
+        app.set_files("/sdcard".into(), Ok(Vec::new()), LISTED);
+        assert!(app.key(Key::Back, 2000).is_empty());
+        assert_eq!(app.screen(), Screen::FilePlaces);
+
+        assert!(tap(&mut app, &fonts, &device, Action::BrowseFiles(FileLocation::Usb)).is_empty());
+        assert_eq!(app.screen(), Screen::Files);
+        assert_eq!(app.set_usb_drive(Some(UsbDrive::Shown)), vec![Effect::ReadDir(USB_DRIVE.into())]);
+        app.set_files(format!("{USB_DRIVE}/ROMs"), Ok(vec![entry("rom.zip", FileKind::File)]), LISTED);
+        assert!(app.set_usb_drive(None).is_empty());
+        assert_eq!(app.state.files.path, USB_DRIVE);
+        assert!(app.frame(&fonts, &device).rows.is_none());
+        assert!(app.key(Key::Back, 3000).is_empty());
+        assert_eq!(app.screen(), Screen::FilePlaces);
     }
 
     #[test]
@@ -673,8 +758,8 @@ mod tests {
     #[test]
     fn a_folder_gone_back_up_to_shows_where_it_was_left() {
         let (f, i) = (fonts(), info());
-        let mut app = App::new(Screen::Advanced, W, H, PPD);
-        tap(&mut app, &f, &i, Action::Open(Screen::Files));
+        let mut app = App::new(Screen::FilePlaces, W, H, PPD);
+        tap(&mut app, &f, &i, Action::BrowseFiles(FileLocation::Root));
         let folders = Vec::from_fn(300, |k| entry(&format!("dir{k:03}"), folder(k)));
         app.set_files("/".into(), Ok(folders.clone()), LISTED);
         app.frame(&f, &i);
@@ -692,8 +777,8 @@ mod tests {
     #[test]
     fn a_folder_opened_or_gone_back_up_to_has_its_bar_from_its_first_frame() {
         let (f, i) = (fonts(), info());
-        let mut app = App::new(Screen::Advanced, W, H, PPD);
-        tap(&mut app, &f, &i, Action::Open(Screen::Files));
+        let mut app = App::new(Screen::FilePlaces, W, H, PPD);
+        tap(&mut app, &f, &i, Action::BrowseFiles(FileLocation::Root));
         let folders = Vec::from_fn(300, |k| entry(&format!("dir{k:03}"), folder(k)));
         app.set_files("/".into(), Ok(folders.clone()), LISTED);
         app.frame(&f, &i);
@@ -744,8 +829,8 @@ mod tests {
     #[test]
     fn climbing_out_of_a_folder_the_keys_come_back_to_it() {
         let (f, i) = (fonts(), info());
-        let mut app = App::new(Screen::Advanced, W, H, PPD);
-        tap(&mut app, &f, &i, Action::Open(Screen::Files));
+        let mut app = App::new(Screen::FilePlaces, W, H, PPD);
+        tap(&mut app, &f, &i, Action::BrowseFiles(FileLocation::Root));
         let folders = Vec::from_fn(300, |k| entry(&format!("dir{k:03}"), folder(k)));
         app.set_files("/".into(), Ok(folders.clone()), LISTED);
         app.frame(&f, &i);

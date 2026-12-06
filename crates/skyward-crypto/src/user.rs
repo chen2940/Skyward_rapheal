@@ -8,7 +8,7 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Key, Nonce};
 use anyhow::{bail, ensure, Context, Result};
 use hmac::{Hmac, Mac};
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 
 /// Each of these names one use of the hashing, so the same bytes hashed
 /// for two purposes never agree.
@@ -60,6 +60,15 @@ pub struct Protector {
 }
 
 impl Protector {
+    pub(crate) fn fingerprint(&self) -> [u8; 32] {
+        let mut digest = Sha256::new();
+        digest.update(b"skyward screen lock protector\0");
+        digest.update((self.id.len() as u64).to_le_bytes());
+        digest.update(self.id.as_bytes());
+        digest.update(&self.blob);
+        digest.finalize().into()
+    }
+
     pub fn credential_lock(&self) -> Option<&Lock> {
         self.lock.as_ref().filter(|lock| lock.kind != Lock::NONE)
     }

@@ -25,7 +25,7 @@ pub enum Keys {
 /// Where the data partition stands.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Data {
-    /// Not opened; the decrypt page opens it as it shows.
+    /// Not opened.
     #[default]
     Closed,
     /// Being opened as far as it opens with nothing a user knows, which is
@@ -46,6 +46,14 @@ pub enum Data {
 }
 
 impl Data {
+    pub fn mounted(&self) -> bool {
+        matches!(self, Data::Open | Data::Mounted | Data::Locked { .. })
+    }
+
+    pub fn can_toggle_mount(&self) -> bool {
+        !matches!(self, Data::Opening | Data::Locked { checking: true, .. } | Data::Erased)
+    }
+
     /// Whether the owner's internal storage can be read: the partition is
     /// open, and so are the owner's own files, which open first.
     pub fn storage_open(&self) -> bool {
@@ -64,6 +72,7 @@ impl App {
     /// answered with, still closed.
     pub fn data_waiting(&mut self, waiting: Option<(u32, Keys)>) {
         let was_open = self.state.data.storage_open();
+        self.state.data_has_credential |= waiting.is_some();
         self.state.data = match waiting {
             Some((user, keys)) => Data::Locked { user, keys, checking: false },
             None => Data::Open,
@@ -81,6 +90,14 @@ impl App {
         self.state.data = Data::Mounted;
         self.state.file_transfer = false;
         self.state.code.clear();
+        self.refresh();
+    }
+
+    pub fn data_unmounted(&mut self) {
+        self.state.data = Data::Closed;
+        self.state.file_transfer = false;
+        self.state.code.clear();
+        self.state.pattern.clear();
         self.refresh();
     }
 
@@ -179,7 +196,7 @@ mod tests {
     #[test]
     fn the_decrypt_page_opens_the_partition_and_then_asks_with_the_users_own_control() {
         let (f, i) = (fonts(), info());
-        let mut app = App::new(Screen::Home, W, H, PPD);
+        let mut app = opened(Screen::Install, &f, &i);
         assert_eq!(tap(&mut app, &f, &i, Action::Open(Screen::Decrypt)), vec![Effect::OpenData], "no swipe first");
         assert_eq!(app.state.data, Data::Opening);
         assert!(!keys_shown(&mut app, &f, &i) && app.frame(&f, &i).pattern.is_none(), "nothing to answer yet");
@@ -196,9 +213,10 @@ mod tests {
     #[test]
     fn leaving_the_decrypt_page_goes_back_to_where_it_was_opened_from() {
         let (f, i) = (fonts(), info());
-        let mut app = opened(Screen::Decrypt, &f, &i);
+        let mut app = opened(Screen::Install, &f, &i);
+        tap(&mut app, &f, &i, Action::Open(Screen::Decrypt));
         tap(&mut app, &f, &i, Action::Skip);
-        assert_eq!((app.screen(), app.stack.len()), (Screen::Home, 1), "back on the home page, with no other behind it");
+        assert_eq!((app.screen(), app.stack.len()), (Screen::Install, 2), "back on the page the user came from");
         let mut first = App::new(Screen::Decrypt, W, H, PPD);
         first.arrive();
         tap(&mut first, &f, &i, Action::Skip);
@@ -276,7 +294,43 @@ mod tests {
         let mut app = App::new(Screen::Decrypt, W, H, PPD);
         app.arrive();
         app.data_failed("KeyMint is not running".into());
-        assert_eq!(tap(&mut app, &f, &i, Action::OpenData), vec![Effect::OpenData]);
+        assert_eq!(tap(&mut app, &f, &i, Action::ToggleDataMount), vec![Effect::OpenData]);
         assert_eq!(app.state.data, Data::Opening);
+    }
+
+    #[test]
+    fn mounted_data_and_remembered_password_can_be_turned_off_independently() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = App::new(Screen::Decrypt, W, H, PPD);
+        app.data_waiting(Some((0, Keys::Digits)));
+        app.state.remember_credential = true;
+        app.data_waiting(None);
+        assert!(tap(&mut app, &fonts, &info, Action::Toggle(Switch::RememberCredential)).is_empty());
+        assert!(!app.state.remember_credential);
+        assert_eq!(app.state.data, Data::Open);
+        assert_eq!(tap(&mut app, &fonts, &info, Action::ToggleDataMount), vec![Effect::CloseData]);
+        app.data_unmounted();
+        assert_eq!(app.screen(), Screen::Decrypt);
+        assert!(!app.state.file_transfer);
+        assert_eq!(tap(&mut app, &fonts, &info, Action::ToggleDataMount), vec![Effect::OpenData]);
+        assert!(app.act(Action::ToggleDataMount, 1000).is_empty(), "no second mount while opening");
+    }
+
+    #[test]
+    fn decrypt_switches_do_not_overlap_the_credential_input() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = App::new(Screen::Decrypt, W, H, PPD);
+        for keys in [Keys::Pattern, Keys::Digits, Keys::Letters] {
+            app.data_waiting(Some((0, keys)));
+            let frame = app.frame(&fonts, &info);
+            let rect = |action| frame.hits.iter().find(|hit| hit.action == action).unwrap().rect;
+            let mount = rect(Action::ToggleDataMount);
+            let remember = rect(Action::Toggle(Switch::RememberCredential));
+            let skip = rect(Action::Skip);
+            assert!(mount.y + mount.h <= remember.y && remember.y + remember.h < skip.y);
+            for input in frame.hits.iter().filter(|hit| matches!(hit.action, Action::Type(_) | Action::Pattern)) {
+                assert!(input.rect.y + input.rect.h <= mount.y || input.rect.y > skip.y + skip.h);
+            }
+        }
     }
 }

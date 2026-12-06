@@ -1,6 +1,6 @@
 use crate::app::{
-    Action, BackupAt, BackupEnd, BackupJob, CalcKey, Check, ClashChoice, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind,
-    FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, Keys, Pick, Place, Region, Rows,
+    Action, BackupAt, BackupEnd, BackupJob, CalcKey, Check, ClashChoice, ClockAction, ClockTab, Confirm, Damage, Data, Dock, DownloadEnd, EraseStop, Field, FileKind, FileLocation,
+    FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, Have, HeroArt, Hit, Install, JobEnd, Keys, LayoutCapacity, Pick, Place, Region, Rows,
     Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, SystemsWork, Target, UsbDrive, UsbLink, Wipe,
     ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, DOWNLOADS, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, SYSTEM_PART, TARGETS, TIME_ZONES, UTC, WIPES, installs, listed, starting,
 };
@@ -66,7 +66,9 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::Tools => tools(cx),
         Screen::Clock => clock(cx),
         Screen::Calculator => calculator(cx),
+        Screen::FilePlaces => file_places(cx),
         Screen::Settings => settings(cx),
+        Screen::Wallpaper => wallpaper(cx),
         Screen::Reboot => reboot(cx),
         Screen::Wipe => wipe(cx),
         Screen::Mount => mount(cx),
@@ -82,13 +84,15 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::Restore => restore(cx),
         Screen::RestoreBackup => restore_backup(cx),
         Screen::BackupJob => backup_job(cx),
+        Screen::BackupPassword => backup_password(cx, true),
+        Screen::RestorePassword => backup_password(cx, false),
         Screen::Advanced => advanced(cx),
         Screen::Files => files(cx),
         Screen::FileInfo => file_info(cx),
         Screen::Permissions => permissions(cx),
         Screen::Editor => editor(cx),
         Screen::Terminal => terminal(cx),
-        Screen::Relabel => relabel(cx),
+        Screen::Relabel if cfg!(feature = "ab") => relabel(cx),
         Screen::Filesystems => filesystems(cx),
         Screen::Filesystem => filesystem(cx),
         Screen::PartWork => part_work(cx),
@@ -96,12 +100,13 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::TimeZone => time_zone(cx),
         Screen::TimeZones(region) => time_zones(cx, region),
         Screen::Logs => logs(cx),
-        Screen::Update => update(cx),
+        Screen::Update if cfg!(feature = "ab") => update(cx),
         Screen::SkywardUpdate => skyward_update(cx),
         Screen::License => license(cx),
         Screen::FontLicense => font_license(cx),
-        Screen::Slot => slot(cx),
-        Screen::Systems => systems(cx),
+        Screen::Slot if cfg!(feature = "ab") => slot(cx),
+        Screen::Systems if cfg!(feature = "ab") => systems(cx),
+        Screen::Relabel | Screen::Update | Screen::Slot | Screen::Systems => home(cx),
         Screen::Fastboot => fastboot(cx),
         Screen::Erase => erase(cx),
         Screen::CantStart => cant_start(cx),
@@ -113,6 +118,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::WlanPassword => wlan_password(cx),
         Screen::WlanNetwork => wlan_network(cx),
         Screen::WlanAdd => wlan_add(cx),
+        Screen::WlanSaved => wlan_saved(cx),
     }
 }
 
@@ -121,6 +127,9 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
 pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
     use texts::confirm;
     if which == Confirm::SwitchLayout {
+        if s.layout_resize_mask() != 0 {
+            return (s.lang.among("滑动改写分区表并清空 Data", "滑動改寫分割表並清空 Data", "Swipe to repartition and erase Data"), true);
+        }
         return (s.lang.among("滑动切换并格式化", "滑動切換並格式化", "Swipe to switch and format"), true);
     }
     let (label, danger) = match which {
@@ -248,7 +257,7 @@ pub fn home(cx: &Ctx) -> Frame {
         rows.push(Row::new(l.pick(texts::systems::SECOND_FAILED)).icon(RED, Icon::Systems).subtitle(why).trail(Trail::Arrow));
         opens.push(Some(Action::Open(Screen::Systems)));
     }
-    let card = widgets::device_card(&mut c, t, f, y, &i.model, &sub, &rows);
+    let card = widgets::device_card(&mut c, t, f, y, model_label(l, i), &sub, &rows);
     out.push(Hit { rect: card.rows[0], action: Action::Open(Screen::About) });
     out.extend(card.rows[1..].iter().zip(&opens).filter_map(|(&rect, open)| open.map(|action| Hit { rect, action })));
     y = card.bottom + t.m.card_gap;
@@ -316,20 +325,79 @@ pub fn tools(cx: &Ctx) -> Frame {
     let list = widgets::list(&mut c, t, f, top, &[
         Row::new(l.pick(CLOCK_TITLE)).icon(ORANGE, Icon::Clock),
         Row::new(l.pick(CALCULATOR_TITLE)).icon(BLUE, Icon::More),
+        Row::new(l.pick(texts::page::FILES)).icon(BLUE, Icon::Folder),
     ]);
-    let out = hits(&list.rows, &[Action::Open(Screen::Clock), Action::Open(Screen::Calculator)]);
+    let out = hits(&list.rows, &[Action::Open(Screen::Clock), Action::Open(Screen::Calculator), Action::Open(Screen::FilePlaces)]);
     Frame::new(t, c, out, l.pick(TOOLS_TITLE), top)
 }
 
 pub fn clock(cx: &Ctx) -> Frame {
-    let (t, f, l) = (cx.t, cx.f, cx.state.lang);
-    let mut c = page(cx);
-    let x = t.m.w as f32 / 2.0;
-    let top = t.m.content_top + t.m.dp(110.0);
-    c.text_center(&f.display, &fmt::clock(cx.state.now, cx.state.zone()), x, top, t.m.dp(62.0), t.pal.text);
-    c.text_center(&f.body, &fmt::date(l, cx.state.now, cx.state.zone()), x, top + t.m.dp(72.0), t.m.dp(18.0), t.pal.subtitle);
-    c.text_center(&f.body, cx.state.zone_name(), x, top + t.m.dp(106.0), t.m.dp(16.0), t.pal.subtitle);
-    Frame::new(t, c, Vec::new(), l.pick(CLOCK_TITLE), t.m.content_top)
+    let (theme, fonts, state) = (cx.t, cx.f, cx.state);
+    let (metrics, lang, timers) = (&theme.m, state.lang, &state.clock_tools);
+    let tabs = [ClockTab::Clock, ClockTab::Stopwatch, ClockTab::Countdown];
+    let labels = [lang.pick(CLOCK_TITLE), lang.among("秒表", "碼錶", "Stopwatch"), lang.among("倒计时", "倒數計時", "Countdown")];
+    let mut canvas = page(cx);
+    let mut out = Vec::new();
+    let mut bar = Canvas::new(metrics.w, metrics.dp(82.0).ceil() as u32);
+    bar.clear(theme.pal.bg);
+    let gap = metrics.dp(6.0);
+    let tab_width = (metrics.w as f32 - 2.0 * metrics.margin - 2.0 * gap) / 3.0;
+    let mut tab_hits = Vec::new();
+    for (index, (&tab, label)) in tabs.iter().zip(labels).enumerate() {
+        let rect = Rect::new(metrics.margin + index as f32 * (tab_width + gap), metrics.dp(8.0), tab_width, metrics.dp(46.0));
+        tool_button(&mut bar, theme, fonts, rect, label, tab == timers.tab);
+        tab_hits.push(Hit { rect, action: Action::Clock(ClockAction::Select(tab)) });
+    }
+    let x = metrics.w as f32 / 2.0;
+    let top = metrics.content_top;
+    let face = (top + metrics.dp(110.0)).min(metrics.h as f32 - bar.h as f32 - metrics.dp(240.0));
+    match timers.tab {
+        ClockTab::Clock => {
+            canvas.text_center(&fonts.display, &fmt::clock(state.now, state.zone()), x, face, metrics.dp(62.0), theme.pal.text);
+            canvas.text_center_in(&fonts.body, &fmt::date(lang, state.now, state.zone()), x, face + metrics.dp(72.0), metrics.dp(18.0), theme.pal.subtitle, x * 2.0 - metrics.margin * 2.0);
+            canvas.text_center_in(&fonts.body, state.zone_name(), x, face + metrics.dp(106.0), metrics.dp(16.0), theme.pal.subtitle, x * 2.0 - metrics.margin * 2.0);
+        }
+        mode => {
+            let seconds = timers.seconds(mode);
+            if mode == ClockTab::Countdown && timers.editable() {
+                let names = [lang.among("小时", "小時", "Hours"), lang.among("分钟", "分鐘", "Minutes"), lang.among("秒", "秒", "Seconds")];
+                let width = (metrics.w as f32 - 2.0 * metrics.margin - 2.0 * gap) / 3.0;
+                for (unit, label) in names.into_iter().enumerate() {
+                    let left = metrics.margin + unit as f32 * (width + gap);
+                    let middle = left + width / 2.0;
+                    canvas.text_center_in(&fonts.body, label, middle, face - metrics.dp(64.0), metrics.sub_px, theme.pal.subtitle, width);
+                    canvas.text_center(&fonts.display, &format!("{:02}", timers.preset[unit]), middle, face + metrics.dp(16.0), metrics.dp(39.0), theme.pal.text);
+                    for (up, offset, glyph) in [(true, -50.0, "+"), (false, 46.0, "−")] {
+                        let rect = Rect::new(left, face + metrics.dp(offset), width, metrics.dp(40.0));
+                        tool_button(&mut canvas, theme, fonts, rect, glyph, false);
+                        out.push(Hit { rect, action: Action::Clock(ClockAction::Adjust { unit, up }) });
+                    }
+                }
+            } else {
+                let text = crate::app::duration_text(seconds);
+                canvas.text_center_in(&fonts.display, &text, x, face, metrics.dp(62.0), theme.pal.text, x * 2.0 - metrics.margin * 2.0);
+            }
+            let action_top = metrics.h as f32 - bar.h as f32 - metrics.dp(62.0);
+            let width = (metrics.w as f32 - metrics.margin * 2.0 - gap) / 2.0;
+            let running = timers.running(mode);
+            let can_toggle = mode == ClockTab::Stopwatch || running || seconds > 0;
+            let reset = lang.among("重置", "重設", "Reset");
+            let toggle = if running { lang.among("暂停", "暫停", "Pause") } else { lang.among("开始", "開始", "Start") };
+            for (index, (action, label, enabled)) in [(ClockAction::Reset(mode), reset, true), (ClockAction::Toggle(mode), toggle, can_toggle)].into_iter().enumerate() {
+                let rect = Rect::new(metrics.margin + index as f32 * (width + gap), action_top, width, metrics.dp(48.0));
+                tool_button(&mut canvas, theme, fonts, rect, label, index != 0 && enabled);
+                if enabled { out.push(Hit { rect, action: Action::Clock(action) }); }
+            }
+        }
+    }
+    let dock = Some(Dock { canvas: bar, hits: tab_hits });
+    Frame { dock, ..Frame::new(theme, canvas, out, lang.pick(CLOCK_TITLE), top) }
+}
+
+fn tool_button(canvas: &mut Canvas, theme: &Theme, fonts: &Fonts, rect: Rect, label: &str, selected: bool) {
+    let (fill, ink) = if selected { (theme.pal.accent, Rgba::rgb(255, 255, 255)) } else { (theme.pal.card, theme.pal.text) };
+    canvas.fill_round_rect(rect.x, rect.y, rect.w, rect.h, rect.h / 2.0, fill);
+    canvas.text_center_in(&fonts.heading, label, rect.x + rect.w / 2.0, rect.y + rect.h / 2.0, theme.m.row_title_px, ink, rect.w - theme.m.dp(8.0));
 }
 
 pub fn calculator(cx: &Ctx) -> Frame {
@@ -337,11 +405,26 @@ pub fn calculator(cx: &Ctx) -> Frame {
     let mut c = page(cx);
     let m = &t.m;
     let top = m.content_top;
-    let display = Rect::new(m.margin, top, m.w as f32 - 2.0 * m.margin, m.dp(120.0));
+    let gap = m.dp(10.0);
+    let bottom = m.h as f32 - m.dp(27.0);
+    let cell_h = ((bottom - top - m.dp(125.0) - 4.0 * gap) / 5.0).clamp(m.dp(30.0), m.dp(62.0));
+    let grid_top = bottom - 5.0 * cell_h - 4.0 * gap;
+    let display = Rect::new(m.margin, top, m.w as f32 - 2.0 * m.margin, (grid_top - top - m.dp(18.0)).max(m.dp(76.0)));
     c.fill_round_rect(display.x, display.y, display.w, display.h, m.card_radius, t.pal.card);
-    let text = s.calculator.display();
-    let width = c.text_width(&f.display, text, m.dp(38.0));
-    c.text_vc(&f.display, text, display.x + display.w - m.dp(28.0) - width, display.y + display.h * 0.58, m.dp(38.0), t.pal.text, None);
+    let room = display.w - m.dp(40.0);
+    let right = display.x + display.w - m.dp(20.0);
+    let expression = s.calculator.expression();
+    let mut shown = expression.as_str();
+    while !shown.is_empty() && c.text_width(&f.body, shown, m.dp(17.0)) > room - m.dp(18.0) {
+        shown = &shown[shown.chars().next().unwrap().len_utf8()..];
+    }
+    let expression = if shown.len() == expression.len() { expression.clone() } else { format!("…{shown}") };
+    let width = c.text_width(&f.body, &expression, m.dp(17.0));
+    c.text_vc(&f.body, &expression, right - width, display.y + display.h - m.dp(78.0), m.dp(17.0), t.pal.subtitle, Some(room));
+    let result = if s.calculator.display() == "错误" { l.among("错误", "錯誤", "Error") } else { s.calculator.display() };
+    let size = m.dp(42.0) * (room / c.text_width(&f.display, result, m.dp(42.0)).max(1.0)).min(1.0);
+    let width = c.text_width(&f.display, result, size);
+    c.text_vc(&f.display, result, right - width, display.y + display.h - m.dp(36.0), size, t.pal.text, Some(room));
     let labels = [
         ["C", "±", "%", "÷"],
         ["7", "8", "9", "×"],
@@ -356,22 +439,19 @@ pub fn calculator(cx: &Ctx) -> Frame {
         [CalcKey::Digit(1), CalcKey::Digit(2), CalcKey::Digit(3), CalcKey::Add],
         [CalcKey::Backspace, CalcKey::Digit(0), CalcKey::Decimal, CalcKey::Equals],
     ];
-    let gap = m.dp(10.0);
-    let grid_top = display.y + display.h + m.dp(18.0);
     let cell_w = (display.w - gap * 3.0) / 4.0;
-    let cell_h = m.dp(58.0);
     let mut out = Vec::new();
     for row in 0..5 {
         for col in 0..4 {
             let r = Rect::new(display.x + col as f32 * (cell_w + gap), grid_top + row as f32 * (cell_h + gap), cell_w, cell_h);
             let key = keys[row][col];
-            let accent = col == 3 || (row == 4 && col == 3);
+            let accent = col == 3;
             c.fill_round_rect(r.x, r.y, r.w, r.h, r.h / 2.0, if accent { t.pal.accent } else { t.pal.card });
             c.text_center(&f.heading, labels[row][col], r.x + r.w / 2.0, r.y + r.h / 2.0, m.dp(22.0), if accent { Rgba::rgb(255, 255, 255) } else { t.pal.text });
             out.push(Hit { rect: r, action: Action::Calculator(key) });
         }
     }
-    Frame::new(t, fit(c, t, grid_top + 5.0 * cell_h + 4.0 * gap), out, l.pick(CALCULATOR_TITLE), top)
+    Frame::new(t, c, out, l.pick(CALCULATOR_TITLE), top)
 }
 
 /// What the home page says beside its entry to the systems: the one that
@@ -391,6 +471,7 @@ fn systems_value(cx: &Ctx) -> Option<String> {
 /// What the advanced page says beside its system update entry: a download
 /// under way, a newer system found, or where an update the system installed
 /// stands.
+#[cfg(feature = "ab")]
 fn update_value(cx: &Ctx) -> &'static str {
     let (s, l) = (cx.state, cx.state.lang);
     if s.downloading() {
@@ -427,10 +508,13 @@ pub fn settings(cx: &Ctx) -> Frame {
     }
     y = widgets::section(&mut c, t, f, vibration.bottom, l.pick(texts::settings::GENERAL));
     let general = widgets::list(&mut c, t, f, y, &[
+        Row::new(wallpaper_title(l)).icon(PURPLE, Icon::Wallpaper).trail(Trail::Value(if s.wallpaper.is_some() {
+            l.among("已应用", "已套用", "Applied")
+        } else { l.among("默认", "預設", "Default") })),
         Row::new(l.pick(texts::page::LANGUAGE)).icon(BLUE, Icon::Globe).trail(Trail::Value(l.name())),
         Row::new(l.pick(texts::page::TIME_ZONE)).icon(ORANGE, Icon::Clock).trail(Trail::Value(s.zone_name())),
     ]);
-    out.extend(hits(&general.rows, &[Action::Open(Screen::Language), Action::Open(Screen::TimeZone)]));
+    out.extend(hits(&general.rows, &[Action::Open(Screen::Wallpaper), Action::Open(Screen::Language), Action::Open(Screen::TimeZone)]));
     y = widgets::section(&mut c, t, f, general.bottom, "USB");
     let can_transfer = s.data.storage_open();
     let mut transfer = Row::new(l.pick(texts::settings::FILE_TRANSFER))
@@ -461,6 +545,49 @@ pub fn settings(cx: &Ctx) -> Frame {
     let about = widgets::list(&mut c, t, f, y, &rows);
     out.extend(hits(&about.rows, &opens));
     Frame::new(t, fit(c, t, about.bottom), out, l.pick(texts::page::SETTINGS), top)
+}
+
+fn wallpaper_title(lang: Lang) -> &'static str {
+    lang.among("主题壁纸", "主題桌布", "Theme wallpaper")
+}
+
+pub fn wallpaper(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut c = long_page(cx);
+    let top = t.m.content_top;
+    let current = s.wallpaper.as_ref().map_or(l.among("默认背景", "預設背景", "Default background"), |(name, _)| name.as_str());
+    let controls = widgets::list(&mut c, t, f, top, &[
+        Row::new(l.among("当前壁纸", "目前桌布", "Current wallpaper")).subtitle(current).trail(Trail::None),
+        Row::new(l.among("恢复默认背景", "恢復預設背景", "Restore default background")),
+    ]);
+    let mut out = vec![Hit { rect: controls.rows[1], action: Action::ClearWallpaper }];
+    let bottom = widgets::footnote(&mut c, t, f, controls.bottom, crate::wallpaper::SOURCE);
+    let mut y = bottom + t.m.card_gap;
+    if !s.data.storage_open() {
+        y = widgets::footnote(&mut c, t, f, y, l.among("解锁并挂载 Data 后可选择图片。", "解鎖並掛載 Data 後可選擇圖片。", "Unlock and mount Data to choose an image."));
+        let unlock = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::page::DECRYPT))]);
+        out.extend(hits(&unlock.rows, &[Action::Open(Screen::Decrypt)]));
+        return Frame::new(t, fit(c, t, unlock.bottom), out, wallpaper_title(l), top);
+    }
+    let refresh = widgets::list(&mut c, t, f, y, &[Row::new(l.among("刷新图片列表", "重新整理圖片清單", "Refresh images"))]);
+    out.extend(hits(&refresh.rows, &[Action::ReadWallpapers]));
+    y = refresh.bottom + t.m.card_gap;
+    match &s.wallpapers {
+        Ok(names) if !names.is_empty() => {
+            let row_top = y.round();
+            let row_height = t.m.dp(64.0).round();
+            let rows = Rows { edges: (0..=names.len()).map(|i| row_top + i as f32 * row_height).collect(), action: Some(Action::PickWallpaper) };
+            Frame { rows: Some(rows), ..Frame::new(t, fit(c, t, row_top), out, wallpaper_title(l), top) }
+        }
+        other => {
+            let note = match other {
+                Ok(_) => l.among("请在上述目录放入 JPG 或 PNG 图片。", "請將 JPG 或 PNG 圖片放入上述資料夾。", "Place JPG or PNG images in the folder above."),
+                Err(why) => why.as_str(),
+            };
+            y = widgets::footnote(&mut c, t, f, y, note);
+            Frame::new(t, fit(c, t, y), out, wallpaper_title(l), top)
+        }
+    }
 }
 
 /// What the settings page says beside its Skyward update entry: an update
@@ -503,47 +630,34 @@ pub fn mount(cx: &Ctx) -> Frame {
     let mut out = Vec::new();
     let top = t.m.content_top;
 
-    let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::mount::PARTITIONS));
     let bottom = match &s.mounts {
         Err(why) => {
+            let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::mount::PARTITIONS));
             let y = widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::mount::UNREADABLE)).trail(Trail::None)]).bottom;
             widgets::footnote(&mut c, t, f, y, why)
         }
-        Ok(mounts) if mounts.is_empty() => widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::mount::NONE)).trail(Trail::None)]).bottom,
+        Ok(mounts) if mounts.is_empty() => {
+            let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::mount::PARTITIONS));
+            widgets::list(&mut c, t, f, y, &[Row::new(l.pick(texts::mount::NONE)).trail(Trail::None)]).bottom
+        }
         Ok(mounts) => {
-            let subs: Vec<String> = mounts
-                .iter()
-                .map(|m| match m.holders.is_empty() {
-                    true => m.point.clone(),
-                    false => texts::mount::in_use_by(l, &m.point, m.holders.join(l.pick(texts::list::SEPARATOR))),
-                })
-                .collect();
-            let rows: Vec<Row> = mounts
-                .iter()
-                .zip(&subs)
-                .map(|(m, sub)| {
-                    let trail = if m.base == "data" {
-                        Trail::Value(fmt::data(l, &s.data))
-                    } else if m.holders.is_empty() {
-                        Trail::Switch(m.mounted)
-                    } else {
-                        Trail::Text(l.pick(texts::mount::IN_USE))
-                    };
-                    let title = if m.base == "data" { "Data" } else { &m.base };
-                    Row::new(title).subtitle(sub).trail(trail)
-                })
-                .collect();
-            let list = widgets::list(&mut c, t, f, y, &rows);
-            out.extend(list.rows.iter().zip(mounts).enumerate().map(|(i, (&rect, m))| {
-                let action = match m.holders.is_empty() {
-                    true => Action::MountToggle(i),
-                    false => Action::Unavailable(l.pick(texts::mount::CANT_UNMOUNT_IN_USE)),
+            let (data, partitions): (Vec<_>, Vec<_>) = mounts.iter().enumerate().partition(|(_, row)| row.base == "data");
+            let partition_label = l.pick(texts::mount::PARTITIONS);
+            let mut y = top;
+            if !data.is_empty() {
+                y = mount_card(cx, &mut c, y, &data, &mut out);
+            }
+            if !partitions.is_empty() {
+                y = if data.is_empty() {
+                    widgets::section_first(&mut c, t, f, top, partition_label)
+                } else {
+                    widgets::section(&mut c, t, f, y, partition_label)
                 };
-                Hit { rect, action }
-            }));
+                y = mount_card(cx, &mut c, y, &partitions, &mut out);
+            }
             let y = match &s.mount_failure {
-                Some(failure) => widgets::footnote(&mut c, t, f, list.bottom, &fmt::mount_failure(l, failure)),
-                None => list.bottom,
+                Some(failure) => widgets::footnote(&mut c, t, f, y, &fmt::mount_failure(l, failure)),
+                None => y,
             };
             let about = mount_description(s, cx.info.slot.map(|slot| slot.letter()));
             widgets::footnote(&mut c, t, f, y, &about)
@@ -551,6 +665,37 @@ pub fn mount(cx: &Ctx) -> Frame {
     };
 
     Frame::new(t, fit(c, t, bottom), out, l.pick(texts::page::MOUNT), top)
+}
+
+fn mount_card(cx: &Ctx, canvas: &mut Canvas, top: f32, mounts: &[(usize, &crate::app::MountRow)], hits: &mut Vec<Hit>) -> f32 {
+    let lang = cx.state.lang;
+    let subtitles: Vec<_> = mounts.iter().map(|(_, row)| {
+        if row.base == DATA_PARTITION || row.holders.is_empty() {
+            row.point.clone()
+        } else {
+            texts::mount::in_use_by(lang, &row.point, row.holders.join(lang.pick(texts::list::SEPARATOR)))
+        }
+    }).collect();
+    let rows: Vec<_> = mounts.iter().zip(&subtitles).map(|((_, row), subtitle)| {
+        let (title, trail) = if row.base == "data" {
+            ("Data", Trail::Value(fmt::data(lang, &cx.state.data)))
+        } else if row.holders.is_empty() {
+            (row.base.as_str(), Trail::Switch(row.mounted))
+        } else {
+            (row.base.as_str(), Trail::Text(lang.pick(texts::mount::IN_USE)))
+        };
+        Row::new(title).subtitle(subtitle).trail(trail)
+    }).collect();
+    let card = widgets::list(canvas, cx.t, cx.f, top, &rows);
+    hits.extend(card.rows.iter().zip(mounts).map(|(&rect, &(index, row))| {
+        let action = if row.base == DATA_PARTITION || row.holders.is_empty() {
+            Action::MountToggle(index)
+        } else {
+            Action::Unavailable(lang.pick(texts::mount::CANT_UNMOUNT_IN_USE))
+        };
+        Hit { rect, action }
+    }));
+    card.bottom
 }
 
 fn mount_description(state: &State, slot: Option<&str>) -> String {
@@ -605,6 +750,14 @@ fn soc(l: Lang, i: &DeviceInfo) -> Option<&str> {
     i.soc.as_ref().map(|n| l.among(n.hans.as_str(), n.hant.as_str(), n.en.as_str()))
 }
 
+fn model_label(l: Lang, info: &DeviceInfo) -> &str {
+    if info.codename == "raphael" && info.model == skyward_info::RAPHAEL_PREMIUM_MODEL {
+        l.among("Redmi K20 Pro 尊享版", "Redmi K20 Pro 尊享版", skyward_info::RAPHAEL_PREMIUM_MODEL)
+    } else {
+        &info.model
+    }
+}
+
 /// The About page's cards on `c`: what touching them does, where the
 /// first starts, and where the last ends.
 fn about_cards(cx: &Ctx, c: &mut Canvas) -> (Vec<Hit>, f32, f32) {
@@ -615,7 +768,7 @@ fn about_cards(cx: &Ctx, c: &mut Canvas) -> (Vec<Hit>, f32, f32) {
 
     let storage = fmt::storage_used(&i.storage).unwrap_or_else(|| fmt::capacity(i.storage.total));
     let mut facts = vec![
-        Fact { title: l.pick(texts::specs::MODEL), value: i.model.clone(), link: false },
+        Fact { title: l.pick(texts::specs::MODEL), value: model_label(l, i).into(), link: false },
         Fact { title: l.pick(texts::specs::STORAGE), value: storage, link: true },
     ];
     if let Some(v) = &i.os_version {
@@ -648,7 +801,7 @@ fn about_cards(cx: &Ctx, c: &mut Canvas) -> (Vec<Hit>, f32, f32) {
     if let Some(p) = i.panel {
         specs.push((l.pick(texts::specs::RESOLUTION), fmt::panel(p)));
     }
-    let y = widgets::spec_card(c, t, f, summary.bottom + m.card_gap, &fmt::model_lines(&i.model), &specs, &tone);
+    let y = widgets::spec_card(c, t, f, summary.bottom + m.card_gap, &fmt::model_lines(model_label(l, i)), &specs, &tone);
     let links = widgets::list_toned(c, t, f, y + m.card_gap, &[Row::new(l.pick(texts::page::SPECS)), Row::new(l.pick(texts::page::LOGS))], &tone);
     out.extend(hits(&links.rows, &[Action::Open(Screen::Specs), Action::Open(Screen::Logs)]));
     (out, summary.rows[0].y, links.bottom)
@@ -663,7 +816,7 @@ pub fn specs(cx: &Ctx) -> Frame {
     // This page leaves more room under the title than the settings pages.
     let top = t.m.dp(188.0);
 
-    let mut grid = vec![Spec { icon: Outline::Phone, label: l.pick(texts::specs::MODEL), value: fmt::model_lines(&i.model) }];
+    let mut grid = vec![Spec { icon: Outline::Phone, label: l.pick(texts::specs::MODEL), value: fmt::model_lines(model_label(l, i)) }];
     if let Some(design) = i.battery.as_ref().and_then(|b| b.design) {
         grid.push(Spec { icon: Outline::Battery, label: l.pick(texts::specs::BATTERY_CAPACITY), value: fmt::mah(design) });
     }
@@ -748,7 +901,9 @@ pub fn decrypt(cx: &Ctx) -> Frame {
     let (c, l) = (page(cx), cx.state.lang);
     match &cx.state.data {
         Data::Locked { user, keys, checking } => code(cx, c, *user, *keys, *checking),
-        Data::Closed | Data::Opening => data_status(
+        Data::Closed => data_status(cx, c, Icon::Lock,
+            l.among("Data 未挂载", "Data 未掛載", "Data not mounted"), None, None),
+        Data::Opening => data_status(
             cx,
             c,
             Icon::Lock,
@@ -794,14 +949,32 @@ fn data_status(cx: &Ctx, mut c: Canvas, icon: Icon, title: &str, note: Option<&s
     let mut out = Vec::new();
     if let Some(why) = why {
         widgets::paragraph(&mut c, t, f, sign_cy + m.dp(88.0) + more, why);
-        let again = widgets::button(&mut c, t, f, m.h as f32 * 0.62, l.pick(texts::common::TRY_AGAIN));
-        out.push(Hit { rect: again, action: Action::OpenData });
     }
     let leave_cy = m.h as f32 - m.dp(64.0);
+    decrypt_options(cx, &mut c, &mut out, leave_cy - m.dp(152.0));
     let leave = l.pick(if matches!(cx.state.data, Data::Open | Data::Mounted | Data::Erased) { texts::common::DONE } else { texts::decrypt::NOT_NOW });
     c.text_center(&f.heading, leave, x, leave_cy, m.row_title_px, t.pal.accent);
     out.push(Hit { rect: Rect::new(x - m.dp(80.0), leave_cy - m.dp(24.0), m.dp(160.0), m.dp(48.0)), action: Action::Skip });
     Frame { header: false, ..Frame::new(t, c, out, l.pick(texts::page::DECRYPT), 0.0) }
+}
+
+fn decrypt_options(cx: &Ctx, canvas: &mut Canvas, hits: &mut Vec<Hit>, top: f32) {
+    let (theme, fonts, state) = (cx.t, cx.f, cx.state);
+    let lang = state.lang;
+    let mount = Row::new(lang.among("挂载 Data", "掛載 Data", "Mount Data"))
+        .trail(Trail::Switch(state.data.mounted()));
+    let mut rows = vec![mount];
+    if state.data_has_credential || state.remember_credential || matches!(state.data, Data::Locked { .. }) {
+        rows.push(Row::new(lang.among("长期记住密码", "長期記住密碼", "Remember password"))
+            .trail(Trail::Switch(state.remember_credential)));
+    }
+    let card = widgets::list(canvas, theme, fonts, top, &rows);
+    if state.data.can_toggle_mount() {
+        hits.push(Hit { rect: card.rows[0], action: Action::ToggleDataMount });
+    }
+    if let Some(&rect) = card.rows.get(1) {
+        hits.push(Hit { rect, action: Action::Toggle(Switch::RememberCredential) });
+    }
 }
 
 /// A user's own files wait on their screen lock: the control it is
@@ -832,11 +1005,15 @@ fn code(cx: &Ctx, mut c: Canvas, user: u32, keys: Keys, checking: bool) -> Frame
             top
         }
         Keys::Pattern => {
-            let span = m.dp(300.0);
-            let cy = m.dp(300.0) + span / 2.0;
+            let controls_top = m.h as f32 - m.dp(246.0);
+            let grid_top = m.dp(215.0) + more;
+            let reach = m.dp(widgets::PATTERN_REACH_DP);
+            let span = m.dp(300.0).min((controls_top - grid_top - 2.0 * reach).max(m.dp(1.0)));
+            let cy = grid_top + (controls_top - grid_top) / 2.0;
             widgets::pattern_lock(&mut c, t, x, cy, span, &s.pattern);
             if !checking {
-                out.push(Hit { rect: Rect::new(x - span, cy - span, span * 2.0, span * 2.0), action: Action::Pattern });
+                let radius = span / 2.0 + reach;
+                out.push(Hit { rect: Rect::new(x - radius, cy - radius, radius * 2.0, radius * 2.0), action: Action::Pattern });
                 pattern = Some((x, cy, span));
             }
             m.h as f32 - m.dp(26.0)
@@ -855,13 +1032,7 @@ fn code(cx: &Ctx, mut c: Canvas, user: u32, keys: Keys, checking: bool) -> Frame
     if keys != Keys::Pattern {
         widgets::code_dots(&mut c, t, x, bottom - m.dp(92.0), s.code.chars().count());
     }
-    let remember = Rect::new(m.margin, bottom - m.dp(150.0), m.w as f32 - m.margin * 2.0, m.dp(48.0));
-    let remember_text = l.among("长期记住密码", "長期記住密碼", "Remember password across Recovery starts");
-    c.text_vc(&f.body, remember_text, remember.x + m.inner, remember.y + remember.h / 2.0, m.sub_px, t.pal.text, Some(remember.w - m.inner * 2.0 - m.switch_w));
-    widgets::switch(&mut c, t, remember.x + remember.w - m.inner, remember.y + remember.h / 2.0, s.remember_credential);
-    if !checking {
-        out.push(Hit { rect: remember, action: Action::Toggle(Switch::RememberCredential) });
-    }
+    decrypt_options(cx, &mut c, &mut out, bottom - m.dp(220.0));
     let skip_cy = bottom - m.dp(34.0);
     c.text_center(&f.heading, l.pick(texts::decrypt::NOT_NOW), x, skip_cy, m.row_title_px, t.pal.accent);
     out.push(Hit { rect: Rect::new(x - m.dp(80.0), skip_cy - m.dp(24.0), m.dp(160.0), m.dp(48.0)), action: Action::Skip });
@@ -890,7 +1061,7 @@ pub fn reboot(cx: &Ctx) -> Frame {
     let picks: Vec<Action> = (0..TARGETS.len()).map(Action::RebootTarget).collect();
     out.extend(hits(&targets.rows, &picks));
     y = targets.bottom;
-    if let Some(slot) = cx.info.slot {
+    if cfg!(feature = "ab") && let Some(slot) = cx.info.slot {
         let next = match &s.boot_slots {
             Some(Ok(slots)) if slots.active == slot => texts::reboot::current(l, slot.letter()),
             Some(Ok(slots)) => slots.active.letter().to_string(),
@@ -913,7 +1084,7 @@ fn partition_layout(cx: &Ctx) -> Frame {
     let mut canvas = long_page(cx);
     let top = theme.m.content_top;
     let title = lang.among("分区类型", "分割區類型", "Partition layout");
-    let mut bottom = widgets::section_first(&mut canvas, theme, fonts, top, lang.among("切换到", "切換到", "Switch to"));
+    let mut bottom = widgets::section_first(&mut canvas, theme, fonts, top, lang.among("操作后的分区类型", "操作後的分割區類型", "Layout after the operation"));
     let rows = [false, true].map(|target| {
         let name = if target { lang.among("动态分区", "動態分割區", "Dynamic partitions") } else { lang.among("标准分区", "標準分割區", "Standard partitions") };
         let row = Row::new(name).trail(Trail::Check(state.layout_target.or(state.raphael_layout) == Some(target)));
@@ -922,12 +1093,52 @@ fn partition_layout(cx: &Ctx) -> Frame {
     let choices = widgets::list(&mut canvas, theme, fonts, bottom, &rows);
     let mut actions = hits(&choices.rows, &[Action::LayoutTarget(false), Action::LayoutTarget(true)]);
     bottom = choices.bottom;
-    if state.layout_target.is_some() {
+    let mut capacity_rows = Vec::new();
+    let mut capacity_actions = Vec::new();
+    for partition in LayoutCapacity::ALL {
+        let Some(expanded) = state.layout_resize_choices[partition.index()] else { continue };
+        let label = match (partition, expanded) {
+            (LayoutCapacity::System, false) => lang.among("扩容 SYSTEM 至 6 GiB", "擴容 SYSTEM 至 6 GiB", "Expand SYSTEM to 6 GiB"),
+            (LayoutCapacity::System, true) => lang.among("恢复 SYSTEM / VENDOR 原容量", "恢復 SYSTEM / VENDOR 原容量", "Restore original SYSTEM / VENDOR sizes"),
+            (LayoutCapacity::Cust, false) => lang.among("扩容 CUST 至 8 GiB", "擴容 CUST 至 8 GiB", "Expand CUST to 8 GiB"),
+            (LayoutCapacity::Cust, true) => lang.among("恢复 CUST 至 1 GiB", "恢復 CUST 至 1 GiB", "Restore CUST to 1 GiB"),
+        };
+        let detail = if partition == LayoutCapacity::Cust {
+            lang.among("CUST 仍是独立实体分区", "CUST 仍是獨立實體分割區", "CUST stays a separate physical partition")
+        } else {
+            lang.among("同时调整 VENDOR 容量", "同時調整 VENDOR 容量", "Also changes VENDOR capacity")
+        };
+        capacity_rows.push(Row::new(label).subtitle(detail).trail(Trail::Check(state.layout_resize[partition.index()])));
+        capacity_actions.push(Action::LayoutResize(partition));
+    }
+    if state.raphael_layout.is_some() && !capacity_rows.is_empty() {
+        bottom = widgets::section(&mut canvas, theme, fonts, bottom, lang.among("物理分区容量（可多选）", "實體分割區容量（可多選）", "Physical capacity (optional)"));
+        let options = widgets::list(&mut canvas, theme, fonts, bottom, &capacity_rows);
+        actions.extend(hits(&options.rows, &capacity_actions));
+        bottom = options.bottom;
+    }
+    let resize_mask = state.layout_resize_mask();
+    if resize_mask != 0 && !state.layout_resize_valid[resize_mask] {
         bottom = widgets::paragraph(&mut canvas, theme, fonts, bottom + theme.m.card_gap, lang.among(
+            "当前容量组合无法安全写入；请修改勾选项。", "目前容量組合無法安全寫入；請變更勾選項目。",
+            "The selected capacities cannot be applied safely. Change your selections.",
+        ));
+    } else if state.layout_target.is_some() || resize_mask != 0 {
+        if resize_mask != 0 && state.layout_target.is_none() {
+            bottom = widgets::paragraph(&mut canvas, theme, fonts, bottom + theme.m.card_gap, lang.among(
+                "仅调整容量，保持当前分区类型。", "僅調整容量，維持目前分割區類型。", "Change capacity only; keep the current partition layout.",
+            ));
+        }
+        let warning = if resize_mask != 0 {
+            lang.among("此操作会改写 GPT、格式化 Data（含内部存储）并移除当前系统，改变 CUST 容量也会清除其文件系统。请先备份至电脑或 OTG，等待 Recovery 重启，再刷入对应 ROM。",
+                "此操作會改寫 GPT、格式化 Data（含內部儲存空間）並移除目前系統，改變 CUST 容量也會清除其檔案系統。請先備份至電腦或 OTG，等待 Recovery 重新啟動，再刷入對應 ROM。",
+                "This rewrites GPT, erases Data and internal storage, and removes the system. Resizing CUST also clears its filesystem. Back up to a computer or OTG before restarting Recovery and installing a matching ROM.")
+        } else { lang.among(
             "切换会格式化 Data（含内部存储）并移除当前系统。请先把文件备份到电脑或 OTG。切换后会重启到 Recovery，请刷入对应类型的 ROM。",
             "切換會格式化 Data（含內部儲存空間）並移除目前系統。請先將檔案備份到電腦或 OTG。切換後會重新啟動到 Recovery，請刷入對應類型的 ROM。",
             "Switching formats Data, including internal storage, and removes the installed system. Back up to a computer or OTG first. Recovery will restart so you can install a matching ROM.",
-        ));
+        ) };
+        bottom = widgets::paragraph(&mut canvas, theme, fonts, bottom + theme.m.card_gap, warning);
         let (label, danger) = confirm_label(Confirm::SwitchLayout, state);
         let track = widgets::confirm(&mut canvas, theme, fonts, bottom + theme.m.dp(28.0), label, danger, state.confirm);
         actions.push(Hit { rect: track, action: Action::Confirm(Confirm::SwitchLayout) });
@@ -995,7 +1206,7 @@ pub fn install(cx: &Ctx) -> Frame {
     let signature = widgets::list(&mut c, t, f, y, &[check]);
     out.extend(hits(&signature.rows, &[Action::Toggle(Switch::Signature)]));
     let mut y = widgets::footnote(&mut c, t, f, signature.bottom, l.pick(texts::install::VERIFY_SIGNATURES_NOTE));
-    if cx.state.recovery_partitions {
+    if cfg!(feature = "ab") && cx.state.recovery_partitions {
         let row = Row::new(l.pick(texts::install::FLASH_SKYWARD_AGAIN)).trail(Trail::Switch(cx.state.keep_recovery));
         let options = widgets::list(&mut c, t, f, y + t.m.card_gap, &[row]);
         out.extend(hits(&options.rows, &[Action::Toggle(Switch::KeepRecovery)]));
@@ -1263,7 +1474,7 @@ pub fn installing(cx: &Ctx) -> Frame {
                     let title = pick_title(l, Pick::Current, i.slot);
                     widgets::list(&mut c, t, f, y, &[Row::new(&title).trail(Trail::Check(true))]).bottom
                 }
-                FlashPlace::Single => parts.bottom,
+                FlashPlace::Single | FlashPlace::RetrofitLogical => parts.bottom,
             };
             let (label, danger) = confirm_label(Confirm::Flash, cx.state);
             let track = widgets::confirm(&mut c, t, f, bottom + t.m.dp(28.0), label, danger, s.confirm);
@@ -1706,7 +1917,21 @@ pub fn backup(cx: &Ctx) -> Frame {
     let parts = widgets::list(&mut c, t, f, y, &rows);
     out.extend(parts.rows.iter().zip(shown).filter(|&(_, &part)| part != SYSTEM_PART || s.system_backup_available)
         .map(|(&rect, &part)| Hit { rect, action: Action::BackupPart(part) }));
-    let y = widgets::section(&mut c, t, f, parts.bottom, l.pick(texts::backup::SAVE_TO));
+    let mut bottom = parts.bottom;
+    if !s.backup_images.is_empty() {
+        let y = widgets::section(&mut c, t, f, bottom, l.among("自定义分区镜像", "自訂分割區映像", "Custom partition images"));
+        let labels: Vec<_> = s.backup_images.iter().map(|(_, size, logical)| format!("{} · {}",
+            if *logical { l.among("逻辑分区", "邏輯分割區", "Logical") } else { l.among("物理分区", "實體分割區", "Physical") }, fmt::bytes(*size))).collect();
+        let rows: Vec<_> = s.backup_images.iter().zip(&labels).map(|((name, _, _), label)|
+            Row::new(name).subtitle(label).trail(Trail::Check(s.backup_images_selected.contains(name)))).collect();
+        let choices = widgets::list(&mut c, t, f, y, &rows);
+        out.extend(choices.rows.iter().enumerate().map(|(index, &rect)| Hit { rect, action: Action::BackupImage(index) }));
+        bottom = widgets::footnote(&mut c, t, f, choices.bottom, l.among(
+            "只备份镜像时，请取消上方预设分组。部分敏感分区仅支持导出。",
+            "只備份映像時，請取消上方預設群組。部分敏感分割區僅支援匯出。",
+            "Deselect the groups above to back up only these images. Some sensitive partitions are export-only."));
+    }
+    let y = widgets::section(&mut c, t, f, bottom, l.pick(texts::backup::SAVE_TO));
     let storage = match (s.data.storage_open(), i.storage.free.map(fmt::gb)) {
         (true, Some(free)) => texts::backup::free(l, free),
         (true, None) => l.pick(texts::backup::FREE_UNKNOWN).to_string(),
@@ -1730,13 +1955,14 @@ pub fn backup(cx: &Ctx) -> Frame {
     let y = widgets::section(&mut c, t, f, places.bottom, l.pick(texts::common::OPTIONS));
     let options = widgets::list(&mut c, t, f, y, &[
         Row::new(l.pick(texts::backup::COMPRESS)).subtitle(l.pick(texts::backup::COMPRESS_NOTE)).trail(Trail::Switch(s.compress)),
-        Row::new(l.pick(texts::backup::VERIFY)).subtitle(l.pick(texts::backup::VERIFY_NOTE))
-            .trail(if s.stock_backup { Trail::Check(true) } else { Trail::Switch(s.verify) }),
+        Row::new(l.pick(texts::backup::VERIFY)).subtitle(l.pick(texts::backup::VERIFY_NOTE)).trail(Trail::Switch(s.verify)),
+        Row::new(l.among("密码加密", "密碼加密", "Password encryption"))
+            .subtitle(l.among("忘记密码将无法恢复", "忘記密碼將無法還原", "Cannot restore without the password"))
+            .trail(Trail::Switch(s.encrypt_backup)),
     ]);
     out.push(Hit { rect: options.rows[0], action: Action::Toggle(Switch::Compress) });
-    if !s.stock_backup {
-        out.push(Hit { rect: options.rows[1], action: Action::Toggle(Switch::Verify) });
-    }
+    out.push(Hit { rect: options.rows[1], action: Action::Toggle(Switch::Verify) });
+    out.push(Hit { rect: options.rows[2], action: Action::ToggleBackupEncryption });
     let mut y = widgets::footnote(&mut c, t, f, options.bottom, l.pick(texts::backup::NOTE));
     if s.only_a_internal_backup {
         y = widgets::footnote(&mut c, t, f, y, l.among(
@@ -1755,6 +1981,27 @@ pub fn backup(cx: &Ctx) -> Frame {
     let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
     out.push(Hit { rect: track, action: Action::Confirm(Confirm::Backup) });
     Frame::new(t, fit(c, t, track.y + track.h), out, l.pick(texts::page::BACKUP), top)
+}
+
+fn backup_password(cx: &Ctx, saving: bool) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let title = if saving && s.backup_password_first.is_some() {
+        l.among("再次输入备份密码", "再次輸入備份密碼", "Confirm backup password")
+    } else if saving {
+        l.among("设置备份密码", "設定備份密碼", "Set backup password")
+    } else {
+        l.among("输入备份密码", "輸入備份密碼", "Enter backup password")
+    };
+    let mut c = page(cx);
+    let mut out = Vec::new();
+    let top = t.m.content_top;
+    let label = if saving { l.among("至少 8 个字符", "至少 8 個字元", "At least 8 characters") }
+        else { l.among("备份密码（不是锁屏密码）", "備份密碼（不是鎖定畫面密碼）", "Backup password (not the screen lock)") };
+    let y = widgets::section_first(&mut c, t, f, top, label);
+    let masked = "•".repeat(s.backup_password.as_str().chars().count());
+    let (_, caret) = widgets::text_field(&mut c, t, f, y, &masked);
+    keyboard_hits(&mut c, t, f, s, l.among("继续", "繼續", "Continue"), &mut out);
+    Frame { caret: Some(caret), ..Frame::new(t, c, out, title, top) }
 }
 
 /// The backups found, newest first, to restore one; those that cannot be
@@ -1818,11 +2065,20 @@ pub fn restore_backup(cx: &Ctx) -> Frame {
                     l.among("动态", "動態", "Dynamic")
                 } else { l.among("标准", "標準", "Standard") }.into()));
             }
+            if held.encrypted {
+                facts.push((l.among("加密", "加密", "Encryption"), l.among("需要备份密码", "需要備份密碼", "Backup password required").into()));
+            }
+            if !held.images.is_empty() {
+                facts.push((l.among("导出的镜像", "匯出的映像", "Exported images"), held.images.join(", ")));
+            }
             let y = widgets::info_card(&mut c, t, f, top, &facts);
+            let images = entry.restorable_images(s);
             if held.device != i.codename {
                 widgets::footnote(&mut c, t, f, y, &texts::backup::refused::other_phone(l, &held.device))
-            } else if !entry.restorable_parts(s).contains(&true) {
-                let reason = if s.only_a_internal_backup {
+            } else if !entry.restorable_parts(s).contains(&true) && images.is_empty() {
+                let reason = if !held.images.is_empty() && !held.parts.contains(&true) {
+                    l.among("当前布局没有可恢复的自定义镜像。", "目前配置沒有可還原的自訂映像。", "No custom images can be restored on the current layout.")
+                } else if s.only_a_internal_backup {
                     l.among("分区镜像恢复需要同布局的新备份；旧版备份仅支持恢复文件。",
                         "分割區映像還原需要相同配置的新備份；舊版備份僅支援還原檔案。",
                         "Partition images require a new backup made on the same layout. Legacy backups can restore files only.")
@@ -1833,9 +2089,22 @@ pub fn restore_backup(cx: &Ctx) -> Frame {
                 let allowed = entry.restorable_parts(s);
                 let kept: Vec<usize> = (0..BACKUP_PARTS.len()).filter(|&k| allowed[k]).collect();
                 let rows: Vec<Row> = kept.iter().map(|&k| Row::new(l.pick(BACKUP_PARTS[k])).trail(Trail::Check(chosen[k]))).collect();
-                let list = widgets::list(&mut c, t, f, y, &rows);
-                out.extend(list.rows.iter().zip(&kept).map(|(&rect, &k)| Hit { rect, action: Action::RestorePart(k) }));
-                let mut y = widgets::footnote(&mut c, t, f, list.bottom, l.pick(texts::restore::OVERWRITES));
+                let mut bottom = y;
+                if !rows.is_empty() {
+                    let list = widgets::list(&mut c, t, f, bottom, &rows);
+                    out.extend(list.rows.iter().zip(&kept).map(|(&rect, &k)| Hit { rect, action: Action::RestorePart(k) }));
+                    bottom = list.bottom;
+                }
+                if !images.is_empty() {
+                    let rows: Vec<Row> = images.iter().map(|&name| Row::new(name).trail(Trail::Check(s.restore_images.contains(name)))).collect();
+                    let list = widgets::list(&mut c, t, f, bottom, &rows);
+                    out.extend(list.rows.iter().enumerate().map(|(index, &rect)| Hit { rect, action: Action::RestoreImage(index) }));
+                    bottom = widgets::footnote(&mut c, t, f, list.bottom, l.among(
+                        "仅恢复明确勾选的镜像。若提示分区在使用中，请先卸载；不同 ROM 的启动镜像与系统镜像混用可能无法开机。",
+                        "僅還原明確勾選的映像。若提示分割區使用中，請先卸載；不同 ROM 的啟動映像與系統映像混用可能無法開機。",
+                        "Only checked images are restored. Unmount partitions reported in use. Mixing boot and system images from different ROMs can prevent booting."));
+                }
+                let mut y = widgets::footnote(&mut c, t, f, bottom, l.pick(texts::restore::OVERWRITES));
                 if chosen[DATA_PART] {
                     y = widgets::footnote(&mut c, t, f, y, l.pick(texts::restore::DATA_NOTE));
                 }
@@ -2104,25 +2373,27 @@ pub fn backup_job(cx: &Ctx) -> Frame {
 /// Tools for the experienced.
 pub fn advanced(cx: &Ctx) -> Frame {
     let (t, f, l) = (cx.t, cx.f, cx.state.lang);
-    let mut c = page(cx);
+    let mut c = long_page(cx);
     let top = t.m.content_top;
     let tools = widgets::list(&mut c, t, f, top, &[
-        Row::new(l.pick(texts::page::FILES)).icon(BLUE, Icon::Folder),
         Row::new(l.pick(texts::page::TERMINAL)).icon(SLATE, Icon::Terminal),
+        #[cfg(feature = "ab")]
         Row::new(l.pick(texts::page::RELABEL)).icon(PURPLE, Icon::Shield),
         Row::new(l.pick(texts::page::FILESYSTEMS)).icon(RED, Icon::Mount),
         Row::new(l.pick(texts::page::LOGS)).icon(ORANGE, Icon::Log),
+        #[cfg(feature = "ab")]
         Row::new(l.pick(texts::page::UPDATE)).icon(GREEN, Icon::Layers).trail(Trail::Value(update_value(cx))),
     ]);
     let out = hits(&tools.rows, &[
-        Action::Open(Screen::Files),
         Action::Open(Screen::Terminal),
+        #[cfg(feature = "ab")]
         Action::Open(Screen::Relabel),
         Action::Open(Screen::Filesystems),
         Action::Open(Screen::Logs),
+        #[cfg(feature = "ab")]
         Action::Open(Screen::Update),
     ]);
-    Frame::new(t, c, out, l.pick(texts::page::ADVANCED), top)
+    Frame::new(t, fit(c, t, tools.bottom), out, l.pick(texts::page::ADVANCED), top)
 }
 
 /// Giving the data partition's files the SELinux labels the installed
@@ -2248,13 +2519,15 @@ pub fn filesystem(cx: &Ctx) -> Frame {
     }
     let y = widgets::section(&mut c, t, f, y, l.pick(texts::common::ACTIONS));
     let chosen = |action: &FsAction| s.fs_action == *action;
-    let remakes: Vec<String> = row.others.iter().map(|fs| texts::filesystems::change_to(l, fs)).collect();
+    let remakes: Vec<String> = row.others.iter().map(|fs| if row.format_only() || row.filesystem.as_ref() == Some(fs) {
+        format!("{} ({fs})", l.among("擦除并格式化", "清除並格式化", "Erase and format"))
+    } else { texts::filesystems::change_to(l, fs) }).collect();
     let made: Vec<String> = row.others.iter().map(|_| remade(row, s)).collect();
     let repair = Row::new(l.pick(texts::filesystems::REPAIR))
         .subtitle(l.pick(texts::filesystems::REPAIR_NOTE))
         .trail(Trail::Check(chosen(&FsAction::Repair)));
-    let mut shown = vec![repair];
-    let mut actions = vec![Action::ChooseFs(FsChoice::Repair)];
+    let mut shown = if row.format_only() { Vec::new() } else { vec![repair] };
+    let mut actions = if row.format_only() { Vec::new() } else { vec![Action::ChooseFs(FsChoice::Repair)] };
     for (k, fs) in row.others.iter().enumerate() {
         shown.push(Row::new(&remakes[k]).subtitle(&made[k]).trail(Trail::Check(chosen(&FsAction::Remake(fs.clone())))));
         actions.push(Action::ChooseFs(FsChoice::Remake(k)));
@@ -2270,6 +2543,12 @@ pub fn filesystem(cx: &Ctx) -> Frame {
     }
     if !row.others.is_empty() {
         y = widgets::footnote(&mut c, t, f, y, l.pick(texts::filesystems::CANT_UNDO));
+    }
+    if row.format_only() {
+        y = widgets::footnote(&mut c, t, f, y, l.among(
+            "请先卸载此分区。擦除 ROM 分区后，可能需要重新刷入 ROM 才能开机。",
+            "請先卸載此分割區。清除 ROM 分割區後，可能需要重新刷入 ROM 才能開機。",
+            "Unmount this partition first. Erasing a ROM partition may require reinstalling the ROM to boot."));
     }
     let (label, danger) = confirm_label(Confirm::Filesystem, s);
     let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
@@ -2422,7 +2701,7 @@ fn layout_progress(cx: &Ctx, work: &crate::app::PartWork) -> Frame {
     let (theme, fonts, lang) = (cx.t, cx.f, cx.state.lang);
     let mut canvas = long_page(cx);
     let top = theme.m.content_top;
-    let title = lang.among("切换分区类型", "切換分割區類型", "Switch partition layout");
+    let title = lang.among("调整分区", "調整分割區", "Change partitions");
     let stages = [
         lang.among("检查并卸载分区", "檢查並卸載分割區", "Checking and unmounting partitions"),
         lang.among("格式化 Data", "格式化 Data", "Formatting Data"),
@@ -2433,9 +2712,9 @@ fn layout_progress(cx: &Ctx, work: &crate::app::PartWork) -> Frame {
     let phase = work.layout_stage.min(stages.len() - 1);
     let (heading, detail, progress) = match &work.outcome {
         None => (title, stages[phase], phase as f32 / stages.len() as f32),
-        Some(Ok(())) => (lang.among("切换完成", "切換完成", "Layout switched"),
+        Some(Ok(())) => (lang.among("已写入，等待重启", "已寫入，等待重新啟動", "Changes written; restart required"),
             lang.among("即将重启到恢复模式", "即將重新啟動到復原模式", "Restarting into recovery"), 1.0),
-        Some(Err(_)) => (lang.among("切换失败", "切換失敗", "Layout switch failed"), stages[phase],
+        Some(Err(_)) => (lang.among("分区调整失败", "分割區調整失敗", "Partition change failed"), stages[phase],
             phase as f32 / stages.len() as f32),
     };
     let mut bottom = widgets::progress_card(&mut canvas, theme, fonts, top, heading, detail, Some(progress));
@@ -2741,6 +3020,34 @@ fn wlan_needs_rom(lang: Lang) -> &'static str {
         "Install a ROM first. Recovery WLAN needs its wireless components.")
 }
 
+fn manage_wlan(lang: Lang) -> &'static str {
+    lang.among("管理已保存的网络", "管理已儲存的網路", "Manage saved networks")
+}
+
+fn wlan_scan_group(cx: &Ctx, canvas: &mut Canvas, out: &mut Vec<Hit>, y: f32, networks: &[(usize, &Network)]) -> f32 {
+    if networks.is_empty() {
+        return y;
+    }
+    let (theme, fonts) = (cx.t, cx.f);
+    let tags: Vec<_> = networks.iter().map(|(_, network)| fmt::band_tag(network.bands)).collect();
+    let rows: Vec<_> = networks.iter().zip(&tags).map(|((_, network), tag)| {
+        let row = Row::new(&network.name).fan(fmt::signal_level(network.signal)).trail(Trail::Network {
+            locked: !matches!(network.security, Security::Open | Security::Owe),
+        });
+        match tag {
+            Some(tag) => row.tag(tag),
+            None => row,
+        }
+    }).collect();
+    let list = widgets::list(canvas, theme, fonts, y, &rows);
+    let picks: Vec<_> = networks.iter().map(|(index, _)| Action::JoinNetwork(*index)).collect();
+    out.extend(hits(&list.rows, &picks));
+    for (rect, (index, _)) in list.rows.iter().zip(networks) {
+        out.push(Hit { rect: widgets::round_button(theme, *rect), action: Action::NetworkDetails(*index) });
+    }
+    list.bottom
+}
+
 /// The WLAN switch; then the network chosen and how joining it goes, and
 /// the networks in range, strongest first.
 pub fn wlan(cx: &Ctx) -> Frame {
@@ -2752,7 +3059,9 @@ pub fn wlan(cx: &Ctx) -> Frame {
     if s.wlan_needs_rom {
         let row = widgets::list(&mut c, t, f, top, &[Row::new(l.pick(texts::page::WLAN)).trail(Trail::None)]);
         let bottom = widgets::footnote(&mut c, t, f, row.bottom, wlan_needs_rom(l));
-        return Frame::new(t, fit(c, t, bottom), out, l.pick(texts::page::WLAN), top);
+        let manage = widgets::list(&mut c, t, f, bottom + t.m.card_gap, &[Row::new(manage_wlan(l))]);
+        out.extend(hits(&manage.rows, &[Action::Open(Screen::WlanSaved)]));
+        return Frame::new(t, fit(c, t, manage.bottom), out, l.pick(texts::page::WLAN), top);
     }
     let on = !matches!(w.power, Power::Off | Power::Failed(_));
     let switch = widgets::list(&mut c, t, f, top, &[Row::new(l.pick(texts::page::WLAN)).trail(Trail::Switch(on))]);
@@ -2789,42 +3098,67 @@ pub fn wlan(cx: &Ctx) -> Frame {
                     y = widgets::footnote(&mut c, t, f, y, &note);
                 }
             }
-            let others: Vec<(usize, &Network)> =
-                w.networks.iter().enumerate().filter(|(_, n)| w.joined.as_ref().is_none_or(|j| j.ssid != n.ssid)).collect();
+            let (saved, others): (Vec<_>, Vec<_>) = w.networks.iter().enumerate()
+                .filter(|(_, network)| w.joined.as_ref().is_none_or(|joined| joined.ssid != network.ssid))
+                .partition(|(_, network)| s.saved_network(network).is_some());
+            if !saved.is_empty() {
+                y = widgets::section(&mut c, t, f, y, l.among("已保存的 WLAN", "已儲存的 WLAN", "Saved WLAN"));
+                y = wlan_scan_group(cx, &mut c, &mut out, y, &saved);
+            }
             let (below, rescan) = widgets::section_action(&mut c, t, f, y, l.pick(texts::wlan::NEARBY), l.pick(texts::wlan::REFRESH));
             out.push(Hit { rect: rescan, action: Action::Rescan });
             y = below;
-            if others.is_empty() {
+            if others.is_empty() && saved.is_empty() {
                 y = widgets::footnote(&mut c, t, f, y - t.m.dp(10.0), l.pick(texts::wlan::LOOKING)) + t.m.card_gap;
             }
-            let tags: Vec<Option<String>> = others.iter().map(|(_, n)| fmt::band_tag(n.bands)).collect();
-            let mut rows: Vec<Row> = others
-                .iter()
-                .zip(&tags)
-                .map(|((_, n), tag)| {
-                    let row = Row::new(&n.name).fan(fmt::signal_level(n.signal)).trail(Trail::Network { locked: locked(n.security) });
-                    match tag {
-                        Some(tag) => row.tag(tag),
-                        None => row,
-                    }
-                })
-                .collect();
-            // The list ends with adding a network by hand, as the stock one
-            // does.
-            rows.push(Row::new(l.pick(texts::wlan::ADD_NETWORK)).tint(t.pal.accent).trail(Trail::None));
-            let list = widgets::list(&mut c, t, f, y, &rows);
-            let mut picks: Vec<Action> = others.iter().map(|(k, _)| Action::JoinNetwork(*k)).collect();
-            picks.push(Action::AddNetwork);
-            out.extend(hits(&list.rows, &picks));
-            // The round buttons come after the rows they sit on, and a touch
-            // finds the last control under it.
-            for (rect, (k, _)) in list.rows.iter().zip(&others) {
-                out.push(Hit { rect: widgets::round_button(t, *rect), action: Action::NetworkDetails(*k) });
-            }
+            y = wlan_scan_group(cx, &mut c, &mut out, y, &others);
+            let list = widgets::list(&mut c, t, f, y + t.m.card_gap,
+                &[Row::new(l.pick(texts::wlan::ADD_NETWORK)).tint(t.pal.accent).trail(Trail::None)]);
+            out.extend(hits(&list.rows, &[Action::AddNetwork]));
             y = list.bottom;
         }
     }
-    Frame::new(t, fit(c, t, y), out, l.pick(texts::page::WLAN), top)
+    let manage = widgets::list(&mut c, t, f, y + t.m.card_gap, &[Row::new(manage_wlan(l))]);
+    out.extend(hits(&manage.rows, &[Action::Open(Screen::WlanSaved)]));
+    Frame::new(t, fit(c, t, manage.bottom), out, l.pick(texts::page::WLAN), top)
+}
+
+fn wlan_saved(cx: &Ctx) -> Frame {
+    let (theme, fonts, state, lang) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut canvas = long_page(cx);
+    let top = theme.m.content_top;
+    let mut out = Vec::new();
+    let bottom = if state.saved_wlan.is_empty() {
+        widgets::footnote(&mut canvas, theme, fonts, top,
+            lang.among("没有已保存的网络", "沒有已儲存的網路", "No saved networks"))
+    } else {
+        let mut networks: Vec<_> = state.saved_wlan.iter().enumerate().collect();
+        networks.sort_by(|(_, left), (_, right)| left.ssid.cmp(&right.ssid));
+        let names: Vec<_> = networks.iter().map(|(_, network)| String::from_utf8_lossy(&network.ssid)).collect();
+        let subtitles: Vec<_> = networks.iter().map(|(_, network)| format!("{} · {}", fmt::security(lang, network.security),
+            lang.among("点击删除保存", "點選刪除儲存", "Tap to forget"))).collect();
+        let rows: Vec<_> = names.iter().zip(&subtitles).map(|(name, subtitle)| {
+            Row::new(name.as_ref()).subtitle(subtitle)
+                .trail(Trail::None)
+        }).collect();
+        let list = widgets::list(&mut canvas, theme, fonts, top, &rows);
+        let actions: Vec<_> = networks.into_iter().map(|(index, _)| Action::ForgetSavedWlan(index)).collect();
+        out.extend(hits(&list.rows, &actions));
+        list.bottom
+    };
+    Frame::new(theme, fit(canvas, theme, bottom), out, manage_wlan(lang), top)
+}
+
+fn save_network(lang: Lang, on: bool) -> Row<'static> {
+    Row::new(lang.among("保存网络", "儲存網路", "Save network")).trail(Trail::Switch(on))
+}
+
+fn password_options(cx: &Ctx, canvas: &mut Canvas, out: &mut Vec<Hit>, y: f32) {
+    let state = cx.state;
+    let rows = [Row::new(state.lang.pick(texts::wlan::SHOW_PASSWORD)).trail(Trail::Switch(state.show_password)),
+        save_network(state.lang, state.save_network)];
+    let list = widgets::list(canvas, cx.t, cx.f, y, &rows);
+    out.extend(hits(&list.rows, &[Action::Toggle(Switch::ShowPassword), Action::ToggleSaveNetwork]));
 }
 
 /// The password of the network chosen: its name, what is typed, a switch
@@ -2838,8 +3172,7 @@ pub fn wlan_password(cx: &Ctx) -> Frame {
     let y = widgets::section_first(&mut c, t, f, top, &network.name);
     let shown = if s.show_password { s.password.clone() } else { "•".repeat(s.password.chars().count()) };
     let (y, caret) = widgets::text_field(&mut c, t, f, y, &shown);
-    let show = widgets::list(&mut c, t, f, y + t.m.card_gap, &[Row::new(l.pick(texts::wlan::SHOW_PASSWORD)).trail(Trail::Switch(s.show_password))]);
-    out.extend(hits(&show.rows, &[Action::Toggle(Switch::ShowPassword)]));
+    password_options(cx, &mut c, &mut out, y + t.m.card_gap);
     keyboard_hits(&mut c, t, f, s, l.pick(texts::wlan::CONNECT), &mut out);
     Frame { caret: Some(caret), ..Frame::new(t, c, out, l.pick(texts::wlan::ENTER_PASSWORD), top) }
 }
@@ -2872,8 +3205,7 @@ pub fn wlan_add(cx: &Ctx) -> Frame {
         if a.field == Field::Password {
             caret = typed;
         }
-        let show = widgets::list(&mut c, t, f, below + m.card_gap, &[Row::new(l.pick(texts::wlan::SHOW_PASSWORD)).trail(Trail::Switch(s.show_password))]);
-        out.extend(hits(&show.rows, &[Action::Toggle(Switch::ShowPassword)]));
+        password_options(cx, &mut c, &mut out, below + m.card_gap);
     }
     keyboard_hits(&mut c, t, f, s, l.pick(texts::wlan::CONNECT), &mut out);
     if !a.choosing {
@@ -2911,7 +3243,12 @@ pub fn wlan_network(cx: &Ctx) -> Frame {
             detail(Outline::Signal, signal, fmt::signal(l, network.signal).to_string()),
             security,
         ];
-        let y = widgets::detail_grid(&mut c, t, f, y, &items);
+        let mut y = widgets::detail_grid(&mut c, t, f, y, &items);
+        if network.security.password() {
+            let save = widgets::list(&mut c, t, f, y + t.m.card_gap, &[save_network(l, s.saved_network(network).is_some())]);
+            out.extend(hits(&save.rows, &[Action::ToggleSaveNetwork]));
+            y = save.bottom;
+        }
         return Frame::new(t, fit(c, t, y), out, title, top);
     };
     let mut items = vec![detail(Outline::Info, l.pick(texts::wlan::STATUS), fmt::joining(l, &j.stage).to_string())];
@@ -2937,9 +3274,37 @@ pub fn wlan_network(cx: &Ctx) -> Frame {
         }
     }
     let y = widgets::detail_grid(&mut c, t, f, y, &items);
-    let forget = widgets::list(&mut c, t, f, y + t.m.card_gap, &[Row::new(l.pick(texts::wlan::FORGET)).tint(t.pal.danger).trail(Trail::None)]);
-    out.extend(hits(&forget.rows, &[Action::LeaveNetwork]));
+    let mut rows = Vec::new();
+    let mut actions = Vec::new();
+    if network.security.password() {
+        rows.push(save_network(l, s.saved_network(network).is_some()));
+        actions.push(Action::ToggleSaveNetwork);
+    }
+    rows.push(Row::new(l.pick(texts::wlan::FORGET)).tint(t.pal.danger).trail(Trail::None));
+    actions.push(Action::LeaveNetwork);
+    let forget = widgets::list(&mut c, t, f, y + t.m.card_gap, &rows);
+    out.extend(hits(&forget.rows, &actions));
     Frame::new(t, fit(c, t, forget.bottom), out, title, top)
+}
+
+fn file_location_name(lang: Lang, location: FileLocation) -> &'static str {
+    match location {
+        FileLocation::Storage => lang.among("内部存储", "內部儲存空間", "Internal storage"),
+        FileLocation::Usb => lang.among("U盘", "USB 隨身碟", "USB drive"),
+        FileLocation::Root => lang.among("根目录", "根目錄", "Root directory"),
+    }
+}
+
+pub fn file_places(cx: &Ctx) -> Frame {
+    let (theme, fonts, state) = (cx.t, cx.f, cx.state);
+    let mut canvas = page(cx);
+    let top = theme.m.content_top;
+    let locations = [FileLocation::Storage, FileLocation::Usb, FileLocation::Root];
+    let rows = [Icon::Folder, Icon::UsbDrive, Icon::Folder].into_iter().zip(locations).map(|(icon, location)| {
+        Row::new(file_location_name(state.lang, location)).icon(BLUE, icon).subtitle(location.root())
+    }).collect::<Vec<_>>();
+    let card = widgets::list(&mut canvas, theme, fonts, top, &rows);
+    Frame::new(theme, fit(canvas, theme, card.bottom), hits(&card.rows, &locations.map(Action::BrowseFiles)), state.lang.pick(texts::page::FILES), top)
 }
 
 /// The file manager, every entry of the folder shown, folders first.
@@ -2947,7 +3312,8 @@ pub fn files(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     // An entry picked to copy or move goes to the folder shown, from the
     // bar held at the bottom.
-    let dock = s.clip.as_ref().map(|clip| {
+    let available = s.file_location.available(s);
+    let dock = s.clip.as_ref().filter(|_| available).map(|clip| {
         let go = l.pick(match clip.op {
             FileOp::Copy => texts::files::COPY_HERE,
             FileOp::Move => texts::files::MOVE_HERE,
@@ -2955,9 +3321,21 @@ pub fn files(cx: &Ctx) -> Frame {
         let (canvas, rects) = widgets::dock_bar(t, f, files::page(t), &[l.pick(texts::common::CANCEL), go]);
         Dock { canvas, hits: hits(&rects, &[Action::Unpick, Action::Paste]) }
     });
-    let button = Some((widgets::Glyph::Terminal, Action::TerminalHere));
-    let root = l.pick(texts::files::ROOT);
-    Frame { dock, button, ..listing(cx, &s.files, root, None, l.pick(texts::files::NONE), Action::OpenEntry, l.pick(texts::page::FILES)) }
+    let button = available.then_some((widgets::Glyph::Terminal, Action::TerminalHere));
+    let root = if s.file_location == FileLocation::Root { l.pick(texts::files::ROOT) } else { file_location_name(l, s.file_location) };
+    let path = if s.file_location == FileLocation::Root { s.files.path.as_str() } else {
+        s.files.path.strip_prefix(s.file_location.root()).unwrap_or("").trim_start_matches('/')
+    };
+    let detail;
+    let absent = match (s.file_location, &s.usb_drive) {
+        (FileLocation::Usb, None) => Some((l.pick(texts::choose::NO_USB_DRIVE), l.pick(texts::choose::CONNECT_USB_DRIVE))),
+        (FileLocation::Usb, Some(UsbDrive::Unreadable(why))) => {
+            detail = texts::choose::usb_drive_format(l, why);
+            Some((l.pick(texts::usb_drive::UNREADABLE), detail.as_str()))
+        }
+        _ => None,
+    };
+    Frame { dock, button, ..listing(cx, &s.files, root, path, absent, l.pick(texts::files::NONE), Action::OpenEntry, l.pick(texts::page::FILES)) }
 }
 
 /// A place's folders and the files in them that can be installed, to
@@ -2975,7 +3353,8 @@ pub fn choose(cx: &Ctx, place: Place) -> Frame {
         _ => None,
     };
     let empty = l.pick(texts::choose::NONE);
-    listing(cx, s.folder(Screen::Choose(place)), place_name(l, place), absent, empty, Action::ChooseEntry, l.pick(texts::choose::TITLE))
+    let folder = s.folder(Screen::Choose(place));
+    listing(cx, folder, place_name(l, place), &folder.path, absent, empty, Action::ChooseEntry, l.pick(texts::choose::TITLE))
 }
 
 /// A folder laid out as the stock file manager lays one out: the path as
@@ -2987,6 +3366,7 @@ fn listing(
     cx: &Ctx,
     folder: &Folder,
     top: &str,
+    path: &str,
     absent: Option<(&str, &str)>,
     empty: &str,
     action: fn(usize) -> Action,
@@ -3010,7 +3390,7 @@ fn listing(
         }
         (None, Ok(entries)) => Some(files::rows(t, f, entries, action)),
     };
-    let pinned = Some(files::strip(t, f, top, &folder.path));
+    let pinned = Some(files::strip(t, f, top, path));
     Frame { bg, rows, pinned, ..Frame::new(t, c, Vec::new(), title, t.m.dp(files::STRIP_TOP_DP)) }
 }
 
@@ -3018,6 +3398,17 @@ fn listing(
 /// drawn as the row comes into view.
 pub fn row(screen: Screen, cx: &Ctx, i: usize, c: &mut Canvas) {
     match screen {
+        Screen::Wallpaper => {
+            let (t, f, s) = (cx.t, cx.f, cx.state);
+            let name = &s.wallpapers.as_ref().expect("listed wallpapers")[i];
+            c.clear(t.pal.bg);
+            let selected = s.wallpaper.as_ref().is_some_and(|(current, _)| current == name);
+            let detail = if selected { s.lang.among("已应用", "已套用", "Applied") } else { "" };
+            let width = c.w as f32 - 2.0 * t.m.margin;
+            c.fill_round_rect(t.m.margin, t.m.dp(3.0), width, c.h as f32 - t.m.dp(6.0), t.m.dp(12.0), t.pal.card);
+            c.text_vc(&f.body, name, t.m.margin + t.m.dp(12.0), c.h as f32 * 0.4, t.m.dp(16.0), t.pal.text, Some(width - t.m.dp(24.0)));
+            c.text_vc(&f.body, detail, t.m.margin + t.m.dp(12.0), c.h as f32 * 0.73, t.m.dp(12.0), t.pal.subtitle, Some(width - t.m.dp(24.0)));
+        }
         Screen::Files | Screen::Choose(_) => {
             let folder = cx.state.folder(screen);
             let entries = folder.entries.as_ref().expect("a folder listed draws its rows");

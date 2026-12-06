@@ -18,6 +18,31 @@ pub fn ice_descriptor(raw: &[u8]) -> Result<[u8; DESCRIPTOR_BYTES]> {
     Ok(hash[..DESCRIPTOR_BYTES].try_into().expect("eight bytes"))
 }
 
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn legacy_mode_needs_policy_check(mode: &str) -> Result<bool> {
+    match mode.trim() {
+        "ice:aes-256-cts:v1+wrappedkey_v0" | "ice:aes-256-cts:aes-256-heh" => Ok(false),
+        "aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized+wrappedkey_v0" => Ok(true),
+        other => bail!("unsupported legacy vold encryption mode {other:?}"),
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+fn matches_ice_policy(policy: &[u8], descriptor: &[u8; DESCRIPTOR_BYTES]) -> bool {
+    const V1_ON_DISK: u8 = 0;
+    const QCOM_PRIVATE: u8 = 127;
+    const AES_256_CTS: u8 = 4;
+    matches!(policy, [V1_ON_DISK, QCOM_PRIVATE, AES_256_CTS, _, name @ ..] if name == descriptor)
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn has_ice_policy(dir: &Path, descriptor: &[u8; DESCRIPTOR_BYTES]) -> Result<bool> {
+    let folder = std::fs::File::open(dir).with_context(|| format!("open {}", dir.display()))?;
+    let Some(policy) = read_policy(dir, &folder)? else { return Ok(false) };
+    let size = u64::from_ne_bytes(policy[..8].try_into().expect("eight bytes"));
+    Ok(size == 12 && matches_ice_policy(&policy[8..20], descriptor))
+}
+
 #[cfg(target_os = "android")]
 pub fn add_ice_key(mount: &Path, raw: &[u8], descriptor: &[u8; DESCRIPTOR_BYTES]) -> Result<()> {
     install_key(mount, raw, true, 1, descriptor)?;
@@ -58,23 +83,37 @@ fn install_key(mount: &Path, raw: &[u8], wrapped: bool, specifier: u32, name: &[
     Ok(name)
 }
 
-/// Whether the names and contents under `dir` read as they are: it is not
-/// encrypted, or the key it is encrypted with is in the kernel. A user's
-/// own files read only once that user's key is let in.
+#[cfg(any(target_os = "android", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Access {
+    Unencrypted,
+    Locked,
+    Unlocked,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl Access {
+    pub(crate) fn readable(self) -> bool {
+        !matches!(self, Self::Locked)
+    }
+
+    pub(crate) fn encrypted_open(self, dir: &Path) -> Result<bool> {
+        match self {
+            Self::Unencrypted => bail!("{} has no file-encryption policy; start the installed ROM and verify that it initializes encrypted storage", dir.display()),
+            Self::Locked => Ok(false),
+            Self::Unlocked => Ok(true),
+        }
+    }
+}
+
 #[cfg(target_os = "android")]
-pub fn unlocked(dir: &Path) -> Result<bool> {
+fn read_policy(dir: &Path, folder: &std::fs::File) -> Result<Option<[u8; 32]>> {
     use std::os::fd::AsRawFd;
     const GET_POLICY: u32 = 0xc009_6616;
-    const GET_KEY_STATUS: u32 = 0xc080_661a;
-    /// How the first kind of policy names its key, and how the second does.
-    const BY_DESCRIPTOR: u32 = 1;
-    const BY_IDENTIFIER: u32 = 2;
     /// The second kind of policy is the largest: its version, three bytes
     /// of how it encrypts, four reserved, and the key's name.
     const POLICY_BYTES: usize = 24;
-    const PRESENT: u32 = 2;
 
-    let folder = std::fs::File::open(dir).with_context(|| format!("open {}", dir.display()))?;
     let mut policy = [0u8; 8 + POLICY_BYTES];
     policy[..8].copy_from_slice(&(POLICY_BYTES as u64).to_ne_bytes());
     if unsafe { libc::ioctl(folder.as_raw_fd(), GET_POLICY as libc::Ioctl, policy.as_mut_ptr()) } != 0 {
@@ -83,10 +122,29 @@ pub fn unlocked(dir: &Path) -> Result<bool> {
         // the means to encrypt any, as one that holds a partition the
         // phone keeps plain may be.
         if matches!(e.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) {
-            return Ok(true);
+            return Ok(None);
         }
         return Err(e).with_context(|| format!("read how {} is encrypted", dir.display()));
     }
+    Ok(Some(policy))
+}
+
+/// Whether `dir` is readable, including directories that were never encrypted.
+#[cfg(target_os = "android")]
+pub fn unlocked(dir: &Path) -> Result<bool> {
+    Ok(access(dir)?.readable())
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn access(dir: &Path) -> Result<Access> {
+    use std::os::fd::AsRawFd;
+    const GET_KEY_STATUS: u32 = 0xc080_661a;
+    const BY_DESCRIPTOR: u32 = 1;
+    const BY_IDENTIFIER: u32 = 2;
+    const PRESENT: u32 = 2;
+
+    let folder = std::fs::File::open(dir).with_context(|| format!("open {}", dir.display()))?;
+    let Some(policy) = read_policy(dir, &folder)? else { return Ok(Access::Unencrypted) };
     let mut status = [0u8; 128];
     match policy[8] {
         0 => {
@@ -102,7 +160,31 @@ pub fn unlocked(dir: &Path) -> Result<bool> {
     if unsafe { libc::ioctl(folder.as_raw_fd(), GET_KEY_STATUS as libc::Ioctl, status.as_mut_ptr()) } != 0 {
         return Err(std::io::Error::last_os_error()).with_context(|| format!("ask whether the key for {} is in", dir.display()));
     }
-    Ok(u32::from_ne_bytes(status[64..68].try_into().expect("four bytes")) == PRESENT)
+    Ok(if u32::from_ne_bytes(status[64..68].try_into().expect("four bytes")) == PRESENT {
+        Access::Unlocked
+    } else {
+        Access::Locked
+    })
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+
+    #[test]
+    fn plaintext_is_not_an_unlocked_encrypted_directory() {
+        let dir = Path::new("/data/media/0");
+        assert!(Access::Unencrypted.encrypted_open(dir).unwrap_err().to_string().contains("no file-encryption policy"));
+        assert!(!Access::Locked.encrypted_open(dir).unwrap());
+        assert!(Access::Unlocked.encrypted_open(dir).unwrap());
+    }
+
+    #[test]
+    fn plaintext_and_unlocked_directories_are_readable_but_locked_ones_are_not() {
+        assert!(Access::Unencrypted.readable());
+        assert!(Access::Unlocked.readable());
+        assert!(!Access::Locked.readable());
+    }
 }
 
 /// Whether what a phone says about how it encrypts its files means the
@@ -124,6 +206,34 @@ pub fn recorded_name(path: &Path) -> Result<[u8; NAME_BYTES]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_observed_recovery_mode_can_try_the_ice_policy_fallback() {
+        assert!(!legacy_mode_needs_policy_check("ice:aes-256-cts:v1+wrappedkey_v0").unwrap());
+        assert!(!legacy_mode_needs_policy_check("ice:aes-256-cts:aes-256-heh\n").unwrap());
+        assert!(legacy_mode_needs_policy_check("aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized+wrappedkey_v0").unwrap());
+        assert!(legacy_mode_needs_policy_check("ice:aes-256-cts:v2+wrappedkey_v0").is_err());
+        assert!(legacy_mode_needs_policy_check("aes-256-xts:aes-256-cts:aes-256-heh").is_err());
+        assert!(legacy_mode_needs_policy_check("aes-256-xts:aes-256-cts:v2+inlinecrypt_optimized").is_err());
+    }
+
+    #[test]
+    fn ice_fallback_requires_the_v1_cipher_pair_and_same_descriptor() {
+        let descriptor = [0x42; DESCRIPTOR_BYTES];
+        let mut policy = [0, 127, 4, 0, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42, 0x42];
+        assert!(matches_ice_policy(&policy, &descriptor));
+        assert!(!matches_ice_policy(&policy, &[0x24; DESCRIPTOR_BYTES]));
+        assert!(!matches_ice_policy(&[], &descriptor));
+        assert!(!matches_ice_policy(&policy[..11], &descriptor));
+        policy[0] = 2;
+        assert!(!matches_ice_policy(&policy, &descriptor));
+        policy[0] = 0;
+        policy[1] = 1;
+        assert!(!matches_ice_policy(&policy, &descriptor));
+        policy[1] = 127;
+        policy[2] = 5;
+        assert!(!matches_ice_policy(&policy, &descriptor));
+    }
 
     #[test]
     fn ice_descriptor_uses_only_the_boot_stable_half() {

@@ -7,12 +7,16 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["runtime"]
+runtime = ["dep:prost", "dep:skyward-lp", "dep:skyward-binder"]
+
 [dependencies]
 anyhow = { workspace = true }
 libc = { workspace = true }
-prost = "0.14.4"
+prost = { version = "0.14.4", optional = true }
 skyward-block = { path = "../skyward-block" }
-skyward-lp = { path = "../skyward-lp" }
+skyward-lp = { path = "../skyward-lp", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
-skyward-binder = { path = "../skyward-binder" }
+skyward-binder = { path = "../skyward-binder", optional = true }

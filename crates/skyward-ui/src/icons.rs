@@ -54,6 +54,7 @@ pub enum Icon {
     More,
     /// A folder, as the stock Settings shows file transfer.
     Folder,
+    Wallpaper,
     /// A page with three lines of text cut out of it.
     Log,
     /// A shield with a tick, as the stock Settings' security status shows
@@ -305,6 +306,12 @@ const FOLDER: &[Part] = &[add(Shape::Fill(
 /// across; on a tile it is drawn as wide as the widest stock glyphs.
 const FOLDER_SCALE: f32 = 18.6 / 21.0;
 
+const WALLPAPER: &[Part] = &[
+    add(Shape::Line("M8,7.2H20A2.3,2.3 0 0 1 22.3,9.5V18.5A2.3,2.3 0 0 1 20,20.8H8A2.3,2.3 0 0 1 5.7,18.5V9.5A2.3,2.3 0 0 1 8,7.2Z", 1.8)),
+    add(Shape::Line("M8.6,17.6L12.1,13.8L15.2,17.2L17.2,15.1L19.5,17.6", 1.6)),
+    add(Shape::Fill("M16.5,11.6A1.4,1.4 0 1 1 19.3,11.6A1.4,1.4 0 1 1 16.5,11.6Z")),
+];
+
 const LOG: &[Part] = &[
     add(Shape::Fill("M10.3,4.8H17.7A3,3 0 0 1 20.7,7.8V20.2A3,3 0 0 1 17.7,23.2H10.3A3,3 0 0 1 7.3,20.2V7.8A3,3 0 0 1 10.3,4.8Z")),
     cut(Shape::Line("M10.6,10H17.4", 1.8)),
@@ -366,6 +373,7 @@ fn outline(icon: Icon) -> (&'static [Part], f32) {
         Icon::Lock => (LOCK, 1.0),
         Icon::More => (MORE, 1.0),
         Icon::Folder => (FOLDER, FOLDER_SCALE),
+        Icon::Wallpaper => (WALLPAPER, 1.0),
         Icon::Log => (LOG, 1.0),
         Icon::Shield => (SHIELD, 1.0),
         Icon::Wlan => (WLAN, 1.0),
@@ -500,7 +508,7 @@ fn path(d: &str) -> tiny_skia::Path {
 mod tests {
     use super::*;
 
-    const ALL: [Icon; 22] = [
+    const ALL: [Icon; 23] = [
         Icon::Install,
         Icon::Backup,
         Icon::Restore,
@@ -518,6 +526,7 @@ mod tests {
         Icon::Lock,
         Icon::More,
         Icon::Folder,
+        Icon::Wallpaper,
         Icon::Log,
         Icon::Shield,
         Icon::Wlan,

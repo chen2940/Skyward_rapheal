@@ -7,6 +7,10 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["ab"]
+ab = ["skyward-info/ab", "skyward-vab/runtime", "dep:skyward-systems"]
+
 [dependencies]
 abootimg-oxide = "0.5.2"
 android-sparse-image = "0.2.0"
@@ -23,11 +27,11 @@ sha1 = { version = "0.10.7", features = ["oid"] }
 sha2 = { version = "0.10.9", features = ["oid"] }
 skyward-block = { path = "../skyward-block" }
 skyward-config = { path = "../skyward-config" }
-skyward-info = { path = "../skyward-info" }
+skyward-info = { path = "../skyward-info", default-features = false }
 skyward-lp = { path = "../skyward-lp" }
 skyward-sys = { path = "../skyward-sys" }
-skyward-systems = { path = "../skyward-systems" }
-skyward-vab = { path = "../skyward-vab" }
+skyward-systems = { path = "../skyward-systems", optional = true }
+skyward-vab = { path = "../skyward-vab", default-features = false }
 x509-cert = "0.2.5"
 zerocopy = { version = "0.8.63", features = ["derive"] }
 zip = { version = "9.1.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
@@ -35,4 +39,7 @@ zstd = { version = "0.14.3", default-features = false }
 
 [dev-dependencies]
 skyward-bootimg = { path = "../skyward-bootimg" }
+tempfile = "3.27.0"
+
+[target.'cfg(target_os = "android")'.dependencies]
 tempfile = "3.27.0"

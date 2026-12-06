@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 #[cfg(target_os = "android")]
 use skyward_block::{devnum, erase, fstab, mount, probe, size_bytes, tools};
-use skyward_lp::raphael::{BOOTSTRAP_BYTES, STANDARD_WAITING, bootstrap, is_empty_layout};
+use skyward_lp::raphael::{BOOTSTRAP_BYTES, STANDARD_WAITING, bootstrap};
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 #[cfg(target_os = "android")]
@@ -19,6 +19,65 @@ pub fn standard_waiting(system: &File) -> Result<bool> {
     system.read_exact_at(&mut tail, marker.len() as u64)?;
     ensure!(tail.iter().all(|&byte| byte == 0), "Raphael standard layout preparation is incomplete");
     Ok(true)
+}
+
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+fn mount_cmdline_view(view: &str) -> Result<()> {
+    use std::ffi::CString;
+    use std::io::{self, Write};
+    use std::os::unix::{ffi::OsStrExt, fs::PermissionsExt};
+    use std::ptr::null;
+
+    let mut file = tempfile::Builder::new().prefix(".skyward-cmdline-").tempfile_in("/dev")
+        .context("create the Raphael command-line view")?;
+    file.write_all(view.as_bytes()).context("write the Raphael command-line view")?;
+    file.as_file().set_permissions(std::fs::Permissions::from_mode(0o444))?;
+    let source = CString::new(file.path().as_os_str().as_bytes())?;
+    let target = c"/proc/cmdline".as_ptr();
+    if unsafe { libc::mount(source.as_ptr(), target, null(), libc::MS_BIND, null()) } != 0 {
+        return Err(io::Error::last_os_error()).context("publish the Raphael command-line view");
+    }
+    let setup = (|| {
+        let flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY | libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+        if unsafe { libc::mount(null(), target, null(), flags, null()) } != 0 {
+            return Err(io::Error::last_os_error()).context("make the Raphael command-line view read-only");
+        }
+        file.close().context("unlink the Raphael command-line source")?;
+        ensure!(std::fs::read_to_string("/proc/cmdline")? == view, "Raphael command-line view did not read back");
+        Ok(())
+    })();
+    if setup.is_err() {
+        unsafe { libc::umount2(target, libc::MNT_DETACH) };
+    }
+    setup
+}
+
+#[cfg(target_os = "android")]
+pub fn publish_cmdline(dynamic: bool) -> Result<()> {
+    let original = std::fs::read_to_string("/proc/cmdline").context("read Raphael command line")?;
+    if let Some(view) = skyward_config::raphael_layout_cmdline(&original, dynamic)? {
+        mount_cmdline_view(&view)?;
+    }
+    if dynamic && skyward_sys::prop("ro.boot.super_partition").is_none()
+        && let Err(error) = skyward_sys::set_prop("ro.boot.super_partition", "system") {
+        let _ = skyward_sys::kmsg(&format!("Raphael: could not publish the legacy super partition property: {error:#}"));
+    }
+    Ok(())
+}
+
+pub fn verify_pending_vendor(vendor: &File) -> Result<()> {
+    let mut prefix = vec![0; BOOTSTRAP_BYTES];
+    vendor.read_exact_at(&mut prefix, 0)?;
+    ensure!(prefix.iter().all(|&byte| byte == 0), "Raphael pending layout has an incomplete vendor header");
+    Ok(())
+}
+
+pub fn verify_pending_dynamic(system: &File, capacities: [u64; 2]) -> Result<()> {
+    let expected = bootstrap(capacities)?;
+    let mut prefix = vec![0; expected.len()];
+    system.read_exact_at(&mut prefix, 0)?;
+    ensure!(prefix == expected, "Raphael pending dynamic header has incomplete or inconsistent LP copies");
+    Ok(())
 }
 
 #[cfg(target_os = "android")]
@@ -39,7 +98,7 @@ pub fn use_waiting_fstab(dynamic: bool) -> Result<()> {
 }
 
 #[cfg(target_os = "android")]
-fn claim(device: &Path) -> Result<File> {
+pub(crate) fn claim(device: &Path) -> Result<File> {
     ensure!(mount::points_of(devnum(device)?)?.is_empty(), "{} is still mounted", device.display());
     OpenOptions::new().read(true).write(true).custom_flags(libc::O_EXCL).open(device)
         .with_context(|| format!("claim {} exclusively", device.display()))
@@ -85,7 +144,7 @@ impl<'a> LayoutHeaders<'a> {
     }
 }
 
-fn target_header(dynamic: bool, capacities: [u64; 2]) -> Result<Vec<u8>> {
+pub(crate) fn target_header(dynamic: bool, capacities: [u64; 2]) -> Result<Vec<u8>> {
     if dynamic {
         bootstrap(capacities)
     } else {
@@ -95,11 +154,10 @@ fn target_header(dynamic: bool, capacities: [u64; 2]) -> Result<Vec<u8>> {
     }
 }
 
-fn verify_layout(system: &File, dynamic: bool, capacities: [u64; 2]) -> Result<()> {
+fn verify_layout(system: &File, vendor: &File, dynamic: bool, capacities: [u64; 2]) -> Result<()> {
+    verify_pending_vendor(vendor)?;
     if dynamic {
-        for slot in 0..2 {
-            ensure!(is_empty_layout(&skyward_lp::read_from(system, slot)?, capacities), "new Raphael LP slot {slot} did not validate");
-        }
+        verify_pending_dynamic(system, capacities)?;
     } else {
         ensure!(standard_waiting(system)?, "new Raphael standard header did not validate");
     }
@@ -113,13 +171,34 @@ pub(crate) fn battery_ready() -> Result<bool> {
 
 #[cfg(target_os = "android")]
 pub fn switch(current: &skyward_config::DeviceConfig, dynamic: bool, mut stage: impl FnMut(usize)) -> Result<()> {
-    use crate::standalone::{device, present, select_raphael_layout};
+    ensure!(current.raphael_retrofit != dynamic, "choose a different Raphael layout first");
     stage(0);
-    ensure!(current.raphael_dual_layout && current.raphael_retrofit != dynamic, "choose a different Raphael layout first");
+    release(current)?;
+    initialize(dynamic, false, &mut stage)
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn release(current: &skyward_config::DeviceConfig) -> Result<()> {
+    use crate::standalone::select_raphael_layout;
+    ensure!(current.raphael_dual_layout, "Raphael dual layout required");
     ensure!(battery_ready()?, "at least 40% battery is required to switch partition layout");
     let actual = select_raphael_layout(current.clone())?;
     ensure!(actual.raphael_retrofit == current.raphael_retrofit, "the Raphael layout changed since Recovery started");
+    if actual.raphael_retrofit {
+        crate::retrofit::require_two_backings("layout switching")?;
+    }
     ensure!(crate::raphael_keys::old_userdata_targets()?.is_none(), "save the relocated original userdata before switching layouts");
+    if current.raphael_retrofit {
+        crate::retrofit::release_for_install(current.firmware.as_ref().map(|firmware| firmware.partition.as_str()))?;
+    } else {
+        crate::standalone::release_for_install()?;
+    }
+    crate::wipe::release_data()
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn initialize(dynamic: bool, reset_cust: bool, mut stage: impl FnMut(usize)) -> Result<()> {
+    use crate::standalone::{device, present};
     let system_path = device("system")?;
     let vendor_path = device("vendor")?;
     let data = device("userdata")?;
@@ -136,12 +215,6 @@ pub fn switch(current: &skyward_config::DeviceConfig, dynamic: bool, mut stage: 
     if metadata.is_some() {
         tools::find("mke2fs")?;
     }
-    if current.raphael_retrofit {
-        crate::retrofit::release_for_install(current.firmware.as_ref().map(|firmware| firmware.partition.as_str()))?;
-    } else {
-        crate::standalone::release_for_install()?;
-    }
-    crate::wipe::release_data()?;
     if let Some(metadata) = &metadata
         && let Some(visible) = mount::visible(Path::new("/metadata"))? {
         ensure!(visible.device == devnum(metadata)? && visible.root == Path::new("/"), "unexpected mount at /metadata");
@@ -152,6 +225,11 @@ pub fn switch(current: &skyward_config::DeviceConfig, dynamic: bool, mut stage: 
     drop(claim(&data)?);
     if let Some(metadata) = &metadata {
         drop(claim(metadata)?);
+    }
+    if reset_cust {
+        let cust = device("cust")?;
+        ensure!(numbers.insert(devnum(&cust)?), "cust aliases another Raphael partition");
+        verified_prefix(&claim(&cust)?, &vec![0; BOOTSTRAP_BYTES]).context("clear the old cust filesystem header")?;
     }
 
     let headers = LayoutHeaders::read(&system_device, &vendor_device)?;
@@ -175,7 +253,7 @@ pub fn switch(current: &skyward_config::DeviceConfig, dynamic: bool, mut stage: 
     stage(3);
     headers.write(&next, || {
         stage(4);
-        verify_layout(&system_device, dynamic, capacities)
+        verify_layout(&system_device, &vendor_device, dynamic, capacities)
     })
 }
 
@@ -183,6 +261,49 @@ pub fn switch(current: &skyward_config::DeviceConfig, dynamic: bool, mut stage: 
 mod tests {
     use super::*;
     use skyward_lp::raphael::LEGACY_CAPACITIES;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires CAP_SYS_ADMIN in a private mount namespace"]
+    fn proc_cmdline_reports_the_layout_after_each_switch() -> Result<()> {
+        use std::io;
+        use std::ptr::null;
+        ensure!(unsafe { libc::unshare(libc::CLONE_NEWNS) } == 0, "{}", io::Error::last_os_error());
+        ensure!(unsafe { libc::mount(null(), c"/".as_ptr(), null(), libc::MS_REC | libc::MS_PRIVATE, null()) } == 0,
+            "{}", io::Error::last_os_error());
+        let original = std::fs::read_to_string("/proc/cmdline")?;
+        for dynamic in [true, false, true, false] {
+            let view = skyward_config::raphael_layout_cmdline(&original, dynamic)?;
+            if let Some(view) = &view {
+                mount_cmdline_view(view)?;
+                assert_eq!(std::fs::OpenOptions::new().write(true).open("/proc/cmdline").unwrap_err().raw_os_error(), Some(libc::EROFS));
+            }
+            assert_eq!(std::fs::read_to_string("/proc/cmdline")?.contains(skyward_config::RAPHAEL_SUPER_ARG), dynamic);
+            if view.is_some() {
+                ensure!(unsafe { libc::umount(c"/proc/cmdline".as_ptr()) } == 0, "{}", io::Error::last_os_error());
+            }
+            assert_eq!(std::fs::read_to_string("/proc/cmdline")?, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pending_dynamic_requires_valid_backup_copies_even_when_primary_reads() -> Result<()> {
+        let system = tempfile::tempfile()?;
+        let header = bootstrap(LEGACY_CAPACITIES)?;
+        system.write_all_at(&header, 0)?;
+        let geometry = skyward_lp::read_from(&system, 0)?.geometry;
+        let backup_slot_zero = 12_288 + u64::from(geometry.metadata_slot_count) * u64::from(geometry.metadata_max_size);
+        for offset in [8192, backup_slot_zero, backup_slot_zero + u64::from(geometry.metadata_max_size)] {
+            let original = header[offset as usize];
+            system.write_all_at(&[original ^ 0xff], offset)?;
+            assert!(skyward_lp::read_from(&system, 0)?.damaged.is_empty());
+            assert!(skyward_lp::read_from(&system, 1)?.damaged.is_empty());
+            assert!(verify_pending_dynamic(&system, LEGACY_CAPACITIES).is_err());
+            system.write_all_at(&[original], offset)?;
+        }
+        verify_pending_dynamic(&system, LEGACY_CAPACITIES)
+    }
 
     #[test]
     fn layout_headers_verify_both_targets_and_restore_both_prefixes_after_a_failed_check() -> Result<()> {
@@ -197,21 +318,24 @@ mod tests {
             file.read_exact_at(&mut bytes, 0)?;
             Ok(bytes)
         };
-        for dynamic in [true, false] {
+        for dynamic in [true, false, true] {
             let headers = LayoutHeaders::read(&system, &vendor)?;
             let next = target_header(dynamic, LEGACY_CAPACITIES)?;
             let mut invalid = next.clone();
             invalid.fill(0xff);
-            let failed = headers.write(&invalid, || verify_layout(&system, dynamic, LEGACY_CAPACITIES));
+            let failed = headers.write(&invalid, || verify_layout(&system, &vendor, dynamic, LEGACY_CAPACITIES));
             assert!(failed.is_err());
             assert_eq!(read_back(&system)?, system_before);
             assert_eq!(read_back(&vendor)?, vendor_before);
 
-            headers.write(&next, || verify_layout(&system, dynamic, LEGACY_CAPACITIES))?;
+            headers.write(&next, || verify_layout(&system, &vendor, dynamic, LEGACY_CAPACITIES))?;
             system_before[..BOOTSTRAP_BYTES].copy_from_slice(&next);
             vendor_before[..BOOTSTRAP_BYTES].fill(0);
             assert_eq!(read_back(&system)?, system_before);
             assert_eq!(read_back(&vendor)?, vendor_before);
+            vendor.write_all_at(&[0x01], 8)?;
+            assert!(verify_layout(&system, &vendor, dynamic, LEGACY_CAPACITIES).is_err());
+            vendor.write_all_at(&[0x00], 8)?;
         }
         Ok(())
     }

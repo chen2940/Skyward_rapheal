@@ -89,6 +89,59 @@ mod tests {
     use crate::app::testing::*;
 
     #[test]
+    fn raphael_capacity_can_be_changed_without_switching_either_layout() {
+        let (fonts, info) = (fonts(), info());
+        for dynamic in [false, true] {
+            let mut app = App::new(Screen::PartitionLayout, W, H, PPD);
+            app.state.raphael_layout = Some(dynamic);
+            app.state.layout_resize_choices = [Some(false), Some(true)];
+            app.state.layout_resize_valid = [false, true, true, true];
+            app.refresh();
+            assert!(app.confirmed(Confirm::SwitchLayout, 0).is_empty());
+            for (partition, changes) in [(LayoutCapacity::Cust, [None, Some(true)]), (LayoutCapacity::System, [Some(false), None])] {
+                assert!(tap(&mut app, &fonts, &info, Action::LayoutResize(partition)).is_empty());
+                assert_eq!(swipe(&mut app, &fonts, &info, Confirm::SwitchLayout),
+                    vec![Effect::ResizeLayout { dynamic, changes }]);
+                assert!(app.confirmed(Confirm::SwitchLayout, 0).is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn raphael_layout_target_does_not_change_the_selected_capacity_operation() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = App::new(Screen::PartitionLayout, W, H, PPD);
+        app.state.raphael_layout = Some(false);
+        app.state.layout_resize_choices = [Some(false), Some(false)];
+        app.state.layout_resize_valid = [false, true, true, true];
+        app.refresh();
+        assert!(tap(&mut app, &fonts, &info, Action::LayoutResize(LayoutCapacity::Cust)).is_empty());
+        assert!(tap(&mut app, &fonts, &info, Action::LayoutResize(LayoutCapacity::System)).is_empty());
+        assert!(tap(&mut app, &fonts, &info, Action::LayoutTarget(true)).is_empty());
+        assert_eq!(app.state.layout_resize, [true, true]);
+        assert_eq!(swipe(&mut app, &fonts, &info, Confirm::SwitchLayout),
+            vec![Effect::ResizeLayout { dynamic: true, changes: [Some(false), Some(false)] }]);
+    }
+
+    #[test]
+    fn raphael_refuses_an_unsafe_combination_instead_of_switching_layout() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = App::new(Screen::PartitionLayout, W, H, PPD);
+        app.state.raphael_layout = Some(false);
+        app.state.layout_resize_choices = [Some(false), Some(false)];
+        app.state.layout_resize_valid = [false, true, true, false];
+        app.refresh();
+        tap(&mut app, &fonts, &info, Action::LayoutTarget(true));
+        tap(&mut app, &fonts, &info, Action::LayoutResize(LayoutCapacity::Cust));
+        tap(&mut app, &fonts, &info, Action::LayoutResize(LayoutCapacity::System));
+        assert!(!app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::Confirm(Confirm::SwitchLayout)));
+        assert!(app.confirmed(Confirm::SwitchLayout, 0).is_empty());
+        tap(&mut app, &fonts, &info, Action::LayoutResize(LayoutCapacity::Cust));
+        assert_eq!(swipe(&mut app, &fonts, &info, Confirm::SwitchLayout),
+            vec![Effect::ResizeLayout { dynamic: true, changes: [Some(false), None] }]);
+    }
+
+    #[test]
     fn swiping_the_knob_reboots_to_the_chosen_target() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Reboot, W, H, PPD);

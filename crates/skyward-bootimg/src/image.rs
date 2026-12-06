@@ -63,6 +63,21 @@ impl BootImage {
         Ok(())
     }
 
+    pub fn update_recovery_cmdline(&mut self, update: impl FnOnce(&str) -> Result<Option<String>>) -> Result<()> {
+        let Layout::Legacy { header, .. } = &mut self.layout else {
+            bail!("editing the recovery cmdline requires a v1 boot header");
+        };
+        let end = header.cmdline.iter().position(|&byte| byte == 0).unwrap_or(header.cmdline.len());
+        ensure!(header.cmdline[end..].iter().all(|&byte| byte == 0), "unsupported split recovery cmdline");
+        let original = std::str::from_utf8(&header.cmdline[..end]).context("read recovery cmdline")?;
+        if let Some(replacement) = update(original)? {
+            ensure!(replacement.len() < header.cmdline.len() && !replacement.contains('\0'), "invalid recovery cmdline length or contents");
+            header.cmdline.fill(0);
+            header.cmdline[..replacement.len()].copy_from_slice(replacement.as_bytes());
+        }
+        Ok(())
+    }
+
     /// Read the image format used by standalone recovery partitions as well
     /// as modern images. Dual-system boot handling uses `parse` instead.
     pub fn read_recovery(path: &Path) -> Result<Self> {
@@ -222,5 +237,32 @@ mod tests {
         assert_eq!(&output[44..48], &raw_reference[44..48]);
         assert_eq!(&output[PAGE..PAGE + 3], b"elf");
         assert_eq!(&output[PAGE * 2..PAGE * 2 + 3], b"old");
+    }
+
+    #[test]
+    fn repacking_a_v1_cmdline_clears_the_old_bytes_and_keeps_the_payload() -> Result<()> {
+        let mut raw = vec![0; PAGE * 3];
+        raw[..8].copy_from_slice(b"ANDROID!");
+        for (offset, value) in [(8, 3u32), (16, 3), (36, PAGE as u32), (40, 1), (1644, 1648)] {
+            raw[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let inherited = b"quiet androidboot.super_partition=system buildvariant=eng";
+        raw[64..64 + inherited.len()].copy_from_slice(inherited);
+        raw[PAGE..PAGE + 3].copy_from_slice(b"elf");
+        raw[PAGE * 2..PAGE * 2 + 3].copy_from_slice(b"rd!");
+        let mut image = BootImage::parse_recovery(&raw)?;
+        image.update_recovery_cmdline(|original| {
+            assert_eq!(original.as_bytes(), inherited);
+            Ok(Some("quiet buildvariant=eng".into()))
+        })?;
+        let output = image.to_bytes()?;
+        let mut reparsed = BootImage::parse_recovery(&output)?;
+        reparsed.update_recovery_cmdline(|published| {
+            assert_eq!(published, "quiet buildvariant=eng");
+            Ok(None)
+        })?;
+        assert_eq!(reparsed.kernel, b"elf");
+        assert_eq!(reparsed.ramdisk, b"rd!");
+        Ok(())
     }
 }

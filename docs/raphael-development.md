@@ -45,6 +45,8 @@ bash scripts/build-raphael.sh "$stock_dir/recovery.img" "$out_dir"
 (cd "$out_dir" && sha256sum -c SHA256SUMS)
 ```
 
+`build-raphael.sh` 为标准、动态及双布局镜像统一关闭 Cargo 的默认 `ab` 特性。Raphael 不编译 A/B 启动槽操作、Virtual A/B 快照合并、A/B OTA 执行器或第二系统运行模块。其他设备仍可使用默认构建。Raphael 动态布局的 LP 元数据槽、主备副本及物理承载分区不属于 A/B 启动槽，仍由原有读写和校验路径管理。
+
 输出目录由脚本创建，包含 `boot.img`、`recovery.img` 和 `SHA256SUMS`。首次构建需下载 Cargo 依赖、小米官方 MiSans Regular、libnl 3.11.0 和 wpa_supplicant 2.11。脚本会校验字体和 WLAN 源归档的哈希。需要复用缓存时，可以迁移 `$CARGO_TARGET_DIR/raphael-font/MiSans-Regular.ttf` 和 `$CARGO_TARGET_DIR/raphael-wlan/sources/`。
 
 ```bash

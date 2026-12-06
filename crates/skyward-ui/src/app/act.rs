@@ -22,7 +22,14 @@ impl App {
                 return self.arrive_at(s);
             }
             Action::OpenData => return self.open_data(),
+            Action::Clock(action) => return self.clock_action(action, now),
+            Action::BrowseFiles(location) => return self.browse_files(location),
+            Action::ToggleDataMount if self.screen() == Screen::Decrypt && self.state.data.can_toggle_mount() => {
+                return if self.state.data.mounted() { vec![Effect::CloseData] } else { self.open_data() };
+            }
+            Action::ToggleDataMount => (),
             Action::Skip => {
+                let left = self.screen();
                 self.leave(true);
                 if self.stack.len() > 1 {
                     self.stack.pop();
@@ -31,6 +38,12 @@ impl App {
                 }
                 self.settle_page();
                 self.refresh();
+                if left == Screen::Decrypt && self.screen() == Screen::Wallpaper {
+                    return vec![Effect::ReadWallpapers];
+                }
+                if left == Screen::Decrypt && self.screen() == Screen::FilePlaces && self.state.data.storage_open() {
+                    return self.browse_files(FileLocation::Storage);
+                }
             }
             Action::Back | Action::CloseSearch => return self.back(now),
             Action::Theme { dark } => {
@@ -39,6 +52,15 @@ impl App {
                     self.refresh();
                 }
             }
+            Action::ReadWallpapers => return vec![Effect::ReadWallpapers],
+            Action::PickWallpaper(index) => {
+                if self.state.data.storage_open()
+                    && let Some(name) = self.state.wallpapers.as_ref().ok().and_then(|names| names.get(index))
+                {
+                    return vec![Effect::SetWallpaper(Some(name.clone()))];
+                }
+            }
+            Action::ClearWallpaper => return vec![Effect::SetWallpaper(None)],
             // The switch moves at once; the runtime then tells how the WLAN
             // came up, or went off.
             Action::Toggle(Switch::Wlan) => {
@@ -91,9 +113,9 @@ impl App {
                 }
                 let row = &self.state.mounts.as_ref().expect("a partition toggled is one the page lists")[i];
                 let base = row.base.clone();
-                if base == "data" && !row.mounted {
+                if base == DATA_PARTITION {
                     self.open(Screen::Decrypt);
-                    return self.arrive_at(Screen::Decrypt);
+                    return Vec::new();
                 }
                 return vec![if row.mounted { Effect::Unmount(base) } else { Effect::Mount(base) }];
             }
@@ -104,6 +126,16 @@ impl App {
             Action::LayoutTarget(target) => {
                 if self.screen() == Screen::PartitionLayout && self.state.raphael_layout.is_some() {
                     self.state.layout_target = self.state.raphael_layout.filter(|&current| current != target).map(|_| target);
+                    self.state.confirm = 0.0;
+                    self.refresh();
+                }
+            }
+            Action::LayoutResize(partition) => {
+                if self.screen() == Screen::PartitionLayout
+                    && self.state.raphael_layout.is_some()
+                    && self.state.layout_resize_choices[partition.index()].is_some()
+                {
+                    self.state.layout_resize[partition.index()] ^= true;
                     self.state.confirm = 0.0;
                     self.refresh();
                 }
@@ -253,13 +285,15 @@ impl App {
             }
             Action::OpenFilesystem(k) => {
                 self.state.fs_chosen = k;
-                self.state.fs_action = FsAction::Repair;
+                self.state.fs_action = self.fs_row().filter(|row| row.format_only())
+                    .map_or(FsAction::Repair, |row| FsAction::Remake(row.others[0].clone()));
                 self.open(Screen::Filesystem);
             }
             Action::ChooseFs(choice) => {
                 let row = self.fs_row().expect("the page of a partition shows one that was read");
                 let action = match choice {
-                    FsChoice::Repair => FsAction::Repair,
+                    FsChoice::Repair if !row.format_only() => FsAction::Repair,
+                    FsChoice::Repair => return Vec::new(),
                     FsChoice::Remake(k) => FsAction::Remake(row.others[k].clone()),
                 };
                 self.state.fs_action = action;
@@ -279,7 +313,16 @@ impl App {
                 self.state.language_chosen = true;
                 self.refresh();
             }
+            Action::ToggleBackupEncryption => self.state.encrypt_backup = !self.state.encrypt_backup,
             Action::BackupPart(SYSTEM_PART) if !self.state.system_backup_available => (),
+            Action::BackupImage(index) => {
+                if let Some((name, _, _)) = self.state.backup_images.get(index) {
+                    if !self.state.backup_images_selected.remove(name) {
+                        self.state.backup_images_selected.insert(name.clone());
+                    }
+                    self.refresh();
+                }
+            }
             Action::BackupPart(k) => {
                 self.state.backup[k].toggle();
                 self.refresh();
@@ -293,12 +336,26 @@ impl App {
                 let entry = self.state.backups[i].clone();
                 let parts = entry.restorable_parts(&self.state);
                 self.state.restore = Some((entry, parts));
+                self.state.restore_images.clear();
                 self.state.asking_delete = false;
                 self.open(Screen::RestoreBackup);
             }
             Action::RestorePart(k) => {
                 let (_, parts) = self.state.restore.as_mut().expect("the restore page shows a backup");
                 parts[k].toggle();
+                self.state.restore_images.retain(|name| !skyward_backup::raphael_image_conflicts(name, parts[0], parts[SYSTEM_PART]));
+                self.refresh();
+            }
+            Action::RestoreImage(index) => {
+                let (entry, _) = self.state.restore.as_ref().expect("the restore page shows a backup");
+                if let Some(name) = entry.restorable_images(&self.state).get(index).map(|name| (*name).to_owned()) {
+                    if !self.state.restore_images.remove(&name) {
+                        let (_, parts) = self.state.restore.as_mut().expect("the restore page shows a backup");
+                        if skyward_backup::raphael_image_conflicts(&name, true, false) { parts[0] = false; }
+                        if skyward_backup::raphael_image_conflicts(&name, false, true) { parts[SYSTEM_PART] = false; }
+                        self.state.restore_images.insert(name);
+                    }
+                }
                 self.refresh();
             }
             Action::StopBackup => {
@@ -428,6 +485,7 @@ impl App {
             }
             Action::OpenAncestor(depth) => {
                 let screen = self.screen();
+                let depth = if screen == Screen::Files { depth + self.state.file_location.depth() } else { depth };
                 if let Some(path) = self.state.folder(screen).ancestor(depth) {
                     return vec![match screen {
                         Screen::Choose(place) => Effect::ReadPlace(place, path),
@@ -442,6 +500,9 @@ impl App {
                 if w.joined.as_ref().is_some_and(|j| j.ssid == network.ssid) {
                     return self.act(Action::OpenJoined, now);
                 }
+                if let Some(saved) = self.state.saved_network(&network) {
+                    return vec![Effect::JoinSavedWlan { saved: saved.clone(), security: network.security }];
+                }
                 match network.security {
                     Security::Wep => self.say(l.pick(texts::toast::WEP_UNSUPPORTED), now),
                     Security::Enterprise => self.say(l.pick(texts::toast::ENTERPRISE_UNSUPPORTED), now),
@@ -452,6 +513,7 @@ impl App {
                             name: network.name,
                             security: network.security,
                             password: Secret::default(),
+                            save: false,
                         }]
                     }
                 }
@@ -476,19 +538,47 @@ impl App {
                     security: j.security,
                 });
                 if j.stage == Joining::WrongPassword {
-                    self.ask_password(network);
+                    let save = self.state.saved_network(&network).is_some();
+                    self.save_password_for(network, save);
                 } else {
                     self.state.details = Some(network);
                     self.open(Screen::WlanNetwork);
                 }
             }
             Action::LeaveNetwork => {
+                let saved = self.state.details.as_ref().and_then(|network| self.state.saved_network(network)).cloned();
                 let mut fx = self.back(now);
+                if let Some(saved) = saved {
+                    fx.push(Effect::SetWlanSaved { network: saved, save: false, disconnect: false });
+                }
                 fx.push(Effect::LeaveWlan);
                 return fx;
             }
+            Action::ForgetSavedWlan(index) => {
+                if self.screen() == Screen::WlanSaved && let Some(network) = self.state.saved_wlan.get(index) {
+                    return vec![Effect::SetWlanSaved { network: network.clone(), save: false, disconnect: true }];
+                }
+            }
+            Action::ToggleSaveNetwork => match self.screen() {
+                Screen::WlanPassword | Screen::WlanAdd => self.state.save_network = !self.state.save_network,
+                Screen::WlanNetwork => {
+                    let Some(network) = self.state.details.clone().filter(|network| network.security.password()) else { return Vec::new() };
+                    if let Some(saved) = self.state.saved_network(&network) {
+                        return vec![Effect::SetWlanSaved { network: saved.clone(), save: false, disconnect: false }];
+                    }
+                    let joined = self.state.wlan.as_ref().and_then(|wlan| wlan.joined.as_ref()).filter(|joined| {
+                        joined.ssid == network.ssid && matches!(joined.stage, Joining::Addressing | Joining::Connected(_) | Joining::NoAddress(_))
+                    });
+                    if let Some(joined) = joined {
+                        return vec![Effect::SetWlanSaved { network: SavedNetwork { ssid: joined.ssid.clone(), security: joined.security }, save: true, disconnect: false }];
+                    }
+                    self.save_password_for(network, true);
+                }
+                _ => (),
+            },
             Action::Rescan => return vec![Effect::ScanWlan],
             Action::AddNetwork => {
+                self.state.save_network = false;
                 self.state.adding = Some(Adding { name: String::new(), security: Security::Open, field: Field::Name, choosing: false });
                 self.state.password.clear();
                 self.state.show_password = false;
@@ -617,6 +707,7 @@ impl App {
             Screen::Search => &mut self.state.search,
             Screen::Decrypt => &mut self.state.code,
             Screen::Rename => &mut self.state.new_name,
+            Screen::BackupPassword | Screen::RestorePassword => self.state.backup_password.input(),
             Screen::WlanPassword => &mut self.state.password,
             Screen::WlanAdd => {
                 let a = self.state.adding.as_mut().expect("the page adds a network");
@@ -633,6 +724,11 @@ impl App {
     /// opens the first result of a search, and runs a terminal's command.
     fn type_key(&mut self, cap: Cap, now: u64) -> Vec<Effect> {
         let (l, layer) = (self.state.lang, self.state.layer);
+        if matches!(self.screen(), Screen::BackupPassword | Screen::RestorePassword)
+            && self.state.backup_password.as_str().len() >= 128 && matches!(cap, Cap::Char(_) | Cap::Space)
+        {
+            return Vec::new();
+        }
         match cap {
             Cap::Char(ch) => {
                 let shifted = self.state.layer == Layer::Shifted;
@@ -655,6 +751,7 @@ impl App {
             }
             Cap::Show(layer) => self.state.layer = layer,
             Cap::Enter => match self.screen() {
+                Screen::BackupPassword | Screen::RestorePassword => return self.enter_backup_password(now),
                 Screen::Search => {
                     if let Some(first) = search::find_on(&self.state.search, l, |screen| self.state.offers(screen)).first() {
                         return self.act(Action::Open(first.screen), now);
@@ -689,8 +786,9 @@ impl App {
                         Some(why) => self.say(why, now),
                         None => {
                             let password = Secret(std::mem::take(&mut self.state.password));
+                            let save = self.state.save_network;
                             let mut fx = self.back(now);
-                            fx.push(Effect::JoinWlan { ssid: network.ssid, name: network.name, security: network.security, password });
+                            fx.push(Effect::JoinWlan { ssid: network.ssid, name: network.name, security: network.security, password, save });
                             return fx;
                         }
                     }
@@ -719,8 +817,9 @@ impl App {
                                 true => Secret(std::mem::take(&mut self.state.password)),
                                 false => Secret::default(),
                             };
+                            let save = security.password() && self.state.save_network;
                             let mut fx = self.back(now);
-                            fx.push(Effect::JoinWlan { ssid: name.clone().into_bytes(), name, security, password });
+                            fx.push(Effect::JoinWlan { ssid: name.clone().into_bytes(), name, security, password, save });
                             return fx;
                         }
                     }
@@ -741,13 +840,54 @@ impl App {
 
     /// What a swipe-to-confirm control slid to its end does.
     pub(super) fn confirmed(&mut self, which: Confirm, now: u64) -> Vec<Effect> {
+        self.confirmed_with_password(which, None, now)
+    }
+
+    fn enter_backup_password(&mut self, now: u64) -> Vec<Effect> {
+        let saving = self.screen() == Screen::BackupPassword;
+        let lang = self.state.lang;
+        let password = std::mem::take(&mut self.state.backup_password);
+        if password.as_str().trim().is_empty() || (saving && password.as_str().len() < 8) || password.as_str().len() > 128 {
+            self.say(lang.among("请输入有效密码（新密码至少 8 个字符）。", "請輸入有效密碼（新密碼至少 8 個字元）。",
+                "Enter a valid password (at least 8 characters for a new backup)."), now);
+            return Vec::new();
+        }
+        if saving {
+            match self.state.backup_password_first.take() {
+                None => {
+                    self.state.backup_password_first = Some(password);
+                    self.refresh();
+                    return Vec::new();
+                }
+                Some(first) if first != password => {
+                    self.say(lang.among("两次密码不一致，请重新输入。", "兩次密碼不一致，請重新輸入。", "Passwords did not match. Enter them again."), now);
+                    return Vec::new();
+                }
+                Some(_) => {}
+            }
+        }
+        let mut effects = self.back(now);
+        effects.extend(self.confirmed_with_password(if saving { Confirm::Backup } else { Confirm::Restore }, Some(password), now));
+        effects
+    }
+
+    fn confirmed_with_password(&mut self, which: Confirm, password: Option<BackupPassword>, now: u64) -> Vec<Effect> {
         let (l, mut fx) = (self.state.lang, Vec::new());
         match which {
             Confirm::Reboot => fx.push(Effect::Reboot(TARGETS[self.state.reboot])),
             Confirm::SwitchLayout => {
-                if self.screen() == Screen::PartitionLayout && let (Some(current), Some(target)) = (self.state.raphael_layout, self.state.layout_target.take())
-                    && target != current {
-                    fx.push(Effect::SwitchLayout(target));
+                if self.screen() == Screen::PartitionLayout && let Some(current) = self.state.raphael_layout {
+                    let mask = self.state.layout_resize_mask();
+                    if mask != 0 && !self.state.layout_resize_valid[mask] { return fx; }
+                    let target = self.state.layout_target.take().unwrap_or(current);
+                    if mask != 0 {
+                        let [system, cust] = std::mem::take(&mut self.state.layout_resize);
+                        let [system_state, cust_state] = self.state.layout_resize_choices;
+                        let changes = [if system { system_state } else { None }, if cust { cust_state } else { None }];
+                        fx.push(Effect::ResizeLayout { dynamic: target, changes });
+                    } else if target != current {
+                        fx.push(Effect::SwitchLayout(target));
+                    }
                     self.refresh();
                 }
             }
@@ -774,7 +914,7 @@ impl App {
             }
             Confirm::Backup => {
                 let s = &self.state;
-                let refused = if !s.backup.contains(&true) {
+                let refused = if !s.backup.contains(&true) && s.backup_images_selected.is_empty() {
                     Some(texts::toast::CHOOSE_BACKUP)
                 } else if (s.backup[DATA_PART] || s.backup[MEDIA_PART]) && s.data != Data::Open {
                     Some(texts::toast::DECRYPT_TO_BACK_UP)
@@ -788,30 +928,56 @@ impl App {
                         (Place::UsbDrive, _) => USB_DRIVE_WANTED,
                     })
                 };
-                let backup = Effect::Backup { parts: s.backup, place: s.backup_to, compress: s.compress, verify: s.verify || s.stock_backup };
-                match refused {
-                    Some(why) => self.say(l.pick(why), now),
-                    None => fx.push(backup),
+                if let Some(why) = refused {
+                    self.say(l.pick(why), now);
+                    return fx;
                 }
+                if s.encrypt_backup && password.is_none() {
+                    self.state.layer = Layer::Letters;
+                    self.open(Screen::BackupPassword);
+                    return fx;
+                }
+                let verify = s.verify;
+                let backup = if let Some(password) = password {
+                    Effect::BackupProtected { parts: s.backup, images: s.backup_images_selected.iter().cloned().collect(),
+                        place: s.backup_to, compress: s.compress, verify, password }
+                } else if s.backup_images_selected.is_empty() {
+                    Effect::Backup { parts: s.backup, place: s.backup_to, compress: s.compress, verify }
+                } else {
+                    Effect::BackupWithImages { parts: s.backup, images: s.backup_images_selected.iter().cloned().collect(),
+                        place: s.backup_to, compress: s.compress, verify }
+                };
+                fx.push(backup);
             }
             Confirm::Restore => {
                 let (entry, parts) = self.state.restore.as_ref().expect("the restore page shows a backup");
-                let restore = Effect::Restore { place: entry.place, name: entry.name.clone(), parts: *parts };
+                let encrypted = entry.held.as_ref().is_ok_and(|held| held.encrypted);
                 // The files of the data partition and of internal storage go
                 // back into a data partition that is open: one erased is
                 // made again by the system, as it next starts.
                 let files = parts[DATA_PART] || parts[MEDIA_PART];
                 let allowed = entry.restorable_parts(&self.state);
-                if !allowed.contains(&true) || parts.iter().zip(allowed).any(|(&chosen, allowed)| chosen && !allowed) {
+                let available = entry.restorable_images(&self.state);
+                let images = &self.state.restore_images;
+                if parts.iter().zip(allowed).any(|(&chosen, allowed)| chosen && !allowed)
+                    || images.iter().any(|name| !available.contains(&name.as_str()) || skyward_backup::raphael_image_conflicts(name, parts[0], parts[SYSTEM_PART])) {
                     self.say(l.pick(texts::restore::STOCK_NOTE), now);
-                } else if !parts.contains(&true) {
+                } else if !parts.contains(&true) && images.is_empty() {
                     self.say(l.pick(texts::toast::CHOOSE_RESTORE), now);
                 } else if files && self.state.data == Data::Erased {
                     self.say(l.pick(texts::toast::RESTORE_ONCE_MADE), now);
                 } else if files && self.state.data != Data::Open {
                     self.say(l.pick(texts::toast::DECRYPT_TO_RESTORE), now);
+                } else if encrypted && password.is_none() {
+                    self.state.layer = Layer::Letters;
+                    self.open(Screen::RestorePassword);
+                } else if !images.is_empty() {
+                    fx.push(Effect::RestoreWithImages { place: entry.place, name: entry.name.clone(), parts: *parts,
+                        images: images.iter().cloned().collect(), password });
+                } else if let Some(password) = password {
+                    fx.push(Effect::RestoreProtected { place: entry.place, name: entry.name.clone(), parts: *parts, password });
                 } else {
-                    fx.push(restore);
+                    fx.push(Effect::Restore { place: entry.place, name: entry.name.clone(), parts: *parts });
                 }
             }
             Confirm::DeleteBackup => {

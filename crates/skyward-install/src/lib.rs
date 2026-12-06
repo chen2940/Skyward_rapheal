@@ -21,6 +21,8 @@ pub mod wipe;
 mod ffs;
 #[cfg(target_os = "android")]
 mod run;
+#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+mod script_stage;
 
 pub use image::{Filesystem, ImageKind, Place, Ramdisk, Target};
 #[cfg(target_os = "android")]
@@ -67,7 +69,7 @@ pub struct RaphaelSystem {
 }
 
 /// What the screen asks of an install besides the package.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Options {
     /// This recovery goes back into the recovery partitions an install
     /// writes over.
@@ -83,6 +85,7 @@ pub struct Options {
     pub check_raphael_static: Option<fn() -> anyhow::Result<[u64; 2]>>,
     pub prepare_raphael_static: Option<fn() -> anyhow::Result<()>>,
     pub raphael_waiting_for_rom: bool,
+    pub before_raphael_write: Option<std::sync::Arc<dyn Fn() -> anyhow::Result<Box<dyn Send>> + Send + Sync>>,
 }
 
 /// What the installer tells the screen, in the order it happens.

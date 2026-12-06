@@ -4,6 +4,7 @@ use crate::data::{self, Closed, Opened, Opening};
 use crate::gatekeeper::Gatekeeper;
 use crate::keymaster::Keymaster;
 use crate::keystore::{StoredKey, Unwrap};
+use crate::shared_storage::RAPHAEL_STAGING;
 use crate::user::{self, Bound, Protector};
 use crate::{encryption, fscrypt, legacy_keystore};
 use anyhow::{ensure, Context, Result};
@@ -59,7 +60,7 @@ pub fn open_uninitialized_userdata() -> Result<Option<Opening>> {
     let inspected = (|| -> Result<bool> {
         for entry in fs::read_dir(point)? {
             let entry = entry?;
-            if !matches!(entry.file_name().to_str(), Some("lost+found" | "media")) || !entry.file_type()?.is_dir() {
+            if !matches!(entry.file_name().to_str(), Some("lost+found" | "media" | RAPHAEL_STAGING)) || !entry.file_type()?.is_dir() {
                 return Ok(false);
             }
         }
@@ -70,7 +71,7 @@ pub fn open_uninitialized_userdata() -> Result<Option<Opening>> {
         return Ok(None);
     }
     let mapped = mount_userdata(point, true)?;
-    let shown = fstab::read(data::MOUNT).and_then(|entries| data::prepare_raphael_storage(&entries));
+    let shown = fstab::read(data::MOUNT).and_then(|entries| data::prepare_raphael_storage(&entries, true));
     if let Err(error) = shown {
         if let Err(cleanup) = data::close() {
             return Err(error).context(format!("could not close uninitialized userdata: {cleanup:#}"));
@@ -99,18 +100,17 @@ fn hardware_storage_key(service: &Keymaster<'_>, path: &Path) -> Result<Vec<u8>>
     service.export_storage_key(&long_term).with_context(|| format!("prepare the ICE key from {}", path.display()))
 }
 
-fn supported_mode(mode: &str) -> bool {
-    // Older recovery vold can record the second spelling when it opens
-    // userdata. The fstab, wrapped key and recorded descriptor still
-    // determine which fscrypt key is installed.
-    matches!(mode.trim(), "ice:aes-256-cts:v1+wrappedkey_v0" | "ice:aes-256-cts:aes-256-heh")
-}
-
 pub fn open_shared(service: &Keymaster<'_>, at: &Path) -> Result<()> {
     let unencrypted = at.join("unencrypted");
     let mode = fs::read_to_string(unencrypted.join("mode")).context("read the legacy vold encryption mode")?;
-    ensure!(supported_mode(&mode), "unsupported legacy vold encryption mode {:?}", mode.trim());
-    let recorded = fs::read(unencrypted.join("ref")).context("read the shared key descriptor")?;
+    let needs_policy = fscrypt::legacy_mode_needs_policy_check(&mode)?;
+    let recorded: [u8; fscrypt::DESCRIPTOR_BYTES] = fs::read(unencrypted.join("ref"))
+        .context("read the shared key descriptor")?.try_into()
+        .map_err(|raw: Vec<u8>| anyhow::anyhow!("expected an eight-byte shared ICE descriptor, got {} bytes", raw.len()))?;
+    if needs_policy {
+        ensure!(fscrypt::has_ice_policy(&at.join("misc"), &recorded)?,
+            "legacy vold mode {:?} conflicts with the on-disk shared ICE policy", mode.trim());
+    }
     let key = hardware_storage_key(service, &unencrypted.join("key"))?;
     let descriptor = fscrypt::ice_descriptor(&key)?;
     ensure!(recorded == descriptor, "the shared ICE key does not match its recorded descriptor");
@@ -130,7 +130,7 @@ pub fn open_user_de(service: &Keymaster<'_>, at: &Path) -> Result<Vec<u32>> {
         let descriptor = fscrypt::ice_descriptor(&key)?;
         fscrypt::add_ice_key(at, &key, &descriptor)?;
         let directory = at.join("system_de").join(user.to_string());
-        ensure!(directory.is_dir() && fscrypt::unlocked(&directory)?, "the device-encrypted directory for user {user} did not open");
+        ensure!(encrypted_open(&directory)?, "the device-encrypted directory for user {user} did not open");
         users.push(user);
     }
     ensure!(users.contains(&0), "the owner has no installed device-encrypted key");
@@ -180,32 +180,39 @@ fn inspect_users(service: &Keymaster<'_>, at: &Path) -> Result<Vec<Closed>> {
     open_shared(service, at)?;
     let mut closed = Vec::new();
     for user in open_user_de(service, at)? {
-        if ce_open(at, user)? {
+        if user_files_readable(at, user)? {
+            continue;
+        }
+        if !at.join("system_de").join(user.to_string()).join("spblob").try_exists()?
+            && crate::locksettings::current_protector(&at.join("system/locksettings.db"), user)?.is_none()
+        {
+            let key = hardware_storage_key(service, &ce_key_path(at, user))?;
+            install_user_ce_key(at, user, &key)?;
             continue;
         }
         let protector = data::protector_at(at, user)?;
         if let Some(lock) = protector.credential_lock() {
-            closed.push(Closed { user, lock: lock.kind, made_up: false, why: None });
+            closed.push(Closed { user, lock: lock.kind, protector: protector.fingerprint(), made_up: false, why: None });
         } else {
             open_user_ce(service, at, user, &protector, None, None)?;
         }
     }
-    if ce_open(at, 0)? {
+    if user_files_readable(at, 0)? {
         show_owner_storage(at)?;
     }
     Ok(closed)
 }
 
 pub fn unlock(hardware: &Binder, closed: &[Closed], user: u32, credential: &[u8]) -> Result<Vec<Closed>> {
-    ensure!(closed.iter().any(|entry| entry.user == user), "user {user}'s files are already open");
+    let expected = closed.iter().find(|entry| entry.user == user).context("the user's files are not waiting for a screen lock")?;
     let at = Path::new(data::MOUNT);
     ensure!(mount::is_mount_point(at)?, "legacy userdata is not mounted");
-    if !ce_open(at, user)? {
-        let service = Keymaster::open(hardware)?;
-        let gatekeeper = Gatekeeper::open_hardware(hardware)?;
-        let protector = data::protector_at(at, user)?;
-        open_user_ce(&service, at, user, &protector, Some(credential), Some(&gatekeeper))?;
-    }
+    let service = Keymaster::open(hardware)?;
+    let gatekeeper = Gatekeeper::open_hardware(hardware)?;
+    let protector = data::protector_at(at, user)?;
+    ensure!(protector.fingerprint() == expected.protector, "the screen lock changed; reopen Data before trying again");
+    ensure!(protector.credential_lock().is_some(), "the screen-lock record for user {user} changed while waiting for verification");
+    open_user_ce(&service, at, user, &protector, Some(credential), Some(&gatekeeper))?;
     if user == 0 {
         show_owner_storage(at)?;
     }
@@ -213,14 +220,33 @@ pub fn unlock(hardware: &Binder, closed: &[Closed], user: u32, credential: &[u8]
 }
 
 fn show_owner_storage(at: &Path) -> Result<()> {
-    let shared = at.join("media/0");
-    ensure!(shared.is_dir() && fscrypt::unlocked(&shared)?, "the owner's shared storage did not open");
+    ensure!(directory_access(&at.join("media/0"))?.readable(), "the owner's shared storage did not open");
     data::show_owner_storage()
 }
 
-fn ce_open(at: &Path, user: u32) -> Result<bool> {
+fn user_files_readable(at: &Path, user: u32) -> Result<bool> {
     let directory = if user == 0 { at.join("data") } else { at.join("user").join(user.to_string()) };
-    Ok(directory.is_dir() && fscrypt::unlocked(&directory)?)
+    Ok(directory_access(&directory)?.readable() && (user != 0 || directory_access(&at.join("media/0"))?.readable()))
+}
+
+fn encrypted_open(directory: &Path) -> Result<bool> {
+    directory_access(directory)?.encrypted_open(directory)
+}
+
+fn directory_access(directory: &Path) -> Result<fscrypt::Access> {
+    ensure!(directory.is_dir(), "{} is missing or is not a directory", directory.display());
+    fscrypt::access(directory)
+}
+
+fn ce_key_path(at: &Path, user: u32) -> PathBuf {
+    at.join("misc/vold/user_keys/ce").join(user.to_string()).join("current")
+}
+
+fn install_user_ce_key(at: &Path, user: u32, key: &[u8]) -> Result<()> {
+    let descriptor = fscrypt::ice_descriptor(key)?;
+    fscrypt::add_ice_key(at, key, &descriptor)?;
+    ensure!(user_files_readable(at, user)?, "the credential-encrypted directories for user {user} did not open");
+    Ok(())
 }
 
 fn open_user_ce(
@@ -232,8 +258,13 @@ fn open_user_ce(
     let Bound::Secdiscardable(secdiscardable) = &protector.bound else {
         anyhow::bail!("legacy ICE recovery currently supports secdiscardable-bound protectors");
     };
-    let directory = at.join("misc/keystore").join(format!("user_{user}"));
-    let held = legacy_keystore::protector_key(&directory, &protector.key_alias())?;
+    let database = at.join("misc/keystore/persistent.sqlite");
+    let held = if database.try_exists()? {
+        crate::keystore2::key_blob(&database, &protector.key_alias())?
+    } else {
+        let directory = at.join("misc/keystore").join(format!("user_{user}"));
+        legacy_keystore::protector_key(&directory, &protector.key_alias())?
+    };
     let (stretched, token) = match protector.credential_lock() {
         Some(lock) => {
             let credential = credential.context("the user must enter their screen lock")?;
@@ -257,27 +288,15 @@ fn open_user_ce(
     let app_id = user::protector_secret(&stretched, secdiscardable);
     let synthetic = user::open_inner(&app_id, &inner)?;
     let secret = user::file_secret(version, &synthetic);
-    let current = at.join("misc/vold/user_keys/ce").join(user.to_string()).join("current");
-    let stored = StoredKey::load(&current)?;
+    let stored = StoredKey::load(&ce_key_path(at, user))?;
     let long_term = stored.unwrap(Unwrap::<Keymaster>::Secret(&secret))?;
     let key = service.export_storage_key(&long_term)?;
-    let descriptor = fscrypt::ice_descriptor(&key)?;
-    fscrypt::add_ice_key(at, &key, &descriptor)?;
-    ensure!(ce_open(at, user)?, "the credential-encrypted directory for user {user} did not open");
-    Ok(())
+    install_user_ce_key(at, user, &key)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{mount_options, supported_mode};
-
-    #[test]
-    fn stock_and_orangefox_mode_records_use_the_legacy_key_path() {
-        assert!(supported_mode("ice:aes-256-cts:v1+wrappedkey_v0"));
-        assert!(supported_mode("ice:aes-256-cts:aes-256-heh\n"));
-        assert!(!supported_mode("ice:aes-256-cts:v2+wrappedkey_v0"));
-        assert!(!supported_mode("aes-256-xts:aes-256-cts:aes-256-heh"));
-    }
+    use super::mount_options;
 
     #[test]
     fn normal_userdata_mount_keeps_the_journal_and_inlinecrypt_for_mtp_uploads() {

@@ -58,15 +58,35 @@ mod tests {
     }
 
     #[test]
-    fn raphael_opens_unmounted_data_through_decryption_in_both_layouts() {
+    fn raphael_data_opens_decryption_regardless_of_mount_state_or_holders() {
         let (fonts, info) = (fonts(), info());
         for retrofit in [false, true] {
             let mut app = opened(Screen::Mount, &fonts, &info);
             app.state.raphael_layout = Some(retrofit);
             app.state.raphael_retrofit = retrofit;
-            app.set_mounts(Ok(vec![MountRow { base: "data".into(), point: "/data".into(), mounted: false, holders: vec![] }]));
-            assert!(!tap(&mut app, &fonts, &info, Action::MountToggle(0)).iter().any(|effect| matches!(effect, Effect::Mount(_))));
+            app.set_mounts(Ok(vec![
+                MountRow { base: "vendor".into(), point: "/vendor".into(), mounted: false, holders: vec![] },
+                MountRow { base: "data".into(), point: "/data".into(), mounted: false, holders: vec![] },
+                MountRow { base: "odm".into(), point: "/odm".into(), mounted: false, holders: vec![] },
+            ]));
+            let frame = app.frame(&fonts, &info);
+            assert_eq!(frame.hits.iter().map(|hit| hit.action).collect::<Vec<_>>(), [Action::MountToggle(1), Action::MountToggle(0), Action::MountToggle(2)]);
+            assert!(frame.hits[0].rect.y + frame.hits[0].rect.h < frame.hits[1].rect.y, "Data has its own card");
+            assert_eq!(tap(&mut app, &fonts, &info, Action::MountToggle(0)), vec![Effect::Mount("vendor".into())]);
+            assert!(tap(&mut app, &fonts, &info, Action::MountToggle(1)).is_empty());
             assert_eq!(app.screen(), Screen::Decrypt);
+            assert_eq!(app.state.data, Data::Closed);
+            assert_eq!(tap(&mut app, &fonts, &info, Action::ToggleDataMount), vec![Effect::OpenData]);
+            app.data_waiting(None);
+            assert!(tap(&mut app, &fonts, &info, Action::Skip).is_empty(), "Done uses the live Data state without rescanning partitions");
+            assert_eq!(app.screen(), Screen::Mount);
+            assert_eq!(app.state.data, Data::Open);
+            app.set_mounts(Ok(vec![MountRow { base: "data".into(), point: "/data".into(), mounted: true, holders: vec!["shell".into()] }]));
+            assert!(tap(&mut app, &fonts, &info, Action::MountToggle(0)).is_empty());
+            assert_eq!(app.screen(), Screen::Decrypt);
+            assert_eq!(app.state.data, Data::Open);
+            assert!(app.act(Action::Back, 1000).is_empty(), "Back also does not rescan partitions");
+            assert_eq!(app.screen(), Screen::Mount);
         }
     }
 

@@ -3,7 +3,7 @@
 set -eu
 export PATH=/system/bin:/vendor/bin
 umask 077
-base=$(mktemp -d /tmp/skyward-raphael-keys.XXXXXX)
+base=$(mktemp -d /tmp/skyward-key.XXXXXX)
 chmod 0711 "$base"
 children=''
 ssd_node=''
@@ -17,6 +17,10 @@ cleanup() {
     for node in "$ssd_node" "$system_node"; do
         if [ -n "$node" ]; then losetup -d "$node" 2>/dev/null || :; fi
     done
+    if [ -d "$base/apex-cache" ]; then
+        umount -l "$base/apex-cache" 2>/dev/null || :
+        rmdir "$base/apex-cache" || :
+    fi
     if [ -d "$base/original-dev" ]; then
         umount -l "$base/original-dev" 2>/dev/null || :
         rmdir "$base/original-dev" || :
@@ -35,8 +39,31 @@ has_runtime() {
     [ -d "$system/etc" ] &&
     [ -x "$system/bin/servicemanager" ] &&
     [ -x "$system/bin/hwservicemanager" ] &&
-    [ -x "$system/apex/com.android.runtime/bin/linker64" ] &&
-    [ -d "$system/apex/com.android.runtime/lib64/bionic" ]
+    { [ -x "$system/apex/com.android.runtime/bin/linker64" ] ||
+      [ -f "$system/apex/com.android.runtime.apex" ]; }
+}
+mount_apex() {
+    source=$1
+    target=$2
+    mkdir "$target"
+    if [ -d "$source" ]; then
+        mount --bind "$source" "$target"
+    else
+        if [ ! -d "$base/apex-cache" ]; then
+            mkdir "$base/apex-cache"
+            mount -t tmpfs -o mode=0700,size=144m,nosuid,nodev,noexec tmpfs "$base/apex-cache"
+        fi
+        payload="$base/apex-cache/${target##*/}.img"
+        unzip -p "$source.apex" apex_payload.img > "$payload"
+        loop=$(losetup -r -s -f "$payload")
+        if ! mount -t ext4 -o ro,noload,nosuid,nodev "$loop" "$target"; then
+            losetup -d "$loop" || :
+            return 1
+        fi
+        losetup -d "$loop"
+        rm "$payload"
+    fi
+    echo "Raphael Keymaster APEX: $source"
 }
 mount_system() {
     mount -t ext4 -o ro,noload,nosuid,nodev "$1" /system_root
@@ -76,6 +103,31 @@ else
         echo 'No Raphael Keymaster runtime on the current system partition' >&2
         exit 1
     fi
+fi
+mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /apex
+mount_apex "$system/apex/com.android.runtime" /apex/com.android.runtime
+test -x /apex/com.android.runtime/bin/linker64
+test -d /apex/com.android.runtime/lib64/bionic
+vndk=com.android.vndk.current
+vndk_base="$system/apex"
+vndk_version=$(property_from ro.vndk.version /vendor/default.prop)
+case "$vndk_version" in
+    ''|*[!0-9]*) ;;
+    *)
+        name="com.android.vndk.v$vndk_version"
+        for dir in "$system/apex" "$system/system_ext/apex"; do
+            if [ -d "$dir/$name" ] || [ -f "$dir/$name.apex" ]; then
+                vndk=$name
+                vndk_base=$dir
+                break
+            fi
+        done
+        ;;
+esac
+vndk_lib="$vndk_base/$vndk/lib64"
+if [ -d "$vndk_base/$vndk" ] || [ -f "$vndk_base/$vndk.apex" ]; then
+    mount_apex "$vndk_base/$vndk" "/apex/$vndk"
+    vndk_lib="/apex/$vndk/lib64"
 fi
 for property in ro.build.version.release ro.build.version.security_patch ro.vendor.build.security_patch; do
     case "$property" in
@@ -125,9 +177,6 @@ for node in binder hwbinder vndbinder; do
     chmod 0666 "/dev/skyward-keybinder/$node"
     ln -s "/dev/skyward-keybinder/$node" "/dev/$node"
 done
-mount -t tmpfs -o mode=0755 tmpfs /apex
-mkdir /apex/com.android.runtime
-mount --bind "$system/apex/com.android.runtime" /apex/com.android.runtime
 mount --bind "$system/etc" /system/etc
 if [ "$expanded_system" = 1 ] && [ ! -s /system/etc/selinux/plat_hwservice_contexts ]; then
     # Use the existing MIUI policy types when the old system slice lacks
@@ -145,7 +194,7 @@ fi
 mount -t tmpfs -o mode=0755,size=16m,nosuid,nodev,noexec tmpfs /data
 linker=/apex/com.android.runtime/bin/linker64
 system_lib=/apex/com.android.runtime/lib64/bionic:$system/lib64:$system/lib64/bootstrap
-vendor_lib=/apex/com.android.runtime/lib64/bionic:/vendor/lib64:$system/apex/com.android.vndk.current/lib64:$system/lib64:$system/lib64/bootstrap
+vendor_lib=/apex/com.android.runtime/lib64/bionic:/vendor/lib64:$vndk_lib:$system/lib64:$system/lib64/bootstrap
 start() {
     libraries=$1
     shift

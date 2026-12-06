@@ -6,13 +6,17 @@
 
 use crate::image::{self, Image};
 use crate::Refusal;
-use anyhow::{bail, Context, Result};
+#[cfg(feature = "ab")]
+use anyhow::bail;
+use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use zip::read::{ArchiveOffset, Config};
-use zip::{CompressionMethod, ZipArchive};
+#[cfg(any(feature = "ab", test))]
+use zip::CompressionMethod;
+use zip::ZipArchive;
 
 #[cfg(any(target_os = "android", test))]
 mod raphael;
@@ -23,6 +27,7 @@ pub(crate) use raphael::check_static;
 
 const PAYLOAD: &str = "payload.bin";
 const PROPERTIES: &str = "payload_properties.txt";
+#[cfg(any(feature = "ab", target_os = "android", test))]
 const METADATA: &str = "META-INF/com/android/metadata";
 /// The install script of a zip that installs itself.
 pub const UPDATE_BINARY: &str = "META-INF/com/google/android/update-binary";
@@ -84,6 +89,7 @@ pub(crate) fn open_zip<R: Read + Seek>(file: R) -> Result<ZipArchive<InstallerZi
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Package {
+    #[cfg(feature = "ab")]
     Update(Update),
     /// A file that is no zip: an image, of a kind what it holds tells, or
     /// of none this recovery knows.
@@ -91,6 +97,7 @@ pub enum Package {
     /// A zip that installs itself by running the script inside it.
     Script,
     /// A system to install beside the installed one.
+    #[cfg(feature = "ab")]
     System(skyward_systems::package::Contents),
     Unknown,
 }
@@ -155,7 +162,11 @@ pub(crate) fn identify_for<R: Read + Seek>(mut file: R, retrofit: bool) -> Resul
     }
     file.seek(SeekFrom::Start(0)).context("rewind the package")?;
     let mut zip = open_zip(file).context("read the zip directory")?;
-    if retrofit {
+    if retrofit || !cfg!(feature = "ab") {
+        if !cfg!(feature = "ab") && (zip.index_for_name("system.toml").is_some()
+            || (zip.index_for_name(PAYLOAD).is_some() && zip.index_for_name(PROPERTIES).is_some())) {
+            return Ok(Package::Unknown);
+        }
         return if zip.index_for_name(UPDATE_BINARY).is_some() {
             let entry = zip.by_name(UPDATE_BINARY).context("open the install script")?;
             anyhow::ensure!(entry.is_file() && !entry.is_symlink() && entry.size() > 0, "invalid {UPDATE_BINARY}");
@@ -164,9 +175,11 @@ pub(crate) fn identify_for<R: Read + Seek>(mut file: R, retrofit: bool) -> Resul
             Ok(Package::Unknown)
         };
     }
+    #[cfg(feature = "ab")]
     if zip.index_for_name(PAYLOAD).is_some() {
         return update(&mut zip).map(Package::Update);
     }
+    #[cfg(feature = "ab")]
     if skyward_systems::package::is_system(&zip) {
         return skyward_systems::package::read(&mut zip).map(Package::System);
     }
@@ -176,6 +189,7 @@ pub(crate) fn identify_for<R: Read + Seek>(mut file: R, retrofit: bool) -> Resul
     Ok(Package::Unknown)
 }
 
+#[cfg(feature = "ab")]
 fn update<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<Update> {
     let properties = text(zip, PROPERTIES)?;
     let metadata = Metadata::parse(&text(zip, METADATA)?);
@@ -189,6 +203,7 @@ fn update<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<Update> {
     Ok(Update { payload_offset, payload_size: payload.size(), properties, metadata })
 }
 
+#[cfg(feature = "ab")]
 fn text<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str) -> Result<String> {
     let mut entry = zip.by_name(name).with_context(|| format!("open {name}"))?;
     let mut s = String::new();
@@ -419,6 +434,25 @@ METADATA_SIZE=1024
     }
 
     #[test]
+    #[ignore = "requires locally supplied Magisk 23.0 and 31.1 archives"]
+    fn original_magisk_archives_use_the_raphael_compatibility_path() -> Result<()> {
+        let directory = std::env::var_os("SKYWARD_MAGISK_ZIP_DIR").context("set SKYWARD_MAGISK_ZIP_DIR")?;
+        for name in ["Magisk-v23.0.zip", "Magisk-v31.1.zip"] {
+            let path = std::path::Path::new(&directory).join(name);
+            let file = std::fs::File::open(&path).with_context(|| format!("open {}", path.display()))?;
+            assert!(matches!(identify_for(file.try_clone()?, true)?, Package::Script), "{name}");
+            let script = retrofit_script(file)?;
+            assert_eq!(script, RetrofitScript::Magisk, "{name}");
+            let error = script.check_waiting_for_rom(true).expect_err("a pending layout cannot install Magisk");
+            assert!(error.to_string().contains("install it before add-ons"), "{name}: {error}");
+            script.check_waiting_for_rom(false)?;
+            script.check_profile(true, false)?;
+            script.check_profile(false, true)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_utf8_installer_ignores_a_stale_unicode_path_extra_field() {
         use std::io::Write;
         use zip::write::FullFileOptions;
@@ -456,6 +490,7 @@ METADATA_SIZE=1024
     }
 
     #[test]
+    #[cfg(feature = "ab")]
     fn an_update_zip_gives_where_its_stored_payload_starts() {
         let payload = b"CrAU\0\0\0\0\0\0\0\x02rest of the payload";
         let bytes = zip_with(&[
@@ -480,11 +515,30 @@ METADATA_SIZE=1024
             ("payload_properties.txt", PROPERTIES_TEXT.as_bytes(), CompressionMethod::Stored),
             ("META-INF/com/android/metadata", METADATA_TEXT.as_bytes(), CompressionMethod::Stored),
         ]);
+        #[cfg(feature = "ab")]
         assert!(identify(Cursor::new(squeezed)).is_err());
+        #[cfg(not(feature = "ab"))]
+        assert_eq!(identify(Cursor::new(squeezed)).unwrap(), Package::Unknown);
         let other = zip_with(&[("readme.txt", b"hello", CompressionMethod::Stored)]);
         assert_eq!(identify(Cursor::new(other)).unwrap(), Package::Unknown);
         let text = Image { kind: image::ImageKind::Other, layout: image::Layout::whole(14) };
         assert_eq!(identify(Cursor::new(b"just some text".to_vec())).unwrap(), Package::Image(text), "no zip, and nothing an image is known by");
         assert_eq!(identify(Cursor::new(Vec::new())).unwrap(), Package::Image(Image { kind: image::ImageKind::Other, layout: image::Layout::whole(0) }));
+    }
+
+    #[cfg(not(feature = "ab"))]
+    #[test]
+    fn raphael_never_treats_slotted_packages_as_install_scripts() {
+        let stored = CompressionMethod::Stored;
+        let script = (UPDATE_BINARY, &b"#!/sbin/sh\n"[..], stored);
+        for entries in [
+            vec![script, (PAYLOAD, &b"CrAU"[..], stored), (PROPERTIES, &b"FILE_SIZE=4"[..], stored)],
+            vec![script, ("system.toml", &b"id = 'other'"[..], stored)],
+        ] {
+            let bytes = zip_with(&entries);
+            for retrofit in [false, true] {
+                assert_eq!(identify_for(Cursor::new(&bytes), retrofit).unwrap(), Package::Unknown);
+            }
+        }
     }
 }

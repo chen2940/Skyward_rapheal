@@ -247,8 +247,8 @@ pub(super) fn folder(items: usize) -> FileKind {
 
 /// The file manager in /sdcard, listing a folder and a file.
 pub(super) fn in_sdcard(f: &Fonts, i: &DeviceInfo) -> App {
-    let mut app = App::new(Screen::Advanced, W, H, PPD);
-    tap(&mut app, f, i, Action::Open(Screen::Files));
+    let mut app = App::new(Screen::FilePlaces, W, H, PPD);
+    tap(&mut app, f, i, Action::BrowseFiles(FileLocation::Root));
     app.set_files("/sdcard".into(), Ok(vec![entry("DCIM", folder(2)), entry("a.zip", FileKind::File)]), LISTED);
     app
 }

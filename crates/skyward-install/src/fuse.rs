@@ -670,6 +670,7 @@ mod tests {
 
     /// An update package: a zip with its payload stored as it is, what
     /// tells of the payload after it, and the zip's directory at its end.
+    #[cfg(feature = "ab")]
     fn update_package(payload: &[u8]) -> Vec<u8> {
         let entries: [(&str, &[u8]); 3] = [
             ("payload.bin", payload),
@@ -685,6 +686,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "ab")]
     fn an_update_s_payload_is_followed_from_nothing_to_all_of_it_whatever_else_of_the_zip_was_read() {
         let payload: Vec<u8> = (0..40_000u32).map(|i| (i % 251) as u8).collect();
         let pkg = update_package(&payload);

@@ -10,16 +10,26 @@ use crate::blockmap::BlockMap;
 use crate::ffs::{Endpoints, Shared, Usb};
 use crate::fuse::{self, Fault, LocalFile, Mount};
 use crate::image::{self, Image, ImageKind, Layout, Place, RaphaelImageRoute, Target};
+#[cfg(feature = "ab")]
 use crate::keep::Kept;
+#[cfg(feature = "ab")]
 use crate::ota::{self, Log, Status};
-use crate::package::{self, Build, Package, Phone, RetrofitScript, Update};
+use crate::package::{self, Package, RetrofitScript};
+#[cfg(feature = "ab")]
+use crate::package::{Build, Phone, Update};
 use crate::script::{self, Bar, Request};
+use crate::script_stage::{ExecutableStage, InstallScratch};
 use crate::signature::{self, Verdict};
-use crate::{Command, Event, Failure, Options, Outcome, RaphaelSystem, Reflash, Refusal, Stage, ENGINE_LOG, SCRIPT_LOG};
+use crate::{Command, Event, Failure, Options, Outcome, RaphaelSystem, Refusal, Stage, SCRIPT_LOG};
+#[cfg(feature = "ab")]
+use crate::{Reflash, ENGINE_LOG};
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
 use skyward_sys::worker::{Teller, Worker};
 use skyward_sys::{kmsg, prop};
-use skyward_vab::{Slot, SlotMaps, SnapshotState};
+use skyward_vab::Slot;
+#[cfg(feature = "ab")]
+use skyward_vab::{SlotMaps, SnapshotState};
+#[cfg(feature = "ab")]
 use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
@@ -30,7 +40,7 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -39,7 +49,9 @@ use std::time::{Duration, Instant};
 /// whatever still runs from them has to move off first.
 pub type Detach = Box<dyn Fn() -> Result<()> + Send>;
 
+#[cfg(feature = "ab")]
 const METADATA: &str = "/metadata";
+#[cfg(feature = "ab")]
 const DATA: &str = "/data";
 
 /// Where a zip's install script is put to run, as Android's recovery puts
@@ -63,6 +75,7 @@ const LINGER: Duration = Duration::from_secs(1);
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
 pub struct Installer {
+    _write_guard: Arc<Mutex<Option<Box<dyn Send>>>>,
     commands: Sender<Command>,
     shared: Arc<Shared>,
     /// The screen lets it go once it has finished.
@@ -113,13 +126,15 @@ impl Installer {
         let (commands, command_rx) = mpsc::channel();
         let shared = Arc::new(Shared::default());
         let theirs = shared.clone();
+        let write_guard = Arc::new(Mutex::new(None));
+        let guard = write_guard.clone();
         let worker = Worker::start("installer", move |events| {
-            let mut ctx = Context { events, commands: command_rx, shared: theirs, detach: Some(detach), options, origin };
+            let mut ctx = Context { events, commands: command_rx, shared: theirs, detach: Some(detach), options, origin, write_guard: guard };
             let outcome = work(&mut ctx);
             let _ = kmsg(&format!("install: {outcome:?}"));
             ctx.send(Event::Finished(outcome));
         })?;
-        Ok(Installer { commands, shared, worker })
+        Ok(Installer { commands, shared, worker, _write_guard: write_guard })
     }
 
     /// Readable while events wait.
@@ -187,6 +202,7 @@ struct Context {
     shared: Arc<Shared>,
     detach: Option<Detach>,
     options: Options,
+    write_guard: Arc<Mutex<Option<Box<dyn Send>>>>,
     origin: Origin,
 }
 
@@ -231,6 +247,7 @@ fn run(ctx: &mut Context) -> Outcome {
 enum Done {
     Decided(Outcome),
     /// update_engine failed with this code.
+    #[cfg(feature = "ab")]
     Engine(i32),
     /// The install script ended with this status; `wipe_cache` when it
     /// asked for the cache partition to be erased after.
@@ -422,6 +439,7 @@ fn conclude(done: Done, served: Result<Option<Fault>>, origin: Origin) -> Outcom
             Origin::File | Origin::Asked { .. } => Failure::Unreadable(why),
         }),
         (_, Ok(Some(Fault::Changed(_)))) => Outcome::Failed(Failure::Changed),
+        #[cfg(feature = "ab")]
         (Done::Engine(code), Ok(None)) => Outcome::Failed(Failure::Engine(code)),
         (Done::Script { code, .. }, Ok(None)) => Outcome::Failed(Failure::Script(code)),
         (Done::Error(e), Ok(None)) => failed(e),
@@ -430,13 +448,14 @@ fn conclude(done: Done, served: Result<Option<Fault>>, origin: Origin) -> Outcom
 
 /// Install the package being served, `size` bytes; `file_name` is the name
 /// of its file, where it is one on the phone.
-fn install<S>(ctx: &mut Context, mount: &Mount<S>, size: u64, file_name: Option<&str>) -> Result<Done> {
+fn install<S>(ctx: &mut Context, _mount: &Mount<S>, size: u64, file_name: Option<&str>) -> Result<Done> {
     let file = File::open(fuse::PACKAGE).context("open the package")?;
     let retrofit = ctx.options.prepare_raphael_system.is_some();
     let package = package::identify_for(BufReader::with_capacity(1 << 16, file), retrofit)?;
     let _ = kmsg(&format!("install: {}", describe(&package)));
     match package {
-        Package::Update(update) => update_system(ctx, mount, &update),
+        #[cfg(feature = "ab")]
+        Package::Update(update) => update_system(ctx, _mount, &update),
         // The system asks for packages that install themselves, as Android's
         // own recovery takes nothing else; an image needs someone to say
         // where it goes.
@@ -454,6 +473,7 @@ fn install<S>(ctx: &mut Context, mount: &Mount<S>, size: u64, file_name: Option<
             };
             run_script(ctx, size, script)
         }
+        #[cfg(feature = "ab")]
         Package::System(contents) => install_system(ctx, &contents),
         Package::Unknown => Ok(Done::Decided(Outcome::Refused(Refusal::Unknown))),
     }
@@ -463,6 +483,7 @@ fn install<S>(ctx: &mut Context, mount: &Mount<S>, size: u64, file_name: Option<
 /// user has picked how much room its root takes: its root goes into the
 /// data partition, which has to be open, and nothing of the installed
 /// system is written.
+#[cfg(feature = "ab")]
 fn install_system(ctx: &Context, contents: &skyward_systems::package::Contents) -> Result<Done> {
     let refused = |r| Ok(Done::Decided(Outcome::Refused(r)));
     if matches!(ctx.origin, Origin::Asked { .. }) {
@@ -523,6 +544,7 @@ fn install_system(ctx: &Context, contents: &skyward_systems::package::Contents) 
 /// file a single tap picked always does, and so does an update from the
 /// computer that erases all user data; what the system asked for it agreed
 /// to itself, as with Android's own recovery.
+#[cfg(feature = "ab")]
 fn waits(origin: Origin, wipe: bool) -> bool {
     match origin {
         Origin::File => true,
@@ -545,6 +567,7 @@ fn short_of_charge(origin: Origin) -> Result<Option<Refusal>> {
 /// the second system's is, before anything writes them: Skyward is the only
 /// one to write over the boot set it keeps track of, so that it never puts
 /// back one older than what is there.
+#[cfg(feature = "ab")]
 fn installed_boot_set() -> Result<()> {
     if skyward_systems::install::ensure_installed().context("put the installed system's boot set back")? {
         let _ = kmsg("install: the installed system's boot set went back into the boot partitions first");
@@ -570,15 +593,18 @@ fn detach_system(ctx: &mut Context) -> Result<()> {
 
 fn describe(package: &Package) -> String {
     match package {
+        #[cfg(feature = "ab")]
         Package::Update(u) => format!("an update to {}", u.version().unwrap_or("an unnamed version")),
         Package::Image(image) if image.layout.sparse => format!("a sparse image of {:?}, {} bytes in its partition", image.kind, image.layout.size),
         Package::Image(image) => format!("an image of {:?}", image.kind),
         Package::Script => "a zip with an install script".into(),
+        #[cfg(feature = "ab")]
         Package::System(c) => format!("the system {} {}, to install beside the installed one", c.manifest.name, c.manifest.version),
         Package::Unknown => "a file of no known kind".into(),
     }
 }
 
+#[cfg(feature = "ab")]
 fn update_system<S>(ctx: &mut Context, mount: &Mount<S>, update: &Update) -> Result<Done> {
     let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
     if let Err(refusal) = package::check(update, &phone(slot)?) {
@@ -634,6 +660,7 @@ fn update_system<S>(ctx: &mut Context, mount: &Mount<S>, update: &Update) -> Res
 /// This recovery, held before an install writes, when the screen asked to
 /// keep it in the recovery partitions; none when it was started without
 /// being flashed.
+#[cfg(feature = "ab")]
 fn hold(ctx: &Context, current: Slot) -> Result<Option<Kept>> {
     if !ctx.options.keep {
         return Ok(None);
@@ -648,6 +675,7 @@ fn hold(ctx: &Context, current: Slot) -> Result<Option<Kept>> {
 /// Write this recovery back into the recovery partitions the install wrote
 /// over and into that of `next`, the slot that starts next, telling the
 /// screen how far it is and then how it went.
+#[cfg(feature = "ab")]
 fn reflash(ctx: &Context, kept: &Kept, next: Result<Slot>) {
     let slots = match next.and_then(|next| kept.wanted(next)) {
         Ok(slots) if slots.is_empty() => return,
@@ -668,6 +696,7 @@ fn reflash(ctx: &Context, kept: &Kept, next: Result<Slot>) {
     }));
 }
 
+#[cfg(feature = "ab")]
 fn remount_metadata() -> Result<()> {
     let metadata = Path::new(METADATA);
     if !skyward_block::mount::is_mount_point(metadata)? {
@@ -677,6 +706,7 @@ fn remount_metadata() -> Result<()> {
 }
 
 /// The phone, and the system on it as its mounted partitions tell.
+#[cfg(feature = "ab")]
 fn phone(slot: Slot) -> Result<Phone> {
     let props = skyward_info::installed_props(slot)?;
     let installed = match (props.get("ro.build.date.utc"), props.get("ro.build.version.security_patch")) {
@@ -699,6 +729,7 @@ fn battery() -> Result<Option<Refusal>> {
 }
 
 /// A line update_engine wrote that matters here.
+#[cfg(feature = "ab")]
 enum Line {
     Status(Status),
     Log(Log),
@@ -706,6 +737,7 @@ enum Line {
 
 /// Run update_engine on the package, telling the screen how far it is,
 /// and give its exit code.
+#[cfg(feature = "ab")]
 fn apply<S>(ctx: &Context, mount: &Mount<S>, update: &Update) -> Result<i32> {
     // How far the program is in writing the system is how much of the
     // payload it has read, followed from before it starts so that none of
@@ -814,9 +846,21 @@ fn lines(from: impl Read, mut each: impl FnMut(&str) -> io::Result<()>) -> io::R
 /// system, and neither while an update is in flight, whose partitions
 /// they are.
 fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Result<Done> {
-    if let Some(route) = image::raphael_image_route(&ctx.options, image.kind) {
-        return flash_raphael_image(ctx, image, file_name, route);
+    let dynamic = ctx.options.prepare_raphael_system.is_some();
+    if dynamic || ctx.options.check_raphael_static.is_some() {
+        let Some(route) = image::raphael_image_route(dynamic, image.kind, file_name.map(image::named)) else {
+            return Ok(Done::Decided(Outcome::Refused(Refusal::NoPartition)));
+        };
+        return flash_raphael_image(ctx, image, route);
     }
+    #[cfg(not(feature = "ab"))]
+    return Ok(Done::Decided(Outcome::Refused(Refusal::NoPartition)));
+    #[cfg(feature = "ab")]
+    flash_slotted_image(ctx, image, file_name)
+}
+
+#[cfg(feature = "ab")]
+fn flash_slotted_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Result<Done> {
     let dir = Path::new(skyward_block::BY_NAME);
     let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
     // A super that does not read lists no partition to write into.
@@ -860,6 +904,7 @@ fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Res
             detach_system(ctx)?;
             write_image(ctx, &mut file, layout, &[device], false)?;
         }
+        Place::RetrofitLogical => bail!("unexpected unslotted logical target on an A/B device"),
         Place::Logical => {
             ensure!(slots == [slot], "{partition} is a logical partition of slot {slot:?}, and was sent to {slots:?}");
             skyward_vab::can_remake(slot, &partition, layout.size)?;
@@ -875,83 +920,159 @@ fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Res
     Ok(Done::Decided(Outcome::Flashed { partition, slots }))
 }
 
-fn flash_raphael_image(ctx: &mut Context, image: &Image, file_name: Option<&str>, route: RaphaelImageRoute) -> Result<Done> {
-    ensure!(skyward_vab::current_slot()?.is_none(), "Raphael image installation requires an unslotted device");
+fn prepare_raphael_write(ctx: &Context) -> Result<()> {
+    if let Some(before) = &ctx.options.before_raphael_write {
+        let mut guard = ctx.write_guard.lock().expect("installer write guard");
+        if guard.is_none() {
+            *guard = Some(before().context("release WLAN resources before writing")?);
+        }
+    }
+    Ok(())
+}
+
+fn flash_raphael_image(ctx: &mut Context, image: &Image, route: RaphaelImageRoute) -> Result<Done> {
     if let Some(refusal) = short_of_charge(ctx.origin)? {
         return Ok(Done::Decided(Outcome::Refused(refusal)));
     }
-    let dir = Path::new(skyward_block::BY_NAME);
-    ensure!(!dir.join("super").try_exists()?, "unexpected physical super on Raphael");
     let layout = &image.layout;
-    let logical = route == RaphaelImageRoute::Logical;
-    let mut fitting = Vec::new();
-    if logical {
-        let metadata = raphael_metadata(dir)?;
-        for name in RAPHAEL_LOGICAL {
-            if metadata.partition(name).is_some_and(|part| raphael_image_fits(part, layout.size)) {
-                fitting.push(Target { name: name.into(), place: Place::Single });
-            }
-        }
-        if let Some(index) = file_name.map(image::named).and_then(|name| fitting.iter().position(|target| target.name == name)) {
-            fitting[..=index].rotate_right(1);
-        }
-    } else {
-        for target in image::raphael_boot_targets(image.kind, file_name.map(image::named), dir)? {
-            if skyward_block::size_bytes(dir.join(&target.name))? >= layout.size {
-                fitting.push(target);
-            }
-        }
+    if route == RaphaelImageRoute::StandardFilesystem("system") {
+        ensure!(image::raphael_writes_standard_header(layout), "the system image does not replace the standard layout marker");
     }
-    if fitting.is_empty() {
+    let Some(destination) = raphael_image_destination(&ctx.options, route, layout.size)? else {
         return Ok(Done::Decided(Outcome::Refused(Refusal::NoPartition)));
-    }
-    ctx.send(Event::Image { kind: image.kind, size: layout.size, partitions: fitting.clone() });
+    };
+    use RaphaelImageRoute::*;
+    let (name, place) = match route {
+        Logical(name) => (name, Place::RetrofitLogical),
+        Physical(name) | StandardFilesystem(name) | IndependentFilesystem(name) => (name, Place::Single),
+    };
+    ctx.send(Event::Image { kind: image.kind, size: layout.size, partitions: vec![Target { name: name.into(), place }] });
     let (partition, slots) = match ctx.commands.recv() {
         Ok(Command::Flash { partition, slots }) => (partition, slots),
         Ok(Command::Cancel) | Err(_) => return Ok(Done::Decided(Outcome::Cancelled)),
         Ok(other) => bail!("an image waiting for its partition was told {other:?}"),
     };
-    ensure!(slots.is_empty() && fitting.iter().any(|target| target.name == partition), "invalid Raphael image target {partition}");
+    ensure!(slots.is_empty() && partition == name, "invalid Raphael image target {partition}");
+    prepare_raphael_write(ctx)?;
+    match route {
+        Logical(_) => detach_system(ctx)?,
+        StandardFilesystem("system" | "vendor") => {
+            ctx.options.prepare_raphael_static.context("no Raphael standard partition release handler")?()?;
+        }
+        _ => {}
+    }
+    ensure!(raphael_image_destination(&ctx.options, route, layout.size)?.as_ref() == Some(&destination),
+        "the Raphael image destination changed after confirmation");
     let mut file = BufReader::with_capacity(1 << 20, File::open(fuse::PACKAGE).context("open the partition image")?);
-    if logical {
-        detach_system(ctx)?;
-        write_raphael_logical(ctx, dir, &partition, &mut file, layout)?;
-    } else {
-        write_unmounted(ctx, &mut file, layout, &[dir.join(&partition)])?;
+    match destination {
+        RaphaelImageDestination::Logical { metadata, devices } => {
+            write_raphael_logical(ctx, &metadata, &devices, &partition, &mut file, layout)?;
+        }
+        RaphaelImageDestination::Physical { path, number, .. } => {
+            ensure_no_raphael_holders(number)?;
+            write_unmounted(ctx, &mut file, layout, &[path])?;
+        }
     }
     Ok(Done::Decided(Outcome::Flashed { partition, slots }))
 }
 
-const RAPHAEL_LOGICAL: [&str; 5] = ["system", "vendor", "product", "odm", "system_ext"];
+const RAPHAEL_LINKS: [&str; 2] = [skyward_block::BY_NAME, "/dev/block/bootdevice/by-name"];
+type DeviceNumber = (u32, u32);
 
-fn raphael_metadata(dir: &Path) -> Result<skyward_lp::Metadata> {
-    for dir in [dir, Path::new("/dev/block/bootdevice/by-name")] {
-        for name in ["super", "boot_a", "boot_b", "system_a", "system_b"] {
-            ensure!(!dir.join(name).try_exists()?, "{name} indicates a different layout");
+#[derive(PartialEq, Eq)]
+enum RaphaelImageDestination {
+    Physical { path: PathBuf, number: DeviceNumber, capacity: u64 },
+    Logical { metadata: skyward_lp::Metadata, devices: Vec<DeviceNumber> },
+}
+
+fn raphael_image_device(name: &str) -> Result<Option<(PathBuf, DeviceNumber)>> {
+    let mut found = None;
+    for dir in RAPHAEL_LINKS {
+        let path = Path::new(dir).join(name);
+        if path.try_exists()? {
+            let number = skyward_block::devnum(&path)?;
+            if let Some((_, other)) = &found {
+                ensure!(number == *other, "Raphael device links disagree on {name}");
+            } else {
+                let label = fs::read_to_string(format!("/sys/dev/block/{}:{}/uevent", number.0, number.1))?;
+                ensure!(label.lines().any(|line| line.strip_prefix("PARTNAME=") == Some(name)),
+                    "{name} does not lead to the corresponding physical Raphael partition");
+                found = Some((path, number));
+            }
         }
     }
-    let system = dir.join("system");
-    let vendor = dir.join("vendor");
+    Ok(found)
+}
+
+fn raphael_image_destination(options: &Options, route: RaphaelImageRoute, size: u64) -> Result<Option<RaphaelImageDestination>> {
+    use RaphaelImageRoute::*;
+    ensure!(skyward_block::slot_suffix()?.is_none(), "Raphael image installation requires an unslotted device");
+    for dir in RAPHAEL_LINKS.map(Path::new) {
+        for name in ["super", "boot_a", "boot_b", "system_a", "system_b", "vendor_a", "vendor_b"] {
+            ensure!(!dir.join(name).try_exists()?, "{name} indicates a different partition layout");
+        }
+    }
+    let name = match route {
+        Logical(name) => {
+            let (metadata, devices) = raphael_image_metadata()?;
+            return Ok(image::raphael_logical_target(&metadata, name, size).is_some()
+                .then_some(RaphaelImageDestination::Logical { metadata, devices }));
+        }
+        StandardFilesystem(name) => {
+            options.check_raphael_static.context("no Raphael standard layout check")?()?;
+            if name == "system" {
+                let (vendor, _) = raphael_image_device("vendor")?.context("missing physical Raphael vendor")?;
+                let capacity = skyward_block::size_bytes(&vendor)?;
+                let kind = image::open(&mut File::open(&vendor)?, capacity)?.kind;
+                ensure!(kind == ImageKind::Filesystem(image::Filesystem::Ext4), "flash the standard vendor image before system");
+            }
+            name
+        }
+        Physical(name) | IndependentFilesystem(name) => name,
+    };
+    let Some((path, number)) = raphael_image_device(name)? else { return Ok(None) };
+    if matches!(route, IndependentFilesystem(_)) {
+        let (metadata, devices) = raphael_image_metadata()?;
+        if !image::raphael_independent_target(&metadata, &devices, name, number) {
+            return Ok(None);
+        }
+    }
+    let capacity = skyward_block::size_bytes(&path)?;
+    Ok((size > 0 && size <= capacity).then_some(RaphaelImageDestination::Physical { path, number, capacity }))
+}
+
+fn raphael_image_metadata() -> Result<(skyward_lp::Metadata, Vec<DeviceNumber>)> {
+    use skyward_lp::raphael;
+    let (system, _) = raphael_image_device("system")?.context("missing physical Raphael system")?;
     let metadata = skyward_lp::read(&system, 0).context("read Raphael logical partition metadata")?;
-    skyward_lp::raphael::validate(&metadata, [skyward_block::size_bytes(&system)?, skyward_block::size_bytes(&vendor)?])?;
-    Ok(metadata)
+    ensure!(metadata.damaged.is_empty(), "Raphael logical partition metadata is damaged");
+    let mut devices = Vec::new();
+    let mut capacities = Vec::new();
+    for name in raphael::installed_backing_names(&metadata)? {
+        let (path, number) = raphael_image_device(name)?.with_context(|| format!("missing Raphael backing {name}"))?;
+        ensure!(!devices.contains(&number), "Raphael backing device {name} aliases another backing device");
+        devices.push(number);
+        capacities.push(skyward_block::size_bytes(&path)?);
+    }
+    if !matches!(capacities.as_slice(), &[system, vendor] if raphael::is_empty_layout(&metadata, [system, vendor])) {
+        raphael::validate_installed(&metadata, &capacities)?;
+    }
+    Ok((metadata, devices))
 }
 
-fn raphael_image_fits(part: &skyward_lp::Partition, size: u64) -> bool {
-    size > 0 && part.bytes() >= size && part.extents.iter().all(|extent| matches!(extent, skyward_lp::Extent::Linear { .. }))
+fn ensure_no_raphael_holders(number: DeviceNumber) -> Result<()> {
+    let holders = format!("/sys/dev/block/{}:{}/holders", number.0, number.1);
+    ensure!(fs::read_dir(holders)?.next().transpose()?.is_none(), "Raphael partition {}:{} is held by another device", number.0, number.1);
+    Ok(())
 }
 
-fn write_raphael_logical<R: Read + io::Seek>(ctx: &Context, dir: &Path, partition: &str, file: &mut R, layout: &Layout) -> Result<()> {
-    use skyward_block::{devnum, dm, mount};
-    let metadata = raphael_metadata(dir)?;
-    let part = metadata.partition(partition).context("the logical partition disappeared")?;
-    ensure!(raphael_image_fits(part, layout.size), "the logical partition no longer fits the image");
-    let devices = [devnum(dir.join("system"))?, devnum(dir.join("vendor"))?];
-    ensure!(devices[0] != devices[1], "Raphael backing devices must be distinct");
-    for number in devices {
-        let holders = format!("/sys/dev/block/{}:{}/holders", number.0, number.1);
-        ensure!(mount::points_of(number)?.is_empty() && fs::read_dir(holders)?.next().transpose()?.is_none(),
-            "Raphael backing device {}:{} is in use", number.0, number.1);
+fn write_raphael_logical<R: Read + io::Seek>(ctx: &Context, metadata: &skyward_lp::Metadata, devices: &[DeviceNumber],
+    partition: &str, file: &mut R, layout: &Layout) -> Result<()> {
+    use skyward_block::{dm, mount};
+    let part = image::raphael_logical_target(metadata, partition, layout.size).context("the logical partition no longer fits the image")?;
+    for &number in devices {
+        ensure_no_raphael_holders(number)?;
+        ensure!(mount::points_of(number)?.is_empty(), "Raphael backing device {}:{} is mounted", number.0, number.1);
     }
     let targets: Vec<_> = part.extents.iter().map(|extent| match *extent {
         skyward_lp::Extent::Linear { sectors, device, sector } => dm::Target::Linear { sectors, device: devices[device], offset: sector },
@@ -1053,15 +1174,26 @@ fn run_script(ctx: &mut Context, size: u64, script: RetrofitScript) -> Result<Do
             Ok(other) => bail!("a script waiting to be agreed to was told {other:?}"),
         }
     }
+    #[cfg(feature = "ab")]
     let slot = skyward_vab::current_slot()?;
+    #[cfg(not(feature = "ab"))]
+    let slot: Option<Slot> = {
+        ensure!(skyward_block::slot_suffix()?.is_none(), "this installer requires an unslotted device");
+        None
+    };
     check_raphael_rom(&ctx.options, &script)?;
     if slot.is_none() {
         for dir in [skyward_block::BY_NAME, "/dev/block/bootdevice/by-name"] {
             ensure!(!Path::new(dir).join("super").try_exists()?, "cannot prepare dynamic partitions without a boot slot");
         }
     }
+    let scratch = match &script {
+        RetrofitScript::Dynamic(plan) => plan.install_scratch.map(InstallScratch::data).transpose()?,
+        _ => None,
+    };
     extract_script()?;
     shell_at_sbin()?;
+    prepare_raphael_write(ctx)?;
     let system = if let Some(prepare) = ctx.options.prepare_raphael_system {
         ensure!(slot.is_none(), "Raphael retrofit requires an unslotted device");
         match script {
@@ -1083,8 +1215,9 @@ fn run_script(ctx: &mut Context, size: u64, script: RetrofitScript) -> Result<Do
         None
     };
     let (code, wipe_cache) = match slot {
+        #[cfg(feature = "ab")]
         Some(slot) => run_slotted_script(ctx, slot)?,
-        None => run_binary(ctx, true, system)?,
+        _ => run_binary(ctx, true, system, matches!(script, RetrofitScript::Magisk), scratch.as_ref())?,
     };
     Ok(Done::Script { code, wipe_cache })
 }
@@ -1098,8 +1231,12 @@ fn check_raphael_rom(options: &Options, script: &RetrofitScript) -> Result<()> {
     match script {
         RetrofitScript::Dynamic(plan) => {
             let check = options.check_raphael_dynamic.context("no Raphael dynamic OTA layout check")?;
-            ensure!(skyward_vab::current_slot()?.is_none(), "Raphael retrofit requires an unslotted device");
+            ensure!(skyward_block::slot_suffix()?.is_none(), "Raphael retrofit requires an unslotted device");
             let dir = Path::new(skyward_block::BY_NAME);
+            if let Some(required) = plan.cust_bytes {
+                let actual = skyward_block::size_bytes(dir.join("cust")).context("find physical CUST for the Raphael ROM")?;
+                ensure!(required <= actual, "Raphael ROM needs {required} bytes in physical CUST, but only {actual} are available; expand CUST first");
+            }
             let capacities = check()?;
             let current = skyward_lp::read(&dir.join("system"), 0).context("a dynamic ROM requires an existing Raphael LP table; switch the layout manually first")?;
             plan.check(current, capacities)?;
@@ -1113,6 +1250,7 @@ fn check_raphael_rom(options: &Options, script: &RetrofitScript) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "ab")]
 fn run_slotted_script(ctx: &mut Context, slot: Slot) -> Result<(i32, bool)> {
     let kept = hold(ctx, slot)?;
     installed_boot_set()?;
@@ -1127,7 +1265,7 @@ fn run_slotted_script(ctx: &mut Context, slot: Slot) -> Result<(i32, bool)> {
         }
     };
     let mounted = skyward_block::mount::mount_ids()?;
-    let ran = run_binary(ctx, false, None);
+    let ran = run_binary(ctx, false, None, false, None);
     if let Err(e) = clean_up(&mounted, &mapped) {
         let _ = kmsg(&format!("install: not all the script left behind was taken away: {e:#}"));
     }
@@ -1210,16 +1348,30 @@ impl Drop for Group {
 /// keep all it asks for and writes in the log, and give how it ended and
 /// whether it asked for the cache partition to be erased after. What it
 /// leaves running is ended with it.
-fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>) -> Result<(i32, bool)> {
+fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>, magisk: bool, scratch: Option<&InstallScratch>) -> Result<(i32, bool)> {
     let system = system.map(|system| -> Result<_> {
         let logical = CString::new(system.logical.as_os_str().as_encoded_bytes())?;
         let backing = CString::new(system.backing.as_os_str().as_encoded_bytes())?;
         Ok((logical, backing))
     }).transpose()?;
     let mut log = File::create(SCRIPT_LOG).with_context(|| format!("create {SCRIPT_LOG}"))?;
+    ensure!((!magisk && scratch.is_none()) || private_mounts, "legacy installer staging requires a private mount namespace");
+    let stage = if magisk {
+        let mounted = |name: &'static str| -> Result<Option<&'static Path>> {
+            let path = Path::new(name);
+            Ok(skyward_block::mount::is_mount_point(path)?.then_some(path))
+        };
+        ExecutableStage::magisk(mounted("/data")?, mounted("/cache")?)?
+    } else {
+        None
+    };
+    if let Some(stage) = &stage {
+        writeln!(log, "[installer-only executable view: {}]", stage.path().to_string_lossy())?;
+    }
     let (requests_read, requests_write) = pipe()?;
     let (output_read, output_write) = pipe()?;
     let fd = requests_write.as_raw_fd();
+    let scratch_mount = scratch.map(InstallScratch::mount);
     let mut command = std::process::Command::new(BINARY);
     command.args([API_VERSION, &fd.to_string(), fuse::PACKAGE]);
     // A script started again after a restart cut it off is told so, as
@@ -1233,6 +1385,9 @@ fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>
         .stdin(Stdio::null())
         .stdout(Stdio::from(output_write.try_clone().context("share the script's output")?))
         .stderr(Stdio::from(output_write));
+    if magisk {
+        command.env("KEEPFORCEENCRYPT", "true");
+    }
     // The script keeps its end of the request pipe across exec, makes files
     // as Android's recovery has it make them, and leads a process group of
     // its own, for what it leaves running to be ended with it.
@@ -1264,6 +1419,12 @@ fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>
                     && libc::mount(logical.as_ptr(), backing.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) == -1
                 {
                     return Err(io::Error::last_os_error());
+                }
+                if let Some(stage) = &stage {
+                    stage.enter()?;
+                }
+                if let Some(scratch) = &scratch_mount {
+                    scratch.enter()?;
                 }
             }
             Ok(())
@@ -1359,6 +1520,7 @@ fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>
 /// and undo how the slot's partitions were mapped for it; and mount
 /// /metadata again as the recovery keeps it, for a script that took it
 /// away.
+#[cfg(feature = "ab")]
 fn clean_up(before: &[(i32, PathBuf)], mapped: &SlotMaps) -> Result<()> {
     let kept: HashSet<i32> = before.iter().map(|(id, _)| *id).collect();
     for (_, point) in skyward_block::mount::mount_ids()?.into_iter().rev().filter(|(id, _)| !kept.contains(id)) {
@@ -1385,4 +1547,88 @@ fn pipe() -> Result<(OwnedFd, OwnedFd)> {
         return Err(io::Error::last_os_error()).context("make a pipe");
     }
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::null;
+
+    fn mount_fixture(path: &std::ffi::CStr, fs: &std::ffi::CStr, flags: libc::c_ulong) -> io::Result<()> {
+        let options = if fs == c"tmpfs" { c"mode=0700,size=4m" } else { c"mode=0700" };
+        if unsafe { libc::mount(fs.as_ptr(), path.as_ptr(), fs.as_ptr(), flags, options.as_ptr().cast()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires root in an Android Recovery with mount namespaces"]
+    fn android_installer_limits_exec_to_magisk_data_or_cache() -> Result<()> {
+        const FIXTURE: &str = "SKYWARD_TEST_INSTALLER_PRIVATE_FIXTURE";
+        let noexec = libc::MS_NOEXEC | libc::MS_NOSUID | libc::MS_NODEV;
+        if std::env::var_os(FIXTURE).is_none() {
+            let executable = File::open(std::env::current_exe()?)?;
+            let mut test = std::process::Command::new(format!("/proc/self/fd/{}", executable.as_raw_fd()));
+            test.env(FIXTURE, "1").args(["--ignored", "--exact", "run::tests::android_installer_limits_exec_to_magisk_data_or_cache", "--nocapture"]);
+            unsafe {
+                test.pre_exec(move || {
+                    if libc::fcntl(executable.as_raw_fd(), libc::F_SETFD, 0) != 0
+                        || libc::unshare(libc::CLONE_NEWNS) != 0
+                        || libc::mount(null(), c"/".as_ptr(), null(), libc::MS_REC | libc::MS_PRIVATE, null()) != 0
+                    {
+                        return Err(io::Error::last_os_error());
+                    }
+                    mount_fixture(c"/data", c"ramfs", noexec)?;
+                    for (path, flags) in [(c"/cache", noexec), (c"/tmp", libc::MS_NOSUID | libc::MS_NODEV),
+                        (c"/skyward/run", noexec)] {
+                        mount_fixture(path, c"tmpfs", flags)?;
+                    }
+                    Ok(())
+                });
+            }
+            ensure!(test.status().context("start the isolated installer test")?.success(), "isolated installer test failed");
+            return Ok(());
+        }
+
+        for (path, expected) in [(c"/data", 0x858458f6_u32), (c"/cache", 0x01021994), (c"/tmp", 0x01021994), (c"/skyward/run", 0x01021994)] {
+            let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+            ensure!(unsafe { libc::statfs(path.as_ptr(), stat.as_mut_ptr()) == 0 && stat.assume_init().f_type as u32 == expected },
+                "installer tests require a RAM mount at {}", path.to_string_lossy());
+        }
+
+        let (events, told) = skyward_sys::worker::telling()?;
+        let (_send, commands) = mpsc::channel();
+        let ctx = Context { events, commands, shared: Arc::new(Shared::default()), detach: None, options: Options::default(), origin: Origin::File, write_guard: Arc::default() };
+        let write_script = |script| -> Result<()> {
+            fs::write(BINARY, script)?;
+            fs::set_permissions(BINARY, fs::Permissions::from_mode(0o755))?;
+            Ok(())
+        };
+        write_script("#!/system/bin/sh\nmkdir -p /data/adb || exit 10\ncp /system/bin/toybox /data/adb/toybox || exit 11\nexec /data/adb/toybox true\n")?;
+        assert_eq!(run_binary(&ctx, true, None, false, None)?, (126, false));
+        assert!(!fs::read_to_string(SCRIPT_LOG)?.contains("installer-only executable view"));
+
+        fs::copy("/system/bin/toybox", "/data/toybox")?;
+        write_script("#!/system/bin/sh\n[ \"$KEEPFORCEENCRYPT\" = true ] || exit 12\n/data/adb/toybox true || exit 13\n/data/toybox true\n[ \"$?\" -eq 126 ]\n")?;
+        assert_eq!(run_binary(&ctx, true, None, true, None)?, (0, false));
+        assert!(fs::read_to_string(SCRIPT_LOG)?.contains("[installer-only executable view: /data/adb]"));
+        assert_eq!(std::process::Command::new("/data/adb/toybox").arg("true").status().unwrap_err().raw_os_error(), Some(libc::EACCES));
+
+        assert_eq!(unsafe { libc::mount(null(), c"/data".as_ptr(), null(), libc::MS_REMOUNT | libc::MS_RDONLY | noexec, null()) }, 0);
+        assert!(!Path::new("/cache/data_adb").exists());
+        write_script("#!/system/bin/sh\n[ \"$KEEPFORCEENCRYPT\" = true ] || exit 14\ncp /system/bin/toybox /cache/data_adb/toybox || exit 15\nexec /cache/data_adb/toybox true\n")?;
+        let cache_outcome = run_binary(&ctx, true, None, true, None)?;
+        let cache_log = fs::read_to_string(SCRIPT_LOG)?;
+        assert_eq!(cache_outcome, (0, false), "{cache_log}");
+        assert!(cache_log.contains("[installer-only executable view: /cache/data_adb]"));
+        assert_eq!(std::process::Command::new("/cache/data_adb/toybox").arg("true").status().unwrap_err().raw_os_error(), Some(libc::EACCES));
+
+        mount_fixture(c"/data", c"tmpfs", noexec)?;
+        assert_eq!(run_binary(&ctx, true, None, true, None)?, (0, false));
+        assert!(fs::read_to_string(SCRIPT_LOG)?.contains("[installer-only executable view: /cache/data_adb]"));
+        assert!(!Path::new("/data/adb").exists());
+        assert!(told.take().contains(&Event::Running));
+        Ok(())
+    }
 }

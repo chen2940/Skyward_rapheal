@@ -2,6 +2,7 @@
 //! the files each of its parts is kept in.
 
 pub mod archive;
+pub mod protection;
 pub mod store;
 
 use anyhow::{ensure, Context, Result};
@@ -26,6 +27,8 @@ pub const RAPHAEL_RETROFIT_SLOT: &str = "raphael-retrofit";
 /// take in the apps' folders in internal storage, and the users' own files
 /// there are a part of their own.
 pub const FORMAT: u32 = 2;
+pub const FORMAT_ENCRYPTED: u32 = 3;
+const MAX_MANIFEST: u64 = 4 << 20;
 
 /// The layout before it, which this recovery reads as well: its data
 /// partition's files hold nothing of internal storage.
@@ -48,6 +51,29 @@ pub enum Part {
     /// The baseband's settings with the phone's own identity, and the
     /// sensors' calibration.
     Efs,
+    /// A user-selected partition image.
+    Image,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaphaelImageTarget {
+    Physical,
+    Logical,
+}
+
+pub fn raphael_image_target(dynamic: bool, name: &str) -> Option<RaphaelImageTarget> {
+    use RaphaelImageTarget::{Logical, Physical};
+    match (dynamic, name) {
+        (_, "boot" | "recovery" | "dtbo" | "vbmeta" | "cust") => Some(Physical),
+        (false, "system" | "vendor" | "odm") => Some(Physical),
+        (true, "system" | "product" | "system_ext") => Some(Logical),
+        _ => None,
+    }
+}
+
+pub fn raphael_image_conflicts(name: &str, boot: bool, system: bool) -> bool {
+    (boot && matches!(name, "boot" | "recovery" | "dtbo" | "vbmeta"))
+        || (system && matches!(name, "system" | "vendor" | "product" | "system_ext"))
 }
 
 impl Part {
@@ -73,6 +99,8 @@ pub struct Manifest {
     /// it, has another.
     pub data_key: Option<String>,
     pub items: Vec<Item>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed: Option<String>,
 }
 
 /// One part of what a backup holds: a partition's image, or the files of
@@ -87,17 +115,43 @@ pub struct Item {
 }
 
 impl Manifest {
+    pub fn raphael_restore_images<'a>(&'a self, layout: &str, names: &[String], boot: bool, system: bool)
+        -> Result<Vec<(&'a Item, RaphaelImageTarget)>>
+    {
+        let mut selected = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        for name in names {
+            ensure!(self.device == "raphael" && self.slot == layout && matches!(layout, RAPHAEL_STANDARD_SLOT | RAPHAEL_RETROFIT_SLOT),
+                "custom image restore requires the same Raphael layout as the backup");
+            ensure!(seen.insert(name), "duplicate image selection: {name}");
+            ensure!(!raphael_image_conflicts(name, boot, system), "image {name} conflicts with a selected backup group");
+            let target = raphael_image_target(layout == RAPHAEL_RETROFIT_SLOT, name)
+                .with_context(|| format!("{name} is not a custom restore target on this layout"))?;
+            let label = format!("image-{name}");
+            let mut found = self.items.iter().filter(|item| item.part == Part::Image && item.name == label);
+            let item = found.next().with_context(|| format!("the backup does not contain {name}"))?;
+            ensure!(found.next().is_none() && item.stored.size > 0, "invalid or duplicate {name} image in the backup");
+            selected.push((item, target));
+        }
+        Ok(selected)
+    }
+
     /// The manifest in the backup's `folder`.
     pub fn read(folder: &Path) -> Result<Manifest> {
         let path = folder.join(MANIFEST);
-        let text = std::fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        use std::io::Read;
+        let mut text = String::new();
+        std::fs::File::open(&path).and_then(|file| file.take(MAX_MANIFEST + 1).read_to_string(&mut text))
+            .with_context(|| format!("read {}", path.display()))?;
+        ensure!(text.len() as u64 <= MAX_MANIFEST, "backup manifest is too large");
         let manifest: Manifest = toml::from_str(&text).with_context(|| format!("read {}", path.display()))?;
         ensure!(
-            (FORMAT_WITHOUT_STORAGE..=FORMAT).contains(&manifest.format),
+            (FORMAT_WITHOUT_STORAGE..=FORMAT_ENCRYPTED).contains(&manifest.format),
             "{} is in layout {}, which this recovery does not read",
             path.display(),
             manifest.format
         );
+        ensure!((manifest.format == FORMAT_ENCRYPTED) == manifest.sealed.is_some(), "invalid encrypted backup manifest");
         Ok(manifest)
     }
 
@@ -105,6 +159,7 @@ impl Manifest {
     pub fn write(&self, folder: &Path, ownership: Ownership) -> Result<()> {
         let path = folder.join(MANIFEST);
         let text = toml::to_string(self).context("write the manifest")?;
+        ensure!(text.len() as u64 <= MAX_MANIFEST, "backup manifest is too large");
         let mut file = skyward_files::make_file(&path, ownership)?;
         file.write_all(text.as_bytes()).with_context(|| format!("write {}", path.display()))?;
         file.sync_all().with_context(|| format!("write {}", path.display()))
@@ -117,7 +172,7 @@ impl Manifest {
 
     /// The bytes its files take.
     pub fn size(&self) -> u64 {
-        self.items.iter().map(|i| i.stored.stored).sum()
+        self.items.iter().fold(0, |total, item| total.saturating_add(item.stored.stored))
     }
 }
 
@@ -132,6 +187,7 @@ mod tests {
         std::fs::create_dir_all(&at).unwrap();
         let stored = |name: &str, size| Stored { files: vec![format!("{name}.000")], size, stored: size / 2, compressed: true, sha256: "ab".repeat(32) };
         let m = Manifest {
+            sealed: None,
             format: FORMAT,
             device: "ishtar".into(),
             made: 1_792_561_872,
@@ -161,8 +217,38 @@ mod tests {
         let m = Manifest::read(&at).unwrap();
         assert_eq!((m.format, m.android.as_deref(), m.parts()), (FORMAT_WITHOUT_STORAGE, None, [false, false, true, false, false]));
         std::fs::write(at.join(MANIFEST), before.replace("format = 1", "format = 3")).unwrap();
+        assert!(Manifest::read(&at).unwrap_err().to_string().contains("invalid encrypted backup manifest"));
+        std::fs::write(at.join(MANIFEST), before.replace("format = 1", "format = 4")).unwrap();
         let e = Manifest::read(&at).unwrap_err();
-        assert!(e.to_string().ends_with("is in layout 3, which this recovery does not read"), "{e:#}");
+        assert!(e.to_string().ends_with("is in layout 4, which this recovery does not read"), "{e:#}");
         std::fs::remove_dir_all(&at).unwrap();
+    }
+
+    #[test]
+    fn custom_restore_uses_the_marked_layout_and_an_exact_whitelist() -> Result<()> {
+        let item = |name: &str| Item { part: Part::Image, name: format!("image-{name}"), stored: store::Stored {
+            files: vec![format!("{name}.000")], size: 4096, stored: 4096, compressed: false, sha256: "ab".repeat(32),
+        } };
+        let mut manifest = Manifest { format: FORMAT, device: "raphael".into(), made: 0, slot: RAPHAEL_STANDARD_SLOT.into(),
+            system: None, android: None, data_key: None, items: ["boot", "system", "vendor", "product", "persist", "modemst1", "super"].map(item).to_vec(), sealed: None };
+        let standard = |manifest: &Manifest, name: &str| {
+            manifest.raphael_restore_images(RAPHAEL_STANDARD_SLOT, &[name.into()], false, false).map(|chosen| chosen[0].1)
+        };
+        assert_eq!(standard(&manifest, "system")?, RaphaelImageTarget::Physical);
+        for name in ["product", "persist", "modemst1", "super", "missing", "../system"] {
+            assert!(standard(&manifest, name).is_err(), "{name}");
+        }
+        assert!(manifest.raphael_restore_images(RAPHAEL_STANDARD_SLOT, &["boot".into()], true, false).is_err());
+        assert!(manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &["boot".into()], false, false).is_err());
+        manifest.slot = RAPHAEL_RETROFIT_SLOT.into();
+        let names = vec!["system".into(), "product".into()];
+        assert!(manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &names, false, true).is_err());
+        let chosen = manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &names, false, false)?;
+        assert_eq!(chosen.iter().map(|(_, target)| *target).collect::<Vec<_>>(), vec![RaphaelImageTarget::Logical; 2]);
+        assert!(manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &["vendor".into()], false, false).is_err());
+        assert!(manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &["system".into(), "system".into()], false, false).is_err());
+        manifest.items.push(item("system"));
+        assert!(manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &names, false, false).is_err());
+        Ok(())
     }
 }

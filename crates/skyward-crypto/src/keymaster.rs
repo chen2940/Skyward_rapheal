@@ -131,6 +131,7 @@ impl<'a> Keymaster<'a> {
 
     /// Convert a long-term storage blob to a boot-specific wrapped key for ICE.
     pub fn export_storage_key(&self, blob: &[u8]) -> Result<Vec<u8>> {
+        let blob = legacy_hardware_blob(blob)?;
         match self.export(blob)? {
             Some(key) => Ok(key),
             None => self.export(&self.upgrade(blob, &[])?)?.context("the renewed ICE storage key still requires an upgrade"),
@@ -244,6 +245,7 @@ impl<'a> Keymaster<'a> {
     ) -> Result<Vec<u8>> {
         const TAG_BYTES: usize = 16;
         ensure!(nonce.len() == 12 && body.len() >= TAG_BYTES, "invalid vold GCM message length");
+        let key_blob = legacy_hardware_blob(key_blob)?;
         let handle = match self.begin(key_blob, app_id, nonce, token)? {
             Some(handle) => handle,
             None => self.begin(&self.upgrade(key_blob, app_id)?, app_id, nonce, token)?.context("the renewed wrapping key still requires an upgrade")?,
@@ -272,5 +274,28 @@ impl<'a> Keymaster<'a> {
 impl Decryptor for Keymaster<'_> {
     fn gcm_decrypt(&self, key_blob: &[u8], app_id: &[u8], nonce: &[u8], body: &[u8]) -> Result<Vec<u8>> {
         self.gcm_decrypt_authenticated(key_blob, app_id, nonce, body, None)
+    }
+}
+
+fn legacy_hardware_blob(blob: &[u8]) -> Result<&[u8]> {
+    match blob.strip_prefix(b"pKMblob") {
+        Some([0, inner @ ..]) if !inner.is_empty() => Ok(inner),
+        Some([1, ..]) => bail!("a software-emulated keystore2 blob cannot be opened with hardware Keymaster"),
+        Some(_) => bail!("invalid keystore2 compatibility header"),
+        None => Ok(blob),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::legacy_hardware_blob;
+
+    #[test]
+    fn legacy_keymaster_accepts_raw_and_hardware_compat_blobs() {
+        assert_eq!(legacy_hardware_blob(b"legacy").unwrap(), b"legacy");
+        assert_eq!(legacy_hardware_blob(b"pKMblob\x00legacy").unwrap(), b"legacy");
+        for invalid in [b"pKMblob".as_slice(), b"pKMblob\x00", b"pKMblob\x01key", b"pKMblob\x02key"] {
+            assert!(legacy_hardware_blob(invalid).is_err());
+        }
     }
 }

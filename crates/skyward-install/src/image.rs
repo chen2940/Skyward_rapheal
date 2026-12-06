@@ -19,6 +19,9 @@ const VENDOR_BOOT_MAGIC: &[u8] = b"VNDRBOOT";
 /// A dtbo image starts with this, big-endian.
 const DTBO_MAGIC: &[u8] = &[0xd7, 0xb7, 0xab, 0x1e];
 const VBMETA_MAGIC: &[u8] = b"AVB0";
+const LOGO_MAGIC: &[u8] = b"LOGO!!!!";
+const LOGO_BLOCK: u64 = 4096;
+const LOGO_HEADER: u64 = 4 * LOGO_BLOCK;
 
 /// The most read of an image to tell its kind: the headers at its start,
 /// a filesystem's superblock, and the geometry of a super.
@@ -63,6 +66,7 @@ pub enum ImageKind {
     VendorBoot,
     Dtbo,
     Vbmeta,
+    Logo,
     /// All of super, with every logical partition in it.
     Super,
     /// A filesystem, as a logical partition holds one.
@@ -115,7 +119,7 @@ impl ImageKind {
             ImageKind::VendorBoot => &["vendor_boot"],
             ImageKind::Dtbo => &["dtbo"],
             ImageKind::Vbmeta => &["vbmeta", "vbmeta_system", "vbmeta_vendor"],
-            ImageKind::Super | ImageKind::Filesystem(_) | ImageKind::Other => &[],
+            ImageKind::Super | ImageKind::Filesystem(_) | ImageKind::Logo | ImageKind::Other => &[],
         }
     }
 }
@@ -151,6 +155,18 @@ pub struct Layout {
 }
 
 impl Layout {
+    #[cfg(any(target_os = "android", test))]
+    fn covers_prefix(&self, bytes: u64) -> bool {
+        let mut end = 0;
+        for run in &self.runs {
+            if run.at != end || end >= bytes {
+                break;
+            }
+            end += run.len;
+        }
+        end >= bytes
+    }
+
     /// A file of `len` bytes that goes in as it is.
     pub fn whole(len: u64) -> Layout {
         let runs = if len == 0 { Vec::new() } else { vec![Run { at: 0, len, source: Source::File(0) }] };
@@ -332,7 +348,51 @@ pub fn detect<R: Read + Seek>(file: &mut R, head: &[u8]) -> Result<ImageKind> {
             return Ok(ImageKind::Filesystem(filesystem));
         }
     }
+    if head.len() == HEAD && has_logo(file)? {
+        return Ok(ImageKind::Logo);
+    }
     Ok(ImageKind::Other)
+}
+
+fn has_logo<R: Read + Seek>(file: &mut R) -> Result<bool> {
+    let len = file.seek(SeekFrom::End(0))?;
+    if len < LOGO_HEADER + LOGO_MAGIC.len() as u64 {
+        return Ok(false);
+    }
+    file.seek(SeekFrom::Start(LOGO_HEADER))?;
+    let mut magic = [0; 8];
+    file.read_exact(&mut magic)?;
+    if magic != LOGO_MAGIC {
+        return Ok(false);
+    }
+
+    let mut table = [0; LOGO_BLOCK as usize - 8];
+    file.read_exact(&mut table).context("read the Xiaomi boot logo table")?;
+    let data_start = LOGO_HEADER + LOGO_BLOCK;
+    let mut previous_end = data_start;
+    let mut pictures = 0;
+    for entry in table.chunks_exact(8) {
+        let start = u64::from(u32::from_le_bytes(entry[..4].try_into().unwrap())) * LOGO_BLOCK;
+        let bytes = u64::from(u32::from_le_bytes(entry[4..].try_into().unwrap())) * LOGO_BLOCK;
+        if start == 0 {
+            ensure!(bytes == 0, "the Xiaomi boot logo table has an entry with no offset");
+            break;
+        }
+        let end = start + bytes;
+        ensure!(start >= previous_end && bytes > 0 && end <= len.div_ceil(LOGO_BLOCK) * LOGO_BLOCK
+            && start + 14 <= len, "a Xiaomi boot logo entry overlaps another entry or lies outside the image");
+        file.seek(SeekFrom::Start(start))?;
+        let mut bitmap = [0; 14];
+        file.read_exact(&mut bitmap).context("read a Xiaomi boot logo bitmap header")?;
+        let bitmap_size = u64::from(u32::from_le_bytes(bitmap[2..6].try_into().unwrap()));
+        let pixels = u64::from(u32::from_le_bytes(bitmap[10..14].try_into().unwrap()));
+        ensure!(bitmap.starts_with(b"BM") && pixels >= 26 && pixels < bitmap_size
+            && bitmap_size <= bytes && start + bitmap_size <= len, "invalid or truncated bitmap in Xiaomi boot logo");
+        previous_end = end;
+        pictures += 1;
+    }
+    ensure!(pictures > 0, "the Xiaomi boot logo has no bitmaps");
+    Ok(true)
 }
 
 /// Whether a packed ramdisk is a recovery's, by the names in its archive.
@@ -418,8 +478,10 @@ pub fn device(dir: &Path, name: &str, slot: Slot) -> PathBuf {
 pub enum Place {
     /// One of a pair, a partition in each slot.
     Slotted,
-    /// A physical partition the phone has once, or an unslotted logical target.
+    /// A physical partition the phone has once.
     Single,
+    /// A logical partition on an unslotted retrofit device.
+    RetrofitLogical,
     /// A logical partition in super, of the slot the phone runs from.
     Logical,
 }
@@ -460,6 +522,7 @@ pub fn targets(kind: ImageKind, named: Option<&str>, dir: &Path, logical: &[Stri
     };
     let mut found: Vec<Target> = Vec::new();
     match kind {
+        ImageKind::Logo => {},
         ImageKind::Boot { .. } | ImageKind::VendorBoot | ImageKind::Dtbo | ImageKind::Vbmeta => {
             for name in kind.partitions() {
                 if slotted(name)? {
@@ -496,34 +559,53 @@ pub fn targets(kind: ImageKind, named: Option<&str>, dir: &Path, logical: &[Stri
 #[cfg(any(target_os = "android", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RaphaelImageRoute {
-    BootChain,
-    Logical,
+    Physical(&'static str),
+    StandardFilesystem(&'static str),
+    IndependentFilesystem(&'static str),
+    Logical(&'static str),
 }
 
 #[cfg(any(target_os = "android", test))]
-pub(crate) fn raphael_image_route(options: &crate::Options, kind: ImageKind) -> Option<RaphaelImageRoute> {
-    if options.prepare_raphael_system.is_some() {
-        let filesystem = matches!(kind, ImageKind::Filesystem(Filesystem::Ext4 | Filesystem::Erofs));
-        Some(if filesystem { RaphaelImageRoute::Logical } else { RaphaelImageRoute::BootChain })
-    } else {
-        options.check_raphael_static.map(|_| RaphaelImageRoute::BootChain)
-    }
-}
-
-/// The boot-chain partitions permitted by the Raphael Only-A image installer.
-/// Physical system and vendor are never offered here.
-#[cfg(any(target_os = "android", test))]
-pub(crate) fn raphael_boot_targets(kind: ImageKind, named: Option<&str>, dir: &Path) -> Result<Vec<Target>> {
-    let mut targets = Vec::new();
-    for &name in kind.partitions() {
-        if ["boot", "recovery", "dtbo", "vbmeta"].contains(&name) && dir.join(name).try_exists()? {
-            targets.push(Target { name: name.into(), place: Place::Single });
+pub(crate) fn raphael_image_route(dynamic: bool, kind: ImageKind, named: Option<&str>) -> Option<RaphaelImageRoute> {
+    use RaphaelImageRoute::*;
+    Some(match kind {
+        ImageKind::Logo => Physical("logo"),
+        ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Recovery } if named != Some("boot") => Physical("recovery"),
+        ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Generic | Ramdisk::None } if named != Some("recovery") => Physical("boot"),
+        ImageKind::Dtbo => Physical("dtbo"),
+        ImageKind::Vbmeta if !matches!(named, Some("vbmeta_system" | "vbmeta_vendor")) => Physical("vbmeta"),
+        ImageKind::Filesystem(filesystem @ (Filesystem::Ext4 | Filesystem::Erofs)) => {
+            let named = named?;
+            if filesystem == Filesystem::Ext4 && let Some(name) = ["cust", "cache"].into_iter().find(|&name| name == named) {
+                if dynamic { IndependentFilesystem(name) } else { StandardFilesystem(name) }
+            } else if dynamic {
+                Logical(["system", "vendor", "product", "odm", "system_ext"].into_iter().find(|&name| name == named)?)
+            } else if filesystem == Filesystem::Ext4 {
+                StandardFilesystem(["system", "vendor"].into_iter().find(|&name| name == named)?)
+            } else {
+                return None;
+            }
         }
-    }
-    if let Some(index) = named.and_then(|name| targets.iter().position(|target| target.name == name)) {
-        targets[..=index].rotate_right(1);
-    }
-    Ok(targets)
+        _ => return None,
+    })
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn raphael_writes_standard_header(layout: &Layout) -> bool {
+    layout.covers_prefix(4096)
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn raphael_logical_target<'a>(metadata: &'a skyward_lp::Metadata, name: &str, size: u64) -> Option<&'a skyward_lp::Partition> {
+    metadata.partition(name).filter(|part| {
+        size > 0 && part.bytes() >= size && part.extents.iter().all(|extent| matches!(extent, skyward_lp::Extent::Linear { .. }))
+    })
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn raphael_independent_target(metadata: &skyward_lp::Metadata, backings: &[(u32, u32)], name: &str, number: (u32, u32)) -> bool {
+    !backings.contains(&number) && !metadata.block_devices.iter().any(|device| device.partition_name == name)
+        && metadata.partition(name).is_none()
 }
 
 /// Check that the image of a whole super in `image` is one for a super
@@ -718,6 +800,75 @@ mod tests {
 
     fn kind_of(image: &[u8]) -> Result<ImageKind> {
         Ok(open(&mut Cursor::new(image), image.len() as u64)?.kind)
+    }
+
+    #[test]
+    fn xiaomi_logo_needs_a_valid_table_and_bitmaps_at_the_declared_offsets() {
+        let mut logo = vec![0; (6 * LOGO_BLOCK) as usize];
+        let header = LOGO_HEADER as usize;
+        let picture = (5 * LOGO_BLOCK) as usize;
+        logo[header..header + 8].copy_from_slice(LOGO_MAGIC);
+        logo[header + 8..header + 12].copy_from_slice(&5u32.to_le_bytes());
+        logo[header + 12..header + 16].copy_from_slice(&1u32.to_le_bytes());
+        assert!(kind_of(&logo).is_err(), "the magic alone is not enough");
+        logo[picture..picture + 2].copy_from_slice(b"BM");
+        logo[picture + 2..picture + 6].copy_from_slice(&58u32.to_le_bytes());
+        logo[picture + 10..picture + 14].copy_from_slice(&54u32.to_le_bytes());
+        assert_eq!(kind_of(&logo).unwrap(), ImageKind::Logo);
+        assert_eq!(kind_of(&logo[..picture + 58]).unwrap(), ImageKind::Logo, "final padding is optional");
+        assert!(kind_of(&logo[..picture + 57]).is_err(), "truncated bitmap");
+        logo[header + 16..header + 24].copy_from_slice(&[5, 0, 0, 0, 1, 0, 0, 0]);
+        assert!(kind_of(&logo).is_err(), "overlapping entries");
+    }
+
+    #[test]
+    #[ignore = "requires an extracted Raphael factory logo.img"]
+    fn raphael_factory_logo_image() {
+        let path = std::env::var_os("SKYWARD_TEST_FACTORY_LOGO").expect("set SKYWARD_TEST_FACTORY_LOGO to the extracted logo.img");
+        let mut file = std::fs::File::open(path).unwrap();
+        let len = file.metadata().unwrap().len();
+        assert_eq!(open(&mut file, len).unwrap().kind, ImageKind::Logo);
+    }
+
+    #[test]
+    #[ignore = "requires the extracted V12.5.6.0.RFKCNXM factory images"]
+    fn raphael_factory_image_matrix() -> Result<()> {
+        use RaphaelImageRoute::*;
+        let dir = PathBuf::from(std::env::var_os("SKYWARD_TEST_RAPHAEL_FACTORY").context("set the extracted factory directory")?);
+        for (name, capacity_kib, standard, dynamic, sparse) in [
+            ("boot", 131072, Physical("boot"), Physical("boot"), false),
+            ("recovery", 65536, Physical("recovery"), Physical("recovery"), false),
+            ("dtbo", 32768, Physical("dtbo"), Physical("dtbo"), false),
+            ("vbmeta", 128, Physical("vbmeta"), Physical("vbmeta"), false),
+            ("logo", 65536, Physical("logo"), Physical("logo"), false),
+            ("system", 3670016, StandardFilesystem("system"), Logical("system"), true),
+            ("vendor", 1572864, StandardFilesystem("vendor"), Logical("vendor"), true),
+            ("cust", 1048576, StandardFilesystem("cust"), IndependentFilesystem("cust"), true),
+            ("cache", 262144, StandardFilesystem("cache"), IndependentFilesystem("cache"), true),
+        ] {
+            let path = dir.join(format!("{name}.img"));
+            let mut file = std::fs::File::open(&path).with_context(|| format!("open {}", path.display()))?;
+            let len = file.metadata()?.len();
+            let image = open(&mut file, len).with_context(|| format!("parse {}", path.display()))?;
+            println!("{name}: {:?}, {len} -> {} bytes", image.kind, image.layout.size);
+            assert_eq!(image.layout.sparse, sparse, "{name}");
+            if name == "system" {
+                assert!(raphael_writes_standard_header(&image.layout));
+            }
+            assert!((1..=capacity_kib * 1024).contains(&image.layout.size), "{name}");
+            assert_eq!(raphael_image_route(false, image.kind, Some(name)), Some(standard), "{name}");
+            assert_eq!(raphael_image_route(true, image.kind, Some(name)), Some(dynamic), "{name}");
+        }
+        for name in ["userdata", "metadata", "misc", "persist", "ifaa", "dummy_modemst", "dummy_fsc", "dummy_devinfo"] {
+            let path = dir.join(format!("{name}.img"));
+            let mut file = std::fs::File::open(&path).with_context(|| format!("open {}", path.display()))?;
+            let len = file.metadata()?.len();
+            if let Ok(image) = open(&mut file, len) {
+                assert_eq!(raphael_image_route(false, image.kind, Some(name)), None, "{name}");
+                assert_eq!(raphael_image_route(true, image.kind, Some(name)), None, "{name}");
+            }
+        }
+        Ok(())
     }
 
     #[test]
@@ -928,36 +1079,85 @@ mod tests {
     }
 
     #[test]
-    fn raphael_standard_and_dynamic_share_physical_image_routing() {
+    fn raphael_standard_and_dynamic_image_routing() {
+        use RaphaelImageRoute::*;
         let recovery = ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Recovery };
+        let boot = ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Generic };
         let ext4 = ImageKind::Filesystem(Filesystem::Ext4);
         let erofs = ImageKind::Filesystem(Filesystem::Erofs);
-        let standard = crate::Options { check_raphael_static: Some(|| unreachable!()), ..Default::default() };
-        let dynamic = crate::Options { prepare_raphael_system: Some(|| unreachable!()), ..Default::default() };
-        for waiting in [false, true] {
-            let standard = crate::Options { raphael_waiting_for_rom: waiting, ..standard };
-            let dynamic = crate::Options { raphael_waiting_for_rom: waiting, ..dynamic };
-            assert_eq!(raphael_image_route(&standard, recovery), Some(RaphaelImageRoute::BootChain));
-            assert_eq!(raphael_image_route(&dynamic, recovery), Some(RaphaelImageRoute::BootChain));
-            for kind in [ext4, erofs] {
-                assert_eq!(raphael_image_route(&standard, kind), Some(RaphaelImageRoute::BootChain));
-                assert_eq!(raphael_image_route(&dynamic, kind), Some(RaphaelImageRoute::Logical));
+        for dynamic in [false, true] {
+            for (kind, target) in [(recovery, "recovery"), (boot, "boot"), (ImageKind::Logo, "logo"),
+                (ImageKind::Dtbo, "dtbo"), (ImageKind::Vbmeta, "vbmeta")]
+            {
+                assert_eq!(raphael_image_route(dynamic, kind, None), Some(Physical(target)));
             }
+            for filesystem in [ext4, erofs] {
+                for name in ["system", "vendor"] {
+                    let route = if dynamic { Some(Logical(name)) } else { (filesystem == ext4).then_some(StandardFilesystem(name)) };
+                    assert_eq!(raphael_image_route(dynamic, filesystem, Some(name)), route);
+                }
+                for name in ["odm", "product", "system_ext"] {
+                    assert_eq!(raphael_image_route(dynamic, filesystem, Some(name)), dynamic.then_some(Logical(name)));
+                }
+            }
+            for name in ["cust", "cache"] {
+                let route = if dynamic { IndependentFilesystem(name) } else { StandardFilesystem(name) };
+                assert_eq!(raphael_image_route(dynamic, ext4, Some(name)), Some(route));
+                assert_eq!(raphael_image_route(dynamic, erofs, Some(name)), None);
+            }
+            assert_eq!(raphael_image_route(dynamic, recovery, Some("boot")), None);
+            assert_eq!(raphael_image_route(dynamic, boot, Some("recovery")), None);
+            assert_eq!(raphael_image_route(dynamic, ImageKind::Vbmeta, Some("vbmeta_vendor")), None);
+            for (kind, name) in [(ImageKind::Super, "super"), (ImageKind::Other, "system"),
+                (ImageKind::VendorBoot, "vendor_boot"), (ImageKind::Filesystem(Filesystem::F2fs), "system")]
+            {
+                assert_eq!(raphael_image_route(dynamic, kind, Some(name)), None);
+            }
+            for name in ["logo", "metadata", "misc", "persist", "userdata", "ifaa", "super", "modem", "abl", "NON-HLOS", "random"] {
+                assert_eq!(raphael_image_route(dynamic, ext4, Some(name)), None);
+            }
+            assert_eq!(raphael_image_route(dynamic, ext4, None), None);
         }
-        assert_eq!(raphael_image_route(&crate::Options::default(), recovery), None);
     }
 
     #[test]
-    fn raphael_boot_targets_never_offer_backing_or_firmware_partitions() {
-        let dir = tempfile::tempdir().unwrap();
-        for name in ["boot", "recovery", "system", "vendor", "super", "abl", "userdata"] {
-            std::fs::write(dir.path().join(name), []).unwrap();
+    fn raphael_dynamic_capacity_and_independent_partition_follow_the_installed_table() -> Result<()> {
+        use skyward_lp::{Extent, Partition, raphael};
+        let mut capacities = raphael::LEGACY_CAPACITIES.to_vec();
+        let mut lp = Cursor::new(raphael::bootstrap(raphael::LEGACY_CAPACITIES)?);
+        let mut metadata = skyward_lp::read_with(|offset, len| {
+            lp.seek(SeekFrom::Start(offset))?;
+            let mut buf = vec![0; len];
+            lp.read_exact(&mut buf)?;
+            Ok(buf)
+        }, 0)?;
+        let mut backings = vec![(8, 1), (8, 2)];
+        assert!(raphael_logical_target(&metadata, "system", 512).is_none(), "empty retrofit table");
+        for (name, device, sectors) in [("system", 0, 8), ("vendor", 1, 16)] {
+            metadata.partitions.push(Partition { name: name.into(), attributes: 1, group: 0,
+                extents: vec![Extent::Linear { sectors, device, sector: 2048 }] });
         }
-        let recovery = ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Recovery };
-        assert_eq!(raphael_boot_targets(recovery, Some("recovery"), dir.path()).unwrap()[0].name, "recovery");
-        assert!(raphael_boot_targets(ImageKind::Super, Some("super"), dir.path()).unwrap().is_empty());
-        assert!(raphael_boot_targets(ImageKind::Other, Some("abl"), dir.path()).unwrap().is_empty());
-        assert!(raphael_boot_targets(ImageKind::Filesystem(Filesystem::Ext4), Some("vendor"), dir.path()).unwrap().is_empty());
+        raphael::validate_installed(&metadata, &capacities)?;
+        assert_eq!(raphael_logical_target(&metadata, "system", 4096).unwrap().name, "system");
+        assert!(raphael_logical_target(&metadata, "system", 4097).is_none(), "vendor fitting does not make it a candidate");
+        assert!(raphael_logical_target(&metadata, "odm", 512).is_none());
+        assert!(raphael_independent_target(&metadata, &backings, "cust", (8, 3)));
+        assert!(!raphael_independent_target(&metadata, &backings, "cust", (8, 1)), "aliased path");
+        let mut cust = metadata.block_devices[1].clone();
+        cust.partition_name = "cust".into();
+        capacities.push(cust.size);
+        metadata.block_devices.push(cust);
+        backings.push((8, 3));
+        metadata.partitions[0].extents.push(Extent::Linear { sectors: 8, device: 2, sector: 2048 });
+        raphael::validate_installed(&metadata, &capacities)?;
+        assert_eq!(raphael_logical_target(&metadata, "system", 8192).unwrap().extents.len(), 2);
+        assert!(!raphael_independent_target(&metadata, &backings, "cust", (8, 4)), "LP names cust even if a path changed");
+        assert!(raphael_independent_target(&metadata, &backings, "cache", (8, 4)));
+        metadata.partitions[0].extents[1] = Extent::Zero { sectors: 8 };
+        assert!(raphael_logical_target(&metadata, "system", 8192).is_none());
+        metadata.partitions[0].extents[1] = Extent::Linear { sectors: 8, device: 2, sector: capacities[2] / 512 };
+        assert!(raphael::validate_installed(&metadata, &capacities).is_err());
+        Ok(())
     }
 
     #[test]

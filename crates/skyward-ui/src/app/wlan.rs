@@ -48,7 +48,45 @@ pub(super) fn refused(l: Lang, security: Security, password: &str) -> Option<&'s
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SavedNetwork {
+    pub ssid: Vec<u8>,
+    pub security: Security,
+}
+
+impl SavedNetwork {
+    pub fn connection_security(&self, network: Security) -> Option<Security> {
+        match (self.security, network) {
+            (saved, seen) if saved == seen && saved.password() => Some(saved),
+            (Security::PskSae, seen) if seen.password() => Some(seen),
+            (saved, Security::PskSae) if saved.password() => Some(saved),
+            _ => None,
+        }
+    }
+}
+
+impl State {
+    pub fn saved_network(&self, network: &Network) -> Option<&SavedNetwork> {
+        self.saved_wlan.iter().filter(|saved| saved.ssid == network.ssid
+            && saved.connection_security(network.security).is_some())
+            .max_by_key(|saved| saved.security == network.security)
+    }
+}
+
 impl App {
+    pub fn set_saved_wlan(&mut self, networks: Vec<SavedNetwork>) {
+        if self.state.saved_wlan != networks {
+            self.state.saved_wlan = networks;
+            if matches!(self.screen(), Screen::Wlan | Screen::WlanSaved | Screen::WlanNetwork) {
+                self.refresh();
+            }
+        }
+    }
+
+    pub fn saved_wlan_notice(&mut self, text: &str, now: u64) {
+        self.say(text, now);
+    }
+
     /// How the WLAN stands, as the runtime last told it.
     pub fn set_wlan(&mut self, w: Wlan) {
         if self.state.wlan.as_ref() == Some(&w) {
@@ -82,6 +120,11 @@ impl App {
 
     /// Open the password page for `network`, empty.
     pub(super) fn ask_password(&mut self, network: Network) {
+        self.save_password_for(network, false);
+    }
+
+    pub(super) fn save_password_for(&mut self, network: Network, save: bool) {
+        self.state.save_network = save;
         self.state.joining = Some(network);
         self.state.password.clear();
         self.state.show_password = false;
@@ -95,6 +138,54 @@ mod tests {
     use super::*;
     use crate::app::testing::*;
     use crate::color::over;
+
+    #[test]
+    fn saved_wlan_groups_visible_networks_and_manages_offline_entries() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = App::new(Screen::Wlan, W, H, PPD);
+        let nearby = |ssid: &str, security| Network {
+            ssid: ssid.as_bytes().to_vec(), name: ssid.into(), signal: -50, frequency: 2462, bands: Default::default(), security,
+        };
+        let saved = SavedNetwork { ssid: b"saved".to_vec(), security: Security::Psk };
+        let offline = SavedNetwork { ssid: b"offline".to_vec(), security: Security::Sae };
+        app.set_wlan(Wlan { power: Power::On, joined: None,
+            networks: vec![nearby("nearby", Security::Open), nearby("saved", Security::PskSae), nearby("offline", Security::Open)] });
+        app.set_saved_wlan(vec![saved.clone(), offline.clone()]);
+        let frame = app.frame(&fonts, &info);
+        let position = |index| frame.hits.iter().position(|hit| hit.action == Action::JoinNetwork(index)).unwrap();
+        assert!(position(1) < position(0) && position(0) < position(2));
+        assert_eq!(app.act(Action::JoinNetwork(1), 500), vec![Effect::JoinSavedWlan { saved: saved.clone(), security: Security::PskSae }]);
+        assert!(matches!(app.act(Action::JoinNetwork(2), 600).as_slice(), [Effect::JoinWlan { save: false, security: Security::Open, .. }]));
+        app.set_wlan(Wlan::default());
+        tap(&mut app, &fonts, &info, Action::Open(Screen::WlanSaved));
+        assert_eq!(app.screen(), Screen::WlanSaved);
+        assert_eq!(tap(&mut app, &fonts, &info, Action::ForgetSavedWlan(1)), vec![Effect::SetWlanSaved { network: offline, save: false, disconnect: true }]);
+        app.set_saved_wlan(vec![saved]);
+        assert!(!app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::ForgetSavedWlan(1)));
+    }
+
+    #[test]
+    fn wifi_password_and_details_offer_explicit_save() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = App::new(Screen::Wlan, W, H, PPD);
+        let ssid = b"Skyward".to_vec();
+        app.set_wlan(Wlan { power: Power::On, joined: None, networks: vec![Network {
+            ssid: ssid.clone(), name: "Skyward".into(), signal: -45, frequency: 2462, bands: Default::default(), security: Security::Psk,
+        }] });
+        app.act(Action::JoinNetwork(0), 500);
+        assert_eq!(app.screen(), Screen::WlanPassword);
+        assert!(!app.state.save_network);
+        tap(&mut app, &fonts, &info, Action::ToggleSaveNetwork);
+        assert!(app.state.save_network);
+        app.state.password = "testpass".into();
+        let result = app.act(Action::Type(Cap::Enter), 1000);
+        assert!(result.iter().any(|effect| matches!(effect, Effect::JoinWlan { save: true, .. })));
+        app.act(Action::NetworkDetails(0), 1500);
+        assert_eq!(app.screen(), Screen::WlanNetwork);
+        tap(&mut app, &fonts, &info, Action::ToggleSaveNetwork);
+        assert_eq!(app.screen(), Screen::WlanPassword);
+        assert!(app.state.save_network);
+    }
 
     #[test]
     fn raphael_wlan_and_online_update_wait_for_a_rom_in_both_layouts() {
@@ -132,7 +223,7 @@ mod tests {
         app.set_wlan(Wlan { power: Power::On, networks: nearby, joined: None });
         tap(&mut app, &f, &i, Action::JoinNetwork(2));
         assert_eq!(toast(&app), Some("暂不支持 WEP 加密的网络"));
-        let cafe = Effect::JoinWlan { ssid: b"Skyward-Open".to_vec(), name: "Skyward-Open".into(), security: Security::Open, password: Secret::default() };
+        let cafe = Effect::JoinWlan { ssid: b"Skyward-Open".to_vec(), name: "Skyward-Open".into(), security: Security::Open, password: Secret::default(), save: false };
         assert_eq!(tap(&mut app, &f, &i, Action::JoinNetwork(1)), vec![cafe], "an open network is joined at once");
         tap(&mut app, &f, &i, Action::JoinNetwork(0));
         assert_eq!(app.screen(), Screen::WlanPassword);
@@ -147,8 +238,8 @@ mod tests {
         tap(&mut app, &f, &i, Action::Type(Cap::Show(Layer::Digits)));
         type_in(&mut app, "12");
         let fx = tap(&mut app, &f, &i, Action::Type(Cap::Enter));
-        let join = Effect::JoinWlan { ssid: b"Skyward".to_vec(), name: "Skyward".into(), security: Security::Psk, password: Secret("secret12".into()) };
-        assert_eq!(format!("{join:?}"), r#"JoinWlan { ssid: [83, 107, 121, 119, 97, 114, 100], name: "Skyward", security: Psk, password: Secret(8 characters) }"#, "what is printed leaves the password out");
+        let join = Effect::JoinWlan { ssid: b"Skyward".to_vec(), name: "Skyward".into(), security: Security::Psk, password: Secret("secret12".into()), save: false };
+        assert!(!format!("{join:?}").contains("secret12"), "what is printed leaves the password out");
         assert_eq!(fx, vec![join]);
         assert_eq!(app.screen(), Screen::Wlan, "the WLAN page shows how joining goes");
         assert_eq!((app.state.password.as_str(), app.state.joining.as_ref()), ("", None), "the password is not kept");
@@ -246,7 +337,7 @@ mod tests {
         tap(&mut app, &f, &i, Action::Type(Cap::Show(Layer::Digits)));
         type_in(&mut app, "12");
         let fx = tap(&mut app, &f, &i, Action::Type(Cap::Enter));
-        let join = Effect::JoinWlan { ssid: b"skyward".to_vec(), name: "skyward".into(), security: Security::Psk, password: Secret("secret12".into()) };
+        let join = Effect::JoinWlan { ssid: b"skyward".to_vec(), name: "skyward".into(), security: Security::Psk, password: Secret("secret12".into()), save: false };
         assert_eq!(fx, vec![join]);
         assert_eq!(app.screen(), Screen::Wlan, "the WLAN page shows how joining goes");
         assert_eq!((app.state.adding.as_ref(), app.state.password.as_str()), (None, ""), "nothing typed is kept");
@@ -274,7 +365,7 @@ mod tests {
         tap(&mut app, &f, &i, Action::Type(Cap::Backspace));
         let fx = tap(&mut app, &f, &i, Action::Type(Cap::Enter));
         let name = "a".repeat(32);
-        assert_eq!(fx, vec![Effect::JoinWlan { ssid: name.clone().into_bytes(), name, security: Security::Open, password: Secret::default() }]);
+        assert_eq!(fx, vec![Effect::JoinWlan { ssid: name.clone().into_bytes(), name, security: Security::Open, password: Secret::default(), save: false }]);
     }
 
     #[test]

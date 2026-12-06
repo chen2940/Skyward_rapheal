@@ -3,6 +3,45 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::path::Path;
 
+pub const RAPHAEL_SUPER_ARG: &str = "androidboot.super_partition=system";
+
+pub fn raphael_layout_cmdline(cmdline: &str, dynamic: bool) -> Result<Option<String>> {
+    let mut args = cmdline.split_ascii_whitespace().filter(|arg| arg.starts_with("androidboot.super_partition="));
+    let inherited = args.next();
+    ensure!(inherited.is_none_or(|arg| arg == RAPHAEL_SUPER_ARG) && args.next().is_none(),
+        "unexpected Raphael super partition boot arguments");
+    if dynamic == inherited.is_some() {
+        return Ok(None);
+    }
+    let mut output = if dynamic {
+        let base = cmdline.trim_ascii_end();
+        format!("{base}{}{RAPHAEL_SUPER_ARG}", if base.is_empty() { "" } else { " " })
+    } else {
+        cmdline.split_inclusive(|character: char| character.is_ascii_whitespace())
+            .filter(|word| word.trim_ascii_end() != RAPHAEL_SUPER_ARG)
+            .collect::<String>()
+    };
+    if cmdline.ends_with('\n') && !output.ends_with('\n') {
+        output.truncate(output.trim_ascii_end().len());
+        output.push('\n');
+    }
+    Ok(Some(output))
+}
+
+#[cfg(test)]
+#[test]
+fn raphael_only_publishes_the_super_arg_for_dynamic_layout() -> Result<()> {
+    let standard = "quiet  androidboot.verifiedbootstate=orange\n";
+    let dynamic = raphael_layout_cmdline(standard, true)?.unwrap();
+    assert!(dynamic.ends_with(&format!(" {RAPHAEL_SUPER_ARG}\n")));
+    assert_eq!(raphael_layout_cmdline(&dynamic, false)?.as_deref(), Some(standard));
+    assert!(raphael_layout_cmdline(standard, false)?.is_none());
+    assert!(raphael_layout_cmdline(&dynamic, true)?.is_none());
+    assert!(raphael_layout_cmdline("androidboot.super_partition=super", false).is_err());
+    assert!(raphael_layout_cmdline(&format!("{RAPHAEL_SUPER_ARG} {RAPHAEL_SUPER_ARG}"), true).is_err());
+    Ok(())
+}
+
 /// Recovery ramdisk files Skyward reads, adds or changes, as archive paths
 /// (they sit under `/` once the kernel unpacks the ramdisk).
 pub mod ramdisk {
@@ -129,6 +168,8 @@ pub struct Wlan {
     /// Boot the Qualcomm modem and IPA used by the legacy Raphael WLAN driver.
     #[serde(default)]
     pub raphael_radio: bool,
+    #[serde(default)]
+    pub raphael_standalone_radio: bool,
     /// The network interface the driver makes.
     pub interface: String,
     /// The phone's own wpa_supplicant.
@@ -662,6 +703,8 @@ impl DeviceConfig {
             );
         }
         if let Some(wlan) = &cfg.wlan {
+            ensure!(!wlan.raphael_standalone_radio || (cfg.raphael_dual_layout && wlan.raphael_radio && wlan.modules.is_empty()),
+                "standalone Raphael WLAN requires the dual-layout image and its built-in driver");
             if wlan.raphael_radio {
                 ensure!(cfg.device.codename == "raphael" && !cfg.device.ab && (cfg.standalone_vendor || cfg.raphael_retrofit)
                     && cfg.firmware.as_ref().is_some_and(|firmware| firmware.partition == "modem"),

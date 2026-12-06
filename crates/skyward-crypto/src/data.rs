@@ -10,7 +10,7 @@ use crate::encryption::{self, key_dir, target, Encryption};
 use crate::gatekeeper::Gatekeeper;
 use crate::keymint::KeyMint;
 use crate::keystore::{StoredKey, Unwrap};
-use crate::shared_storage::{direct_directory, prepare_shared_dirs};
+use crate::shared_storage::{direct_directory, prepare_shared_dirs, raphael_media_directory};
 use crate::token::Token;
 use crate::user::Bound;
 use crate::weaver::Weaver;
@@ -183,7 +183,7 @@ pub(crate) fn show_owner_storage() -> Result<()> {
 
 /// Open the owner storage on physical userdata and prepare it on first use
 /// where the filesystem is writable.
-pub(crate) fn prepare_raphael_storage(entries: &[Entry]) -> Result<()> {
+pub(crate) fn prepare_raphael_storage(entries: &[Entry], standard_staging: bool) -> Result<()> {
     let point = Path::new(MOUNT);
     let userdata = Path::new(skyward_block::BY_NAME).join("userdata");
     let number = skyward_block::devnum(userdata)?;
@@ -194,25 +194,43 @@ pub(crate) fn prepare_raphael_storage(entries: &[Entry]) -> Result<()> {
         && entries.iter().any(|entry| entry.filesystem == mounted.filesystem),
         "{MOUNT} is not a userdata filesystem listed in the ROM's table");
 
-    let media = Path::new(SHARED_STORAGE);
+    let media = point.join(raphael_media_directory(standard_staging));
     let owner = media.join(OWNER.to_string());
     let sdcard = Path::new(SDCARD);
-    anyhow::ensure!(!mount::is_mount_point(media)? && !mount::is_mount_point(&owner)?,
+    anyhow::ensure!(!mount::is_mount_point(&media)? && !mount::is_mount_point(&owner)?,
         "another filesystem is mounted over shared storage");
     if let Some(shown) = mount::visible(sdcard)? {
-        anyhow::ensure!(shown.device == number && shown.root == Path::new("/media/0"),
+        let expected = Path::new("/").join(raphael_media_directory(standard_staging)).join(OWNER.to_string());
+        anyhow::ensure!(shown.device == number && shown.root == expected,
             "{SDCARD} is occupied by another mount");
     } else {
         anyhow::ensure!(direct_directory(sdcard)?, "{SDCARD} is not a direct directory");
     }
     if mounted.read_only {
-        if !direct_directory(media)? || !direct_directory(&owner)? {
+        if !direct_directory(&media)? || !direct_directory(&owner)? {
             return Ok(());
         }
     } else {
-        prepare_shared_dirs(media, &owner, (1023, 1023))?;
+        let ids = if standard_staging { (0, 0) } else { (1023, 1023) };
+        prepare_shared_dirs(&media, &owner, ids)?;
     }
-    show_owner_storage()
+    if !mount::is_mount_point(sdcard)? {
+        mount::bind(&owner, sdcard)?;
+    }
+    Ok(())
+}
+
+pub fn open_waiting_for_raphael_rom(retrofit: bool) -> Result<Opening> {
+    let entries = table()?;
+    anyhow::ensure!(encryption::plain_data(&entries)?, "pending Raphael Data is not plain");
+    let mounted = if mount::is_mount_point(Path::new(MOUNT))? { None } else { Some(open(None, &entries)?) };
+    if let Err(error) = prepare_raphael_storage(&entries, !retrofit) {
+        if mounted.is_some() && let Err(cleanup) = close() {
+            return Err(error).context(format!("could not close pending Raphael Data: {cleanup:#}"));
+        }
+        return Err(error);
+    }
+    Ok(Opening { mounted, closed: Vec::new() })
 }
 
 /// Close what opening the partition opened, where the recovery opened it:
@@ -239,6 +257,7 @@ pub fn close() -> Result<()> {
 pub struct Closed {
     pub user: u32,
     pub lock: i32,
+    pub protector: [u8; 32],
     pub made_up: bool,
     pub why: Option<String>,
 }
@@ -273,7 +292,7 @@ pub fn open_without_credential(keys: Option<&KeyMint>, raphael_retrofit: bool) -
     // share files before the first Android start as well.
     if !encryption::files(&entries) {
         if raphael_retrofit && encryption::plain_data(&entries)? {
-            prepare_raphael_storage(&entries)?;
+            prepare_raphael_storage(&entries, false)?;
         } else if Path::new(SHARED_STORAGE).join(OWNER.to_string()).is_dir() {
             show_owner_storage()?;
         }
@@ -287,12 +306,12 @@ pub fn open_without_credential(keys: Option<&KeyMint>, raphael_retrofit: bool) -
         let protector = protector(user)?;
         match protector.credential_lock() {
             None => {
-                let note = open_user_files(service, user, None, None)?;
+                let note = open_user_files(service, user, None, None, None)?;
                 if user == OWNER {
                     owner = note;
                 }
             }
-            Some(lock) => closed.push(Closed { user, lock: lock.kind, made_up: made_up(user, &protector.id), why: None }),
+            Some(lock) => closed.push(Closed { user, lock: lock.kind, protector: protector.fingerprint(), made_up: made_up(user, &protector.id), why: None }),
         }
     }
     Ok(Opening { mounted, closed: open_made_up(service, closed, &owner) })
@@ -302,7 +321,8 @@ pub fn open_without_credential(keys: Option<&KeyMint>, raphael_retrofit: bool) -
 /// and, where `user` is the owner, of each of `closed` whose credential
 /// the phone made up behind theirs; give those still closed.
 pub fn unlock(service: &KeyMint, closed: &[Closed], user: u32, credential: &[u8]) -> Result<Vec<Closed>> {
-    let note = open_user_files(service, user, Some(credential), None)?;
+    let expected = closed.iter().find(|entry| entry.user == user).context("the user's files are not waiting for a screen lock")?;
+    let note = open_user_files(service, user, Some(credential), None, Some(expected.protector))?;
     let rest = closed.iter().filter(|c| c.user != user).cloned().collect();
     Ok(match user == OWNER {
         true => open_made_up(service, rest, &note),
@@ -328,7 +348,7 @@ fn open_made_up(service: &KeyMint, closed: Vec<Closed>, owner: &Note) -> Vec<Clo
         .into_iter()
         .filter_map(|c| match c.made_up {
             false => Some(c),
-            true => match open_user_files(service, c.user, None, Some(token)) {
+            true => match open_user_files(service, c.user, None, Some(token), None) {
                 Ok(_) => None,
                 Err(e) => Some(Closed { why: Some(format!("{e:#}")), ..c }),
             },
@@ -541,8 +561,9 @@ const TAG_BYTES: usize = 16;
 /// none, and a user the phone made one up for needs `owner`, the note the
 /// owner's own secret gave. The owner's files open, their shared storage
 /// shows at /sdcard.
-fn open_user_files(service: &KeyMint, user: u32, credential: Option<&[u8]>, owner: Option<&Token>) -> Result<Note> {
+fn open_user_files(service: &KeyMint, user: u32, credential: Option<&[u8]>, owner: Option<&Token>, expected: Option<[u8; 32]>) -> Result<Note> {
     let protector = protector(user)?;
+    anyhow::ensure!(expected.is_none_or(|expected| protector.fingerprint() == expected), "the screen lock changed; reopen Data before trying again");
     let (version, content) = crate::user::content(&protector.blob)?;
     anyhow::ensure!(content.len() >= NONCE_BYTES + TAG_BYTES, "the user's blob is too short to hold anything");
     let held = crate::keystore2::protector_key(&protector.key_alias())?;

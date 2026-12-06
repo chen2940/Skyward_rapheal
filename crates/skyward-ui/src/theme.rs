@@ -165,6 +165,18 @@ impl Theme {
         Theme { pal: DARK, hero: DARK_HERO, m: metrics(w, h, px_per_dp), dark: true }
     }
 
+    pub fn with_wallpaper(mut self) -> Self {
+        self.pal.bg = self.pal.bg.with_alpha(0);
+        self.pal.card = self.pal.card.with_alpha(144);
+        self.pal.search = self.pal.search.with_alpha(166);
+        self.pal.track = self.pal.track.with_alpha(185);
+        self.pal.switch_off = self.pal.switch_off.with_alpha(205);
+        self.pal.round = self.pal.round.with_alpha(180);
+        self.pal.badge = self.pal.badge.with_alpha(205);
+        self.pal.danger_soft = self.pal.danger_soft.with_alpha(225);
+        self
+    }
+
     /// This theme with every card as it shows behind a row held down.
     pub fn pressed(&self) -> Theme {
         let mut t = *self;

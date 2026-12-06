@@ -92,6 +92,7 @@ pub enum Screen {
     Clock,
     Calculator,
     Settings,
+    Wallpaper,
     Reboot,
     Wipe,
     /// Mounting and unmounting the slot's partitions.
@@ -118,8 +119,11 @@ pub enum Screen {
     RestoreBackup,
     /// Backing up or restoring under way, and how it ended.
     BackupJob,
-    /// Tools for the experienced: files, a terminal, the logs.
+    BackupPassword,
+    RestorePassword,
+    /// Tools for the experienced: a terminal, the logs and partitions.
     Advanced,
+    FilePlaces,
     Files,
     /// One file, and what can be done with it.
     FileInfo,
@@ -197,6 +201,7 @@ pub enum Screen {
     /// A network added by hand: its name, how it is protected and its
     /// password, typed on the screen's keyboard.
     WlanAdd,
+    WlanSaved,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,6 +242,23 @@ pub enum Confirm {
     InstallSystem,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutCapacity {
+    System,
+    Cust,
+}
+
+impl LayoutCapacity {
+    pub(crate) const ALL: [Self; 2] = [Self::System, Self::Cust];
+
+    pub(crate) fn index(self) -> usize {
+        match self {
+            Self::System => 0,
+            Self::Cust => 1,
+        }
+    }
+}
+
 /// What a control does when touched.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
@@ -247,12 +269,19 @@ pub enum Action {
     Skip,
     /// Try opening the data partition again, after it did not open.
     OpenData,
+    ToggleDataMount,
     Back,
     Theme { dark: bool },
+    ReadWallpapers,
+    PickWallpaper(usize),
+    ClearWallpaper,
     Toggle(Switch),
     Calculator(CalcKey),
+    Clock(ClockAction),
+    BrowseFiles(FileLocation),
     RebootTarget(usize),
     LayoutTarget(bool),
+    LayoutResize(LayoutCapacity),
     /// Choose or leave out what the wipe page erases.
     WipeItem(Wipe),
     /// A slider's track: touching or dragging it sets the slider's level.
@@ -286,12 +315,15 @@ pub enum Action {
     /// Tick or untick a part of the backup, by its place in
     /// [`BACKUP_PARTS`].
     BackupPart(usize),
+    BackupImage(usize),
     /// Send the backup to this place.
     BackupTo(Place),
+    ToggleBackupEncryption,
     /// Open a backup found, by its place in the list, to restore it.
     OpenBackup(usize),
     /// Tick or untick a part of the backup being restored.
     RestorePart(usize),
+    RestoreImage(usize),
     /// Stop backing up, or checking a backup before it is restored.
     StopBackup,
     /// Tick or untick a log to export: the recovery's, the kernel's.
@@ -369,6 +401,8 @@ pub enum Action {
     OpenJoined,
     /// Leave the network joined, and forget it.
     LeaveNetwork,
+    ForgetSavedWlan(usize),
+    ToggleSaveNetwork,
     /// Look for the networks in range again.
     Rescan,
     /// Open the page that adds a network by hand.
@@ -429,8 +463,11 @@ pub enum Shot {
 /// Work the runtime carries out on the UI's behalf.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    ReadWallpapers,
+    SetWallpaper(Option<String>),
     Reboot(Target),
     SwitchLayout(bool),
+    ResizeLayout { dynamic: bool, changes: [Option<bool>; 2] },
     /// A short tap of the vibration motor.
     Haptic,
     /// The motor's two quick ticks as the power key turns the screen off,
@@ -489,6 +526,7 @@ pub enum Effect {
     /// knows, telling what waits with [`App::data_waiting`] or why it did
     /// not open with [`App::data_failed`].
     OpenData,
+    CloseData,
     /// Open the own files of `user` with what they entered at their screen
     /// lock, telling what still waits with [`App::data_waiting`] or why it
     /// did not open with [`App::unlock_failed`].
@@ -565,9 +603,13 @@ pub enum Effect {
     /// [`App::backup_started`], [`App::backup_plan`], [`App::backup_at`]
     /// and [`App::backup_ended`].
     Backup { parts: [bool; 5], place: Place, compress: bool, verify: bool },
+    BackupWithImages { parts: [bool; 5], images: Vec<String>, place: Place, compress: bool, verify: bool },
+    BackupProtected { parts: [bool; 5], images: Vec<String>, place: Place, compress: bool, verify: bool, password: BackupPassword },
     /// Restore the parts ticked of the backup in the folder `name` of
     /// `place`, telling how it goes as a backup does.
     Restore { place: Place, name: String, parts: [bool; 5] },
+    RestoreProtected { place: Place, name: String, parts: [bool; 5], password: BackupPassword },
+    RestoreWithImages { place: Place, name: String, parts: [bool; 5], images: Vec<String>, password: Option<BackupPassword> },
     /// Look for backups in the places that can be read, telling what is
     /// found with [`App::set_backups`].
     FindBackups { storage: bool, usb: bool },
@@ -582,7 +624,9 @@ pub enum Effect {
     /// [`App::set_wlan`].
     Wlan(bool),
     ScanWlan,
-    JoinWlan { ssid: Vec<u8>, name: String, security: Security, password: Secret },
+    JoinWlan { ssid: Vec<u8>, name: String, security: Security, password: Secret, save: bool },
+    JoinSavedWlan { saved: SavedNetwork, security: Security },
+    SetWlanSaved { network: SavedNetwork, save: bool, disconnect: bool },
     LeaveWlan,
     /// Ask the update server for the newest system, telling what it
     /// answered with [`App::update_checked`].
@@ -754,8 +798,8 @@ const DIM_CEILING: f32 = 0.05;
 const MIN_BRIGHTNESS: f32 = 0.02;
 /// How much of a slider's span a volume key moves it.
 const SLIDER_STEP: f32 = 0.1;
-/// Where both sliders start: one step of the keys from their left end.
-pub const SLIDER_START: f32 = SLIDER_STEP;
+/// The default display brightness, as a fraction of the slider's range.
+pub const SLIDER_START: f32 = 0.5;
 /// While the backlight eases, it steps once a frame of a 120 Hz panel.
 const BACKLIGHT_STEP_MS: u64 = 8;
 /// Just after the panel lights, a touch or key only keeps it awake: the
@@ -1120,6 +1164,7 @@ pub struct App {
     unsaved_warned: Option<u64>,
     /// The About page field's dither, made for the screen once.
     dither: Option<glow::Dither>,
+    wallpaper_backdrop: Option<crate::wallpaper::Backdrop>,
     toast: Option<(String, u64)>,
     drag: Drag,
     tracker: Tracker,
@@ -1236,6 +1281,7 @@ impl App {
             shell_folder: "/".into(),
             unsaved_warned: None,
             dither: None,
+            wallpaper_backdrop: None,
             toast: None,
             drag: Drag::Idle,
             tracker: Tracker::default(),
@@ -1288,10 +1334,15 @@ impl App {
     }
 
     pub fn theme(&self) -> Theme {
-        if self.state.dark {
+        let theme = if self.state.dark {
             Theme::dark(self.w, self.h, self.px_per_dp)
         } else {
             Theme::light(self.w, self.h, self.px_per_dp)
+        };
+        if self.state.wallpaper.is_some() && self.screen() != Screen::About {
+            theme.with_wallpaper()
+        } else {
+            theme
         }
     }
 
@@ -1350,7 +1401,8 @@ impl App {
         };
         let blink = self.blink_at(now).filter(|_| self.display_on).map(|(_, next)| next);
         let chord = self.chord.map(|(_, at)| at + CHORD_MS);
-        [self.toast.as_ref().map(|t| t.1), easing, self.idle_due(), held, repeat, blink, darkens, chord].into_iter().flatten().min()
+        let clock = self.state.clock_tools.next_update(now, lit);
+        [self.toast.as_ref().map(|t| t.1), easing, self.idle_due(), held, repeat, blink, darkens, chord, clock].into_iter().flatten().min()
     }
 
     /// Whether a text field's cursor shows at `now`, and when it next turns;
@@ -1377,6 +1429,7 @@ impl App {
     /// deadline goes away.
     pub fn tick(&mut self, now: u64) -> Vec<Effect> {
         let mut fx = Vec::new();
+        self.tick_clock(now);
         // The key waiting for its partner in a screenshot, left alone long
         // enough, does what it does alone.
         if self.chord.is_some_and(|(_, at)| now >= at + CHORD_MS) {

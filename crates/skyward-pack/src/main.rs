@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 mod avb;
 mod described;
 mod raphael_kernel;
+mod raphael_radio;
 
 const RAPHAEL_RETROFIT_BASE: &str = "4161f9f59b510d5dac34d1e21138e9f904aab0f9ad4b86664ff908ec8e84b8bf";
 const RAPHAEL_STOCK_BASE: &str = "4f75a633c527229d5b71603429880a595bbdb1b90ebb2eb5f94f834dd0a2a90d";
@@ -93,6 +94,8 @@ enum Cmd {
         /// Bundle the standalone WLAN supplicant and its license notices.
         #[arg(long, num_args = 2, value_names = ["BINARY", "LICENSES"])]
         wlan_supplicant: Option<Vec<PathBuf>>,
+        #[arg(long)]
+        raphael_radio_runtime: Option<PathBuf>,
         /// Replace the kernel and device trees in a Raphael retrofit image.
         #[arg(long)]
         raphael_kernel_artifacts: Option<PathBuf>,
@@ -165,7 +168,7 @@ fn main() -> Result<()> {
             img.kernel = BootImage::read(&kernel)?.kernel;
             write(&out, &img, &img.to_bytes()?)
         }
-        Cmd::Recovery { stock, binary, system_init, config, font, font_license, mono, mono_license, ramdisk_lzma, keep_boot_build_properties, wlan_supplicant, raphael_kernel_artifacts, raphael_stock_recovery, out } => {
+        Cmd::Recovery { stock, binary, system_init, config, font, font_license, mono, mono_license, ramdisk_lzma, keep_boot_build_properties, wlan_supplicant, raphael_radio_runtime, raphael_kernel_artifacts, raphael_stock_recovery, out } => {
             let size = partition_size(&stock)?;
             let mut build_properties = Vec::new();
             if keep_boot_build_properties && raphael_stock_recovery.is_none() {
@@ -182,6 +185,7 @@ fn main() -> Result<()> {
                     "Raphael dual layout requires the original MIUI 12.5.6.0 recovery image as the stock fstab reference");
                 let original = BootImage::read_recovery(&reference)?;
                 img.copy_recovery_version_from(&original)?;
+                img.update_recovery_cmdline(|cmdline| skyward_config::raphael_layout_cmdline(cmdline, false))?;
                 build_properties = avb::stock_boot_properties(File::open(&reference)?, partition_size(&reference)?)
                     .with_context(|| format!("read boot build properties from {}", reference.display()))?;
                 let original = Ramdisk::decode(&original.ramdisk)?;
@@ -231,6 +235,13 @@ fn main() -> Result<()> {
             }
             if let Some(system_init) = system_init {
                 rd.add(paths::SYSTEM_INIT, 0o755, read(&system_init)?)?;
+            }
+            let standalone_radio = cfg.wlan.as_ref().is_some_and(|wlan| wlan.raphael_standalone_radio);
+            ensure!(standalone_radio == raphael_radio_runtime.is_some(),
+                "standalone Raphael WLAN profile and --raphael-radio-runtime must be used together");
+            if let Some(runtime) = raphael_radio_runtime {
+                ensure!(wlan_supplicant.is_some(), "standalone Raphael WLAN requires --wlan-supplicant");
+                raphael_radio::pack(&mut rd, &runtime)?;
             }
             if let Some(files) = wlan_supplicant {
                 rd.add("system/bin/skyward-wpa_supplicant", 0o755, read(&files[0])?)?;

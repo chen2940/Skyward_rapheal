@@ -1,9 +1,10 @@
 use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use skyward_config::{ramdisk, DeviceConfig};
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "ab"))]
 use skyward_programs::secure::Started;
 use skyward_sys::{bcb, Power};
+#[cfg(feature = "ab")]
 use skyward_vab::SnapshotState;
 use std::path::{Path, PathBuf};
 
@@ -23,7 +24,7 @@ mod haptics;
 mod input;
 #[cfg(target_os = "android")]
 mod keys;
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "ab"))]
 mod merge;
 #[cfg(target_os = "android")]
 mod partwork;
@@ -35,11 +36,13 @@ mod raphael_radio;
 mod raphael_keys;
 #[cfg(target_os = "android")]
 mod readings;
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "ab"))]
 mod relabel;
+#[cfg(any(target_os = "android", test))]
+mod remembered;
 #[cfg(target_os = "android")]
 mod secure;
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "ab"))]
 mod services;
 #[cfg(target_os = "android")]
 mod settings;
@@ -48,8 +51,14 @@ mod standalone;
 #[cfg(any(target_os = "android", test))]
 mod raphael_layout;
 #[cfg(any(target_os = "android", test))]
-mod retrofit;
+mod raphael_gpt;
+#[cfg(any(target_os = "android", test))]
+mod raphael_parts;
 #[cfg(target_os = "android")]
+mod raphael_resize;
+#[cfg(any(target_os = "android", test))]
+mod retrofit;
+#[cfg(all(target_os = "android", feature = "ab"))]
 mod systems;
 #[cfg(target_os = "android")]
 mod ui;
@@ -81,6 +90,7 @@ enum Cmd {
     },
     /// Print the suffix of the slot the phone runs from and, where the
     /// phone's boot control runs, what it holds of each slot.
+    #[cfg(feature = "ab")]
     Slot,
     /// List modules in dependency load order from a source directory.
     Modules {
@@ -106,7 +116,7 @@ enum Cmd {
         /// The super partition, or an image of its start.
         #[arg(long = "super", default_value = "/dev/block/by-name/super")]
         super_dev: PathBuf,
-        /// Metadata slot: 0 for _a, 1 for _b. Defaults to the booted slot.
+        /// LP metadata slot. Defaults to 0 on Raphael, or the booted slot on A/B devices.
         #[arg(long)]
         slot: Option<u32>,
     },
@@ -121,20 +131,23 @@ enum Cmd {
     #[cfg(target_os = "android")]
     Mkfs { device: PathBuf, filesystem: String },
     /// Map the booted slot's partitions from super and mount them read-only.
+    #[cfg(feature = "ab")]
     Mount,
     /// Unmount what `mount` mounted and remove its device-mapper devices.
+    #[cfg(feature = "ab")]
     Umount,
     /// Print where an update stands: its state, the slot it came from, each
     /// snapshot as libsnapshot keeps it and as the kernel maps it, and the
     /// kernel's snapshot targets.
+    #[cfg(feature = "ab")]
     Update,
     /// Merge the update into the slot the phone runs from, starting the
     /// merge where it has not begun, and follow it to its end.
-    #[cfg(target_os = "android")]
+    #[cfg(all(target_os = "android", feature = "ab"))]
     Merge,
     /// Keep the configuration's programs that this phone runs, and those
     /// its partitions name for its keys, going until stopped.
-    #[cfg(target_os = "android")]
+    #[cfg(all(target_os = "android", feature = "ab"))]
     Services {
         #[arg(long, default_value = "/skyward/device.toml")]
         config: String,
@@ -143,7 +156,7 @@ enum Cmd {
     /// phone's keys, in order, and do none of it. A build of the hardware
     /// the phone's init names as the phone starts is named first where it
     /// has no name yet.
-    #[cfg(target_os = "android")]
+    #[cfg(all(target_os = "android", feature = "ab"))]
     Keys,
     /// Report legacy ICE and HIDL readiness without mounting or unlocking /data.
     #[cfg(target_os = "android")]
@@ -266,6 +279,7 @@ fn main() -> Result<()> {
     }
     match Cli::parse().cmd {
         Cmd::Info { config } => info(&config),
+        #[cfg(feature = "ab")]
         Cmd::Slot => slot(),
         Cmd::Modules { source } => modules(&source),
         Cmd::Load { config, names } => {
@@ -293,8 +307,9 @@ fn main() -> Result<()> {
         #[cfg(target_os = "android")]
         Cmd::Mkfs { device, filesystem } => skyward_block::erase::make(&device, &filesystem, &[], false),
         Cmd::Lp { super_dev, slot } => lp(&super_dev, slot),
+        #[cfg(feature = "ab")]
         Cmd::Update => update(),
-        #[cfg(target_os = "android")]
+        #[cfg(all(target_os = "android", feature = "ab"))]
         Cmd::Merge => {
             let slot = booted_slot()?;
             let start = skyward_vab::standing(slot)? == skyward_vab::Standing::Waiting;
@@ -303,6 +318,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         Cmd::Identify { file } => identify(&file),
+        #[cfg(feature = "ab")]
         Cmd::Mount => {
             let mounts = skyward_vab::mount_partitions(booted_slot()?)?;
             for d in &mounts.damaged {
@@ -313,8 +329,9 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+        #[cfg(feature = "ab")]
         Cmd::Umount => skyward_vab::unmount_partitions(booted_slot()?),
-        #[cfg(target_os = "android")]
+        #[cfg(all(target_os = "android", feature = "ab"))]
         Cmd::Services { config } => {
             let slot = booted_slot()?;
             let props = skyward_info::installed_props(slot)?;
@@ -327,7 +344,7 @@ fn main() -> Result<()> {
                 std::thread::park();
             }
         }
-        #[cfg(target_os = "android")]
+        #[cfg(all(target_os = "android", feature = "ab"))]
         Cmd::Keys => {
             for line in keys::describe(&keys::found(booted_slot()?, secure::libraries()?.as_deref())?.steps?) {
                 println!("{line}");
@@ -485,7 +502,11 @@ fn main() -> Result<()> {
             // The programs the recovery service started for the phone's
             // keys are read from the partitions again, as it read them;
             // where they do not show, it started none.
-            let mut programs = cfg.services.clone();
+            check_profile(&cfg)?;
+            let programs = cfg.services.clone();
+            #[cfg(feature = "ab")]
+            let mut programs = programs;
+            #[cfg(feature = "ab")]
             match booted_slot().and_then(|slot| keys::found(slot, secure::libraries()?.as_deref())?.steps) {
                 Ok(steps) => programs.extend(keys::programs(&steps)),
                 Err(e) => eprintln!("the programs of the phone's keys are not known: {e:#}"),
@@ -495,6 +516,16 @@ fn main() -> Result<()> {
     }
 }
 
+fn check_profile(cfg: &DeviceConfig) -> Result<()> {
+    if !cfg!(feature = "ab") {
+        anyhow::ensure!(cfg.device.codename == "raphael" && !cfg.device.ab, "this build only supports unslotted Raphael");
+        #[cfg(target_os = "android")]
+        anyhow::ensure!(skyward_block::slot_suffix()?.is_none(), "a boot-slot suffix was detected on a Raphael build");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "ab")]
 fn booted_slot() -> Result<skyward_vab::Slot> {
     skyward_vab::current_slot()?.context("not an A/B device")
 }
@@ -502,7 +533,10 @@ fn booted_slot() -> Result<skyward_vab::Slot> {
 fn lp(super_dev: &Path, slot: Option<u32>) -> Result<()> {
     let slot = match slot {
         Some(n) => n,
-        None => booted_slot()?.number(),
+        #[cfg(feature = "ab")]
+        None => skyward_vab::current_slot()?.map_or(0, skyward_vab::Slot::number),
+        #[cfg(not(feature = "ab"))]
+        None => 0,
     };
     let md = skyward_lp::read(super_dev, slot)?;
     let g = md.geometry;
@@ -565,7 +599,7 @@ fn load_modules(cfg: &DeviceConfig, names: &[String]) -> Result<Vec<PathBuf>> {
 /// The programs that use the phone's keys come after them, as `found`
 /// among the phone's partitions: where what the partitions say could not
 /// be made out, the phone's devices are up before that is said.
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "ab"))]
 fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Found>) -> Result<()> {
     let nodes = skyward_sys::ueventd::apply()?;
     skyward_sys::kmsg(&format!("{nodes} device nodes given the owner their phone describes"))?;
@@ -653,6 +687,7 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
 /// makes the device's node once the kernel has told it of the device,
 /// either of which may come after the load of the module returns.
 #[cfg(target_os = "android")]
+#[cfg(feature = "ab")]
 const FILES_MADE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Give each file the phone's own init hands over as it boots to the
@@ -661,6 +696,7 @@ const FILES_MADE: std::time::Duration = std::time::Duration::from_secs(5);
 /// phone's own programs open as those accounts; one not there yet is
 /// waited for.
 #[cfg(target_os = "android")]
+#[cfg(feature = "ab")]
 fn hand_over(owners: &[skyward_config::Owners]) -> Result<usize> {
     use skyward_sys::ueventd;
     use std::os::unix::fs::PermissionsExt;
@@ -682,10 +718,12 @@ fn hand_over(owners: &[skyward_config::Owners]) -> Result<usize> {
 
 /// The folder the recovery's own programs load their libraries from.
 #[cfg(target_os = "android")]
+#[cfg(feature = "ab")]
 const RECOVERY_LIBRARIES: &str = "/system/lib64";
 
 /// How long logd may take to say it is ready once started.
 #[cfg(target_os = "android")]
+#[cfg(feature = "ab")]
 const LOGD_READY: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Give the recovery's own logd the libraries of the installed system it
@@ -695,6 +733,7 @@ const LOGD_READY: std::time::Duration = std::time::Duration::from_secs(5);
 /// renamed into place, so a logd an earlier run of the recovery service
 /// started keeps the copy it has open.
 #[cfg(target_os = "android")]
+#[cfg(feature = "ab")]
 fn start_logd(logd: &skyward_config::Logd) -> Result<()> {
     for library in &logd.libraries {
         services::place(Path::new(library), Path::new(RECOVERY_LIBRARIES))?;
@@ -710,6 +749,7 @@ fn start_logd(logd: &skyward_config::Logd) -> Result<()> {
 /// credential service cannot write a note the key service will take, and
 /// the keys the phone guards behind a screen lock stay unusable.
 #[cfg(target_os = "android")]
+#[cfg(feature = "ab")]
 fn agree_on_the_notes_key(registered: &[String]) -> Result<()> {
     let interface = format!("{}/", skyward_crypto::sharedsecret::INTERFACE);
     let names: Vec<String> = registered.iter().filter(|n| n.starts_with(&interface)).cloned().collect();
@@ -777,6 +817,27 @@ fn mount_firmware(partition: &str, raphael_helium_kernel: bool) -> Result<()> {
     skyward_sys::kmsg(&format!("{partition} is mounted on {}, shown at {}", at.display(), shown.display()))
 }
 
+#[cfg(target_os = "android")]
+fn mount_raphael_wlan_firmware() -> Result<bool> {
+    use skyward_block::{devnum, mount};
+    let device = standalone::device("modem")?;
+    let at = Path::new(FIRMWARE_SHOWN);
+    std::fs::create_dir_all(at)?;
+    let mounted = if let Some(shown) = mount::visible(at)? {
+        anyhow::ensure!(shown.device == devnum(&device)? && shown.read_only && shown.root == Path::new("/"),
+            "unexpected mount at {FIRMWARE_SHOWN}");
+        false
+    } else {
+        let options = ["ro", "nosuid", "nodev", "noexec", "shortname=lower", "gid=1000", "fmask=0337", "dmask=0227"].map(String::from);
+        mount::mount(&device, at, "vfat", &options)?;
+        true
+    };
+    if let Err(error) = std::fs::write(FIRMWARE_FALLBACK, "1") {
+        skyward_sys::kmsg(&format!("Raphael WLAN firmware fallback switch unavailable: {error}"))?;
+    }
+    Ok(mounted)
+}
+
 /// What the phone's own secure services read to tell the secure world which
 /// build is running: the system's version and patch level, and the vendor
 /// partition's patch level. A recovery image carries its own, older build's
@@ -784,12 +845,14 @@ fn mount_firmware(partition: &str, raphael_helium_kernel: bool) -> Result<()> {
 /// made under a build it does not know, and refuses them. The recovery's
 /// property files leave these out so that they can be set here instead.
 #[cfg(target_os = "android")]
+#[cfg(feature = "ab")]
 const BUILD_VERSION: [&str; 3] = ["ro.build.version.release", "ro.build.version.security_patch", "ro.vendor.build.security_patch"];
 
 /// Set each of [`BUILD_VERSION`] to the installed system's value. An earlier
 /// run of the recovery service may have set it already, and init sets such
 /// a property only once.
 #[cfg(target_os = "android")]
+#[cfg(feature = "ab")]
 fn adopt_installed_version(props: &std::collections::HashMap<String, String>) -> Result<()> {
     for name in BUILD_VERSION {
         let value = props.get(name).with_context(|| format!("the installed system says no {name}"))?;
@@ -809,6 +872,17 @@ fn adopt_installed_version(props: &std::collections::HashMap<String, String>) ->
 /// goes on stays in misc until the work is done; any other is cleared at
 /// once, so that any reboot from here boots the system. Failures go to the
 /// kernel log and still end the process, which init then starts again.
+fn unsupported_request(work: &bcb::Work, retrofit: bool) -> Option<&'static str> {
+    use bcb::Work;
+    if !cfg!(feature = "ab") && matches!(work, Work::WipeAb { .. } | Work::UnshareBlocks | Work::SwitchSystem { .. } | Work::SystemStopped) {
+        return Some("Raphael does not support A/B or second-system requests");
+    }
+    if retrofit && matches!(work, Work::Update(_) | Work::Sideload { .. } | Work::Rescue | Work::WipeAb { .. } | Work::UnshareBlocks) {
+        return Some("Raphael retrofit: use the ROM's recovery for package installation");
+    }
+    None
+}
+
 fn recovery() -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let run = || -> Result<()> {
@@ -826,22 +900,42 @@ fn recovery() -> Result<()> {
         skyward_sys::set_prop("sys.usb.config", "adb")?;
         let misc = bcb::misc();
         let message = bcb::read(&misc)?;
+        #[cfg(target_os = "android")]
+        let message = if raphael_resize::pending(&message) {
+            let cfg = DeviceConfig::load(Path::new("/").join(ramdisk::CONFIG))?;
+            check_profile(&cfg)?;
+            anyhow::ensure!(cfg.raphael_dual_layout, "GPT recovery journal requires Raphael dual-layout Recovery");
+            if raphael_resize::resume()? {
+                return Ok(());
+            }
+            bcb::clear(&misc)?;
+            bcb::read(&misc)?
+        } else { message };
         let mut request = message.request();
         if !request.work.lasts() {
             bcb::clear(&misc)?;
         }
         let cfg = DeviceConfig::load(Path::new("/").join(ramdisk::CONFIG))?;
+        check_profile(&cfg)?;
         #[cfg(target_os = "android")]
         let cfg = standalone::select_raphael_layout(cfg)?;
+        #[cfg(target_os = "android")]
+        if cfg.raphael_dual_layout {
+            raphael_layout::publish_cmdline(cfg.raphael_retrofit)?;
+        }
         #[cfg(target_os = "android")]
         if cfg.raphael_waiting_for_rom {
             raphael_layout::use_waiting_fstab(cfg.raphael_retrofit)?;
         }
-        if cfg.raphael_retrofit && matches!(request.work, bcb::Work::Update(_) | bcb::Work::Sideload { .. }
-            | bcb::Work::Rescue | bcb::Work::WipeAb { .. } | bcb::Work::UnshareBlocks)
-        {
-            request.work = bcb::Work::Unsupported("Raphael retrofit: use the ROM's recovery for package installation".into());
+        if let Some(reason) = unsupported_request(&request.work, cfg.raphael_retrofit) {
+            request.work = bcb::Work::Unsupported(reason.into());
             bcb::clear(&misc)?;
+        }
+        let exit_target = if request.shutdown_after { Power::Off } else { Power::System };
+        #[cfg(target_os = "android")]
+        if request.work == bcb::Work::Exit && !standalone::rom_allows_power(cfg.raphael_waiting_for_rom, exit_target) {
+            skyward_sys::kmsg("ignoring --just_exit: Raphael is waiting for a matching ROM")?;
+            request.work = bcb::Work::Menu;
         }
         skyward_sys::kmsg(&format!(
             "{} {} recovery up, misc command {:?} args {:?}, asking for {:?}",
@@ -855,7 +949,7 @@ fn recovery() -> Result<()> {
             skyward_sys::kmsg(&format!("misc arguments this recovery does not know: {:?}", request.unknown))?;
         }
         if request.work == bcb::Work::Exit {
-            return skyward_sys::power(if request.shutdown_after { Power::Off } else { Power::System });
+            return skyward_sys::power(exit_target);
         }
         // An update the system asked for starts counting its starts in misc,
         // as Android's own recovery counts them, so that one a restart cuts
@@ -895,12 +989,16 @@ fn recovery() -> Result<()> {
             // partitions the system asks for, as in Android's own recovery:
             // erasing them, which may take super with them, and undoing
             // shared blocks, which writes to the slot's own.
-            let mut programs = cfg.services.clone();
+            let programs = cfg.services.clone();
+            #[cfg(feature = "ab")]
+            let mut programs = programs;
             let _raphael_keys = (cfg.device.codename == "raphael" && standalone::enabled(&cfg))
                 .then(|| raphael_keys::Services);
+            #[cfg(feature = "ab")]
             if cfg.device.ab && !matches!(request.work, bcb::Work::Fastboot | bcb::Work::WipeAb { .. } | bcb::Work::UnshareBlocks) {
                 programs.extend(prepare(&cfg, booted_slot()?)?);
-            } else if !cfg.device.ab && !cfg.raphael_waiting_for_rom && !matches!(request.work, bcb::Work::Fastboot)
+            }
+            if !cfg.device.ab && !cfg.raphael_waiting_for_rom && !matches!(request.work, bcb::Work::Fastboot)
                 && let Err(e) = prepare_unslotted(&cfg)
             {
                 skyward_sys::kmsg(&format!("unslotted ROM mounts and services not prepared: {e:#}"))?;
@@ -990,7 +1088,7 @@ fn prepare_standalone_vendor(cfg: &DeviceConfig) -> Result<()> {
 /// keys, which the recovery keeps running from then on. Recovery has to
 /// stay usable when super cannot be mounted, as after it is wiped, so the
 /// reason goes to the kernel log instead.
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "ab"))]
 fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<Vec<skyward_config::Service>> {
     match skyward_vab::mount_partitions(slot) {
         Ok(mounts) => {
@@ -1019,6 +1117,7 @@ fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<Vec<skyward_co
 
 fn info(config: &str) -> Result<()> {
     let cfg = DeviceConfig::load(config)?;
+    check_profile(&cfg)?;
     let i = skyward_info::collect(&cfg)?;
     println!("model         = {} ({})", i.model, i.codename);
     println!("soc           = {:?}", i.soc);
@@ -1034,16 +1133,20 @@ fn info(config: &str) -> Result<()> {
     println!("battery       = {:?}", i.battery);
     println!("boot          = {:?}", i.boot);
     println!("recovery      = {}", skyward_info::VERSION);
+    #[cfg(feature = "ab")]
     match i.slot {
         Some(s) => println!("current_slot  = {}", s.suffix()),
         None => println!("current_slot  = (not A/B)"),
     }
-    let snap = i.snapshot;
-    println!("snapshot      = {snap:?}");
-    match snap {
-        SnapshotState::None => {}
-        SnapshotState::Unknown => println!("  -> /metadata is not mounted; dynamic-partition writes stay refused"),
-        _ => println!("  -> dynamic-partition writes are refused while a snapshot is outstanding"),
+    #[cfg(feature = "ab")]
+    {
+        let snap = i.snapshot;
+        println!("snapshot      = {snap:?}");
+        match snap {
+            SnapshotState::None => {}
+            SnapshotState::Unknown => println!("  -> /metadata is not mounted; dynamic-partition writes stay refused"),
+            _ => println!("  -> dynamic-partition writes are refused while a snapshot is outstanding"),
+        }
     }
     let parts = skyward_block::list_by_name(skyward_block::BY_NAME)?;
     println!("partitions    = {} under {}", parts.len(), skyward_block::BY_NAME);
@@ -1054,6 +1157,7 @@ fn identify(path: &Path) -> Result<()> {
     use skyward_install::package::{self, Package};
     let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
     match package::identify(std::io::BufReader::new(file))? {
+        #[cfg(feature = "ab")]
         Package::Update(u) => {
             println!("an A/B update to {}", u.version().unwrap_or("an unnamed version"));
             println!("payload.bin at byte {}, {} bytes", u.payload_offset, u.payload_size);
@@ -1069,7 +1173,7 @@ fn identify(path: &Path) -> Result<()> {
         Package::Image(image) => {
             let how = if image.layout.sparse { ", in the sparse format" } else { "" };
             println!("an image of {:?}, {} bytes in its partition{how}", image.kind, image.layout.size);
-            #[cfg(target_os = "android")]
+            #[cfg(all(target_os = "android", feature = "ab"))]
             {
                 use skyward_install::image::{named, targets};
                 let name = path.file_name().and_then(|name| name.to_str()).map(named);
@@ -1080,6 +1184,7 @@ fn identify(path: &Path) -> Result<()> {
             }
         }
         Package::Script => println!("a zip that installs itself with a script"),
+        #[cfg(feature = "ab")]
         Package::System(c) => {
             println!("the system {} {} ({}), to install beside the installed one", c.manifest.name, c.manifest.version, c.manifest.id);
             println!("a boot image of {} bytes, a root image of {} bytes ({}), starting {}", c.boot, c.root, c.manifest.filesystem, c.manifest.init);
@@ -1093,6 +1198,7 @@ fn identify(path: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "ab")]
 fn slot() -> Result<()> {
     match skyward_vab::current_slot()? {
         Some(s) => println!("{}", s.suffix()),
@@ -1119,6 +1225,7 @@ fn slot() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "ab")]
 fn update() -> Result<()> {
     let slot = booted_slot()?;
     println!("standing {:?}", skyward_vab::standing(slot)?);

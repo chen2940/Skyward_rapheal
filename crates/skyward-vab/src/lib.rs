@@ -1,19 +1,28 @@
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::Result;
+#[cfg(feature = "runtime")]
+use anyhow::{anyhow, bail, Context};
+#[cfg(feature = "runtime")]
 use prost::Message;
+#[cfg(feature = "runtime")]
 use std::fs;
+#[cfg(feature = "runtime")]
 use std::io::ErrorKind;
 use std::path::Path;
 
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", feature = "runtime"))]
 pub mod boot;
+#[cfg(feature = "runtime")]
 mod partitions;
+#[cfg(feature = "runtime")]
 pub mod snapshots;
 
+#[cfg(feature = "runtime")]
 pub use partitions::{
     can_remake, check_merge, map_slot, map_whole, mount_one, mount_partitions, mount_point, mounted_partitions, release_partitions,
     remake, settle, slot_bases, slot_names, slot_sizes, snapshots_mapped, start_merge, unmap_slot, unmap_whole, unmount_one,
     unmount_partitions, Mounted, Mounts, Remade, SlotMaps, Whole,
 };
+#[cfg(feature = "runtime")]
 pub use snapshots::Merge;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +82,7 @@ pub struct BootSlots {
 }
 
 /// The booted slot, or `None` on devices that are not A/B.
+#[cfg(feature = "runtime")]
 pub fn current_slot() -> Result<Option<Slot>> {
     match skyward_block::slot_suffix()? {
         None => Ok(None),
@@ -98,16 +108,20 @@ pub enum SnapshotState {
 }
 
 const METADATA: &str = "/metadata";
+#[cfg(feature = "runtime")]
 const OTA_DIR: &str = "/metadata/ota";
 
 /// What libsnapshot keeps in its directory on /metadata: the update's state,
 /// and the slot it was installed from, written once the new slot's
 /// partitions are.
+#[cfg(feature = "runtime")]
 const STATE: &str = "state";
+#[cfg(feature = "runtime")]
 const SOURCE: &str = "snapshot-boot";
 
 /// libsnapshot's `SnapshotUpdateStatus` from snapshot.proto, every field of
 /// it, so that the state written back keeps all it held.
+#[cfg(feature = "runtime")]
 #[derive(Clone, PartialEq, Message)]
 pub struct UpdateStatus {
     #[prost(enumeration = "UpdateState", tag = "1")]
@@ -146,6 +160,7 @@ pub struct UpdateStatus {
 /// Which of an update's snapshots are merged first: those of partitions
 /// the update shrank go before the others, which may write where they
 /// were.
+#[cfg(feature = "runtime")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
 pub enum MergePhase {
@@ -155,7 +170,8 @@ pub enum MergePhase {
 }
 
 /// Why a merge failed, as libsnapshot records it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "runtime", derive(prost::Enumeration))]
 #[repr(i32)]
 pub enum FailureCode {
     Ok = 0,
@@ -195,6 +211,7 @@ pub enum MergeStatus {
 }
 
 /// Where an update stands, as libsnapshot names it.
+#[cfg(feature = "runtime")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
 pub enum UpdateState {
@@ -212,6 +229,7 @@ pub enum UpdateState {
     Cancelled = 7,
 }
 
+#[cfg(feature = "runtime")]
 impl UpdateState {
     fn phase(self) -> SnapshotState {
         match self {
@@ -224,6 +242,7 @@ impl UpdateState {
 }
 
 /// An update as libsnapshot keeps track of it.
+#[cfg(feature = "runtime")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Update {
     pub state: UpdateState,
@@ -247,6 +266,7 @@ pub enum Hold {
     MergeFailed,
 }
 
+#[cfg(feature = "runtime")]
 impl Update {
     /// What keeps the data partition from being erased while the phone runs
     /// from `current`, if anything. An update still being written, one the
@@ -263,6 +283,7 @@ impl Update {
     }
 }
 
+#[cfg(feature = "runtime")]
 pub fn snapshot_state() -> Result<SnapshotState> {
     if !skyward_block::mount::is_mount_point(Path::new(METADATA))? {
         return Ok(SnapshotState::Unknown);
@@ -272,6 +293,7 @@ pub fn snapshot_state() -> Result<SnapshotState> {
 
 /// The update libsnapshot keeps track of, where /metadata is mounted to
 /// tell; `None` where it is not.
+#[cfg(feature = "runtime")]
 pub fn update() -> Result<Option<Update>> {
     if !skyward_block::mount::is_mount_point(Path::new(METADATA))? {
         return Ok(None);
@@ -279,6 +301,7 @@ pub fn update() -> Result<Option<Update>> {
     read_update(Path::new(OTA_DIR)).map(Some)
 }
 
+#[cfg(feature = "runtime")]
 fn read_update(dir: &Path) -> Result<Update> {
     let state = read_state(dir)?;
     let path = dir.join(SOURCE);
@@ -290,11 +313,13 @@ fn read_update(dir: &Path) -> Result<Update> {
     Ok(Update { state, source })
 }
 
+#[cfg(feature = "runtime")]
 fn read_state(dir: &Path) -> Result<UpdateState> {
     state_of(&read_status(dir)?)
 }
 
 /// The update's whole status in `dir`.
+#[cfg(feature = "runtime")]
 fn read_status(dir: &Path) -> Result<UpdateStatus> {
     let path = dir.join(STATE);
     match fs::read(&path) {
@@ -307,6 +332,7 @@ fn read_status(dir: &Path) -> Result<UpdateStatus> {
 
 /// An update's status as libsnapshot writes it, or as it wrote it once, as
 /// the state's own name, which it still reads.
+#[cfg(feature = "runtime")]
 fn decode_status(bytes: &[u8]) -> Result<UpdateStatus> {
     if let Ok(status) = UpdateStatus::decode(bytes) {
         return Ok(status);
@@ -325,12 +351,14 @@ fn decode_status(bytes: &[u8]) -> Result<UpdateStatus> {
     Ok(UpdateStatus { state: state as i32, ..UpdateStatus::default() })
 }
 
+#[cfg(feature = "runtime")]
 fn state_of(status: &UpdateStatus) -> Result<UpdateState> {
     UpdateState::try_from(status.state).map_err(|e| anyhow!("update state: {e}"))
 }
 
 /// Conservative guard: `false` only when no update is positively known to be
 /// in flight. Callers writing to dynamic partitions must honour this.
+#[cfg(feature = "runtime")]
 pub fn merge_outstanding() -> Result<bool> {
     Ok(snapshot_state()? != SnapshotState::None)
 }
@@ -366,6 +394,7 @@ pub enum Standing {
 }
 
 /// Where an update stands for the phone running from `current`.
+#[cfg(feature = "runtime")]
 pub fn standing(current: Slot) -> Result<Standing> {
     if !skyward_block::mount::is_mount_point(Path::new(METADATA))? {
         return Ok(Standing::Unknown);
@@ -393,7 +422,7 @@ pub fn metadata_writable(writable: bool) -> Result<()> {
     skyward_block::mount::remount_writable(Path::new(METADATA), writable)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime"))]
 mod tests {
     use super::*;
 

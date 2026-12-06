@@ -7,20 +7,24 @@ license.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = ["runtime"]
+runtime = ["dep:anyhow", "dep:hex", "dep:libc", "dep:serde", "dep:sha2", "dep:skyward-block", "dep:skyward-bootimg", "dep:skyward-vab", "dep:toml", "dep:zip", "dep:skyward-config"]
+
 [dependencies]
-anyhow = { workspace = true }
-hex = { workspace = true }
-libc = { workspace = true }
-serde = { workspace = true }
-sha2 = "0.10.9"
-skyward-block = { path = "../skyward-block" }
-skyward-bootimg = { path = "../skyward-bootimg" }
-skyward-vab = { path = "../skyward-vab" }
-toml = { workspace = true }
-zip = { version = "9.1.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+anyhow = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+sha2 = { version = "0.10.9", optional = true }
+skyward-block = { path = "../skyward-block", optional = true }
+skyward-bootimg = { path = "../skyward-bootimg", optional = true }
+skyward-vab = { path = "../skyward-vab", optional = true }
+toml = { workspace = true, optional = true }
+zip = { version = "9.1.0", default-features = false, features = ["deflate-flate2-zlib-rs"], optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
-skyward-config = { path = "../skyward-config" }
+skyward-config = { path = "../skyward-config", optional = true }
 
 [dev-dependencies]
 abootimg-oxide = "0.5.2"

@@ -79,6 +79,22 @@ pub fn ext4_size_from_superblock(sb: &[u8; 1024]) -> Result<Option<u64>> {
     Ok(Some(blocks.checked_mul(1024 << block_shift).context("ext4 filesystem size overflow")?))
 }
 
+/// Size of a direct, single-device EROFS image supported by the recovery kernel.
+pub fn erofs_size_from_superblock(sb: &[u8; 1024]) -> Result<Option<u64>> {
+    if sb[..4] != EROFS_SUPER_MAGIC {
+        return Ok(None);
+    }
+    let incompat = u32::from_le_bytes(sb[0x50..0x54].try_into()?);
+    ensure!(incompat & 0x80 == 0, "48-bit EROFS addressing is not supported here");
+    ensure!(incompat & 0x08 == 0 || sb[0x56..0x58] == [0, 0], "EROFS needs additional backing devices");
+    let shift = sb[0x0c];
+    ensure!((9..=16).contains(&shift), "invalid EROFS block size shift {shift}");
+    let blocks = u64::from(u32::from_le_bytes(sb[0x24..0x28].try_into()?));
+    let bytes = blocks << shift;
+    ensure!(bytes >= EROFS_SUPER_OFFSET + 128, "invalid EROFS filesystem size");
+    Ok(Some(bytes))
+}
+
 /// The filesystem blkid names in a line such as
 /// `/dev/block/dm-8: LABEL="data" UUID="…" TYPE="f2fs"`.
 fn named(said: &str) -> Option<String> {

@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command as Process, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -63,7 +64,7 @@ const RETRY: Duration = Duration::from_secs(10);
 pub enum Command {
     Off,
     Scan,
-    Join { ssid: Vec<u8>, name: String, security: Security, password: String },
+    Join { ssid: Vec<u8>, name: String, security: Security, password: String, attempt: u64 },
     Leave,
 }
 
@@ -71,6 +72,9 @@ pub enum Command {
 /// how far the network joined reaches, or that the screen has let the
 /// thread go.
 enum Inbox {
+    Warm,
+    Pause(Sender<Result<()>>),
+    Resume,
     On(Arc<()>),
     Command(Command),
     Address(u64, Result<Asked>),
@@ -88,6 +92,7 @@ enum Asked {
 enum Report {
     Wlan(Wlan),
     Traffic(Traffic),
+    Authenticated(u64),
 }
 
 pub struct Worker {
@@ -95,6 +100,7 @@ pub struct Worker {
     inbox: Teller<Inbox>,
     /// Cloned into queued starts and held until the radio is torn down.
     partition_use: Arc<()>,
+    standalone: bool,
     /// What the screen is told. The thread is waited for once it has been
     /// asked to end.
     worker: worker::Worker<Report>,
@@ -106,13 +112,25 @@ impl Worker {
     /// interface's libraries, and `servers` where the DNS servers the
     /// network gives are kept for whoever looks names up.
     pub fn start(cfg: Config, raphael_ramdisk: bool, modules: Vec<PathBuf>, libraries: Option<PathBuf>, servers: Servers) -> Result<Worker> {
+        let standalone = cfg.raphael_standalone_radio;
         let (inbox, asked) = worker::telling().context("make the WLAN thread's inbox")?;
         let back = inbox.clone();
         let worker = worker::Worker::start("wlan", move |tell| {
-            let mut s = Station { cfg, raphael_ramdisk, modules, libraries, servers, state: Wlan::default(), running: None, back, tell };
+            let mut s = Station { cfg, raphael_ramdisk, modules, libraries, servers, state: Wlan::default(), running: None,
+                radio: None, owns_firmware_mount: false, pause_count: 0, wanted: None, pending_auth: None, back, tell };
             s.run(&asked);
         })?;
-        Ok(Worker { inbox, worker, partition_use: Arc::new(()) })
+        Ok(Worker { inbox, worker, partition_use: Arc::new(()), standalone })
+    }
+
+    pub fn warm(&self) {
+        if self.standalone {
+            self.inbox.tell(Inbox::Warm);
+        }
+    }
+
+    pub fn interlock(&self) -> Option<Interlock> {
+        self.standalone.then(|| Interlock(self.inbox.clone()))
     }
 
     pub fn enable(&self) {
@@ -124,7 +142,7 @@ impl Worker {
     }
 
     pub fn uses_partitions(&self) -> bool {
-        Arc::strong_count(&self.partition_use) > 1
+        !self.standalone && Arc::strong_count(&self.partition_use) > 1
     }
 
     /// Readable while the screen has something to be told.
@@ -134,15 +152,45 @@ impl Worker {
 
     /// How the WLAN stands now, and how fast data went over it in the last
     /// second, each if told since the last call.
-    pub fn told(&self) -> (Option<Wlan>, Option<Traffic>) {
-        let (mut wlan, mut traffic) = (None, None);
+    pub fn told(&self) -> (Option<Wlan>, Option<Traffic>, Option<u64>) {
+        let (mut wlan, mut traffic, mut authenticated) = (None, None, None);
         for report in self.worker.events() {
             match report {
                 Report::Wlan(w) => wlan = Some(w),
                 Report::Traffic(t) => traffic = Some(t),
+                Report::Authenticated(attempt) => authenticated = Some(attempt),
             }
         }
-        (wlan, traffic)
+        (wlan, traffic, authenticated)
+    }
+}
+
+#[derive(Clone)]
+pub struct Interlock(Teller<Inbox>);
+
+impl Interlock {
+    pub fn pause(&self) -> Result<Paused> {
+        let (reply, result) = mpsc::channel();
+        ensure!(self.0.tell(Inbox::Pause(reply)), "WLAN worker unavailable");
+        let guard = Paused(Some(self.clone()));
+        result.recv_timeout(Duration::from_secs(90)).context("WLAN worker did not release the radio")??;
+        Ok(guard)
+    }
+}
+
+pub struct Paused(Option<Interlock>);
+
+impl Paused {
+    pub fn until_restart(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Paused {
+    fn drop(&mut self) {
+        if let Some(lock) = self.0.take() {
+            lock.0.tell(Inbox::Resume);
+        }
     }
 }
 
@@ -215,6 +263,11 @@ struct Station {
     servers: Servers,
     state: Wlan,
     running: Option<Running>,
+    radio: Option<crate::raphael_radio::Radio>,
+    owns_firmware_mount: bool,
+    pause_count: usize,
+    wanted: Option<Arc<()>>,
+    pending_auth: Option<(u32, u64)>,
     /// What a thread asking for an address, or looking how far the
     /// network reaches, answers to: the thread's own inbox.
     back: Teller<Inbox>,
@@ -236,17 +289,51 @@ impl Station {
             }
             for message in asked.take() {
                 match message {
-                    Inbox::On(partition_use) => self.on(partition_use),
+                    Inbox::Warm => self.warm(),
+                    Inbox::Pause(reply) => {
+                        self.pause_count += 1;
+                        self.off();
+                        let result = self.release_radio();
+                        if result.is_ok() {
+                            let _ = skyward_sys::kmsg("Raphael WLAN released for partition work");
+                        }
+                        let _ = reply.send(result);
+                    }
+                    Inbox::Resume => {
+                        self.pause_count -= 1;
+                        if self.pause_count == 0 {
+                            if let Some(wanted) = self.wanted.clone() {
+                                self.on(wanted);
+                            } else {
+                                self.warm();
+                            }
+                        }
+                    }
+                    Inbox::On(partition_use) => {
+                        if self.cfg.raphael_standalone_radio {
+                            self.wanted = Some(partition_use.clone());
+                        }
+                        self.on(partition_use);
+                    }
                     Inbox::Command(c) => self.command(c),
                     Inbox::Address(n, answer) => self.addressed(n, answer),
                     Inbox::Reach(n, reach) => self.reached(n, reach),
-                    Inbox::End => return self.off(),
+                    Inbox::End => {
+                        self.off();
+                        let _ = self.release_radio();
+                        return;
+                    }
                 }
             }
-            if let Some(radio) = self.running.as_mut().and_then(|r| r.radio.as_mut())
+            if let Some(radio) = self.radio.as_mut().or_else(|| self.running.as_mut().and_then(|r| r.radio.as_mut()))
                 && let Err(err) = radio.check()
             {
-                self.lost(err);
+                if self.running.is_some() {
+                    self.lost(err);
+                } else {
+                    let _ = skyward_sys::kmsg(&format!("Raphael WLAN preheat stopped: {err:#}"));
+                }
+                let _ = self.release_radio();
             }
             self.listen();
             self.timers();
@@ -259,16 +346,20 @@ impl Station {
 
     /// The soonest a timer is due.
     fn next(&self) -> Option<Instant> {
-        let r = self.running.as_ref()?;
+        let radio = self.radio.as_ref().or_else(|| self.running.as_ref().and_then(|r| r.radio.as_ref()))
+            .map(|_| Instant::now() + Duration::from_secs(2));
+        let Some(r) = self.running.as_ref() else { return radio };
         let poll = matches!(self.state.joined, Some(Joined { stage: Stage::Connected(_), .. })).then(|| r.polled_at + POLL);
         let count = r.lease.as_ref().map(|_| r.counted.map_or_else(Instant::now, |c| c.at + TRAFFIC));
-        let radio = r.radio.as_ref().map(|_| Instant::now() + Duration::from_secs(2));
         [r.lease.as_ref().filter(|_| r.asking.is_none()).map(Held::due), r.retry_at, poll, count, radio].into_iter().flatten().min()
     }
 
     fn command(&mut self, c: Command) {
         match c {
-            Command::Off => self.off(),
+            Command::Off => {
+                self.wanted = None;
+                self.off();
+            }
             Command::Scan => {
                 if let Some(r) = &self.running {
                     // A scan under way answers FAIL-BUSY, and its results
@@ -278,16 +369,24 @@ impl Station {
                     }
                 }
             }
-            Command::Join { ssid, name, security, password } => {
+            Command::Join { ssid, name, security, password, attempt } => {
+                if self.running.is_none() {
+                    return;
+                }
                 self.unaddress();
                 let mut joined = Joined { ssid, name, security, stage: Stage::Joining };
-                if let Err(e) = self.join(&joined, &password) {
-                    let _ = skyward_sys::kmsg(&format!("joining {} failed: {e:#}", joined.name));
-                    joined.stage = Stage::Failed;
-                }
+                self.pending_auth = match self.join(&joined, &password) {
+                    Ok(id) => Some((id, attempt)),
+                    Err(error) => {
+                        let _ = skyward_sys::kmsg(&format!("joining {} failed: {error:#}", joined.name));
+                        joined.stage = Stage::Failed;
+                        None
+                    }
+                };
                 self.state.joined = Some(joined);
             }
             Command::Leave => {
+                self.pending_auth = None;
                 self.unaddress();
                 if let Some(r) = &self.running
                     && let Err(e) = r.control.order("REMOVE_NETWORK all")
@@ -300,7 +399,8 @@ impl Station {
     }
 
     fn on(&mut self, partition_use: Arc<()>) {
-        if self.running.is_some() {
+        if self.running.is_some() || self.pause_count != 0 {
+            self.tell.tell(Report::Wlan(self.state.clone()));
             return;
         }
         self.state.power = Power::Starting;
@@ -318,8 +418,55 @@ impl Station {
         }
     }
 
-    fn start(&self, partition_use: Arc<()>) -> Result<Running> {
-        let radio = bring_up(&self.cfg, self.raphael_ramdisk, &self.modules)?;
+    fn warm(&mut self) {
+        if self.pause_count != 0 || self.radio.is_some() {
+            return;
+        }
+        let started = Instant::now();
+        match self.prepare_radio() {
+            Ok(()) => { let _ = skyward_sys::kmsg(&format!("Raphael WLAN preheat ready in {} ms", started.elapsed().as_millis())); }
+            Err(error) => { let _ = skyward_sys::kmsg(&format!("Raphael WLAN preheat failed; enable can retry: {error:#}")); }
+        }
+    }
+
+    fn prepare_radio(&mut self) -> Result<()> {
+        if let Some(radio) = &mut self.radio {
+            if radio.check().is_ok() {
+                return Ok(());
+            }
+            self.release_radio()?;
+        }
+        self.owns_firmware_mount |= crate::mount_raphael_wlan_firmware()?;
+        match bring_up(&self.cfg, self.raphael_ramdisk, &self.modules) {
+            Ok(radio) => self.radio = radio,
+            Err(error) => {
+                self.release_radio()?;
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    fn release_radio(&mut self) -> Result<()> {
+        if let Some(radio) = &mut self.radio {
+            radio.shutdown()?;
+            self.radio = None;
+        }
+        if self.owns_firmware_mount {
+            skyward_block::mount::umount(Path::new(crate::FIRMWARE_SHOWN))?;
+            self.owns_firmware_mount = false;
+        }
+        Ok(())
+    }
+
+    fn start(&mut self, partition_use: Arc<()>) -> Result<Running> {
+        let radio = if self.cfg.raphael_standalone_radio {
+            self.prepare_radio()?;
+            None
+        } else {
+            bring_up(&self.cfg, self.raphael_ramdisk, &self.modules)?
+        };
+        iface::set_up(&self.cfg.interface, true)?;
         let mut child = start_supplicant(&self.cfg, self.libraries.as_deref())?;
         let socket = Path::new(HOME).join("sockets").join(&self.cfg.interface);
         let connected = (|| -> Result<(Control, Control)> {
@@ -362,6 +509,7 @@ impl Station {
     }
 
     fn off(&mut self) {
+        self.pending_auth = None;
         self.unaddress();
         let mut running = self.running.take();
         if let Some(r) = &mut running {
@@ -381,7 +529,7 @@ impl Station {
         self.state.power = Power::Failed(format!("{e:#}"));
     }
 
-    fn join(&self, joined: &Joined, password: &str) -> Result<()> {
+    fn join(&self, joined: &Joined, password: &str) -> Result<u32> {
         let r = self.running.as_ref().context("the WLAN is off")?;
         let security = match (self.cfg.wpa3, joined.security) {
             (false, Security::PskSae) => Security::Psk,
@@ -396,7 +544,8 @@ impl Station {
         for c in supplicant::network_commands(id, &joined.ssid, security, password, hidden)? {
             r.control.order(&c)?;
         }
-        r.control.order(&format!("SELECT_NETWORK {id}"))
+        r.control.order(&format!("SELECT_NETWORK {id}"))?;
+        Ok(id)
     }
 
     /// Read what the supplicant has told.
@@ -437,12 +586,24 @@ impl Station {
     }
 
     fn joining(&mut self, told: &Told) {
+        if matches!(told, Told::Connected)
+            && let Some((id, attempt)) = self.pending_auth
+            && let Some(running) = &self.running
+            && let Ok(status) = running.control.ask("STATUS")
+        {
+            let fields = supplicant::fields(&status);
+            if fields.get("wpa_state") == Some(&"COMPLETED") && fields.get("id").and_then(|id| id.parse().ok()) == Some(id) {
+                self.pending_auth = None;
+                self.tell.tell(Report::Authenticated(attempt));
+            }
+        }
         let Some(j) = &mut self.state.joined else { return };
         match j.on(told) {
             Next::Show => {}
             Next::Address => self.ask_address(),
             Next::Unaddress => self.unaddress(),
             Next::Forget => {
+                self.pending_auth = None;
                 if let Some(r) = &self.running
                     && let Err(e) = r.control.order("REMOVE_NETWORK all")
                 {
@@ -670,7 +831,7 @@ fn bring_up(cfg: &Config, raphael_ramdisk: bool, modules: &[PathBuf]) -> Result<
             skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
         }
     }
-    let radio = cfg.raphael_radio.then(|| crate::raphael_radio::Radio::start(owned_module, raphael_ramdisk, builtin)).transpose()?;
+    let radio = cfg.raphael_radio.then(|| crate::raphael_radio::Radio::start(owned_module, raphael_ramdisk, builtin, cfg.raphael_standalone_radio)).transpose()?;
     if !net.exists() {
         for w in &cfg.writes {
             let path = Path::new(&w.path);
@@ -691,7 +852,6 @@ fn bring_up(cfg: &Config, raphael_ramdisk: bool, modules: &[PathBuf]) -> Result<
             thread::sleep(Duration::from_millis(100));
         }
     }
-    iface::set_up(&cfg.interface, true)?;
     Ok(radio)
 }
 

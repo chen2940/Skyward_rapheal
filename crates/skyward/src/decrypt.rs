@@ -92,7 +92,7 @@ fn legacy_ice() -> Result<bool, String> {
 
 pub fn open_data(allow_old_userdata: bool, raphael_retrofit: bool, raphael_dual_layout: bool) -> Result<Opening, String> {
     if skyward_block::fstab::raphael_waiting_for_rom() {
-        return data::open_without_credential(None, true).map_err(|error| format!("{error:#}"));
+        return data::open_waiting_for_raphael_rom(raphael_retrofit).map_err(|error| format!("{error:#}"));
     }
     if legacy_ice()? {
         if raphael_dual_layout && !raphael_retrofit

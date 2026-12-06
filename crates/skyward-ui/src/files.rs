@@ -94,7 +94,7 @@ fn palette(t: &Theme) -> Palette {
 
 /// The colour of the page under the list.
 pub fn page(t: &Theme) -> Rgba {
-    palette(t).page
+    palette(t).page.with_alpha(t.pal.bg.a)
 }
 
 /// What a file holds, as its icon shows it.
@@ -229,7 +229,7 @@ pub fn rows(t: &Theme, f: &Fonts, entries: &[FileRow], action: fn(usize) -> Acti
 pub fn row(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang, e: &FileRow, now: i64, zone: &TimeZone) {
     let m = &t.m;
     let p = palette(t);
-    c.clear(p.page);
+    c.clear(page(t));
     let cy = c.h as f32 / 2.0;
     let size = m.dp(ICON_DP);
     let folder = matches!(e.kind, FileKind::Folder { .. } | FileKind::Link { folder: true, .. });
@@ -444,7 +444,7 @@ pub fn strip(t: &Theme, f: &Fonts, top: &str, folder: &str) -> Pinned {
     let m = &t.m;
     let p = palette(t);
     let mut c = Canvas::new(m.w, m.dp(STRIP_DP).round() as u32);
-    c.clear(p.page);
+    c.clear(page(t));
     let below = Path::new(folder).components().filter_map(|part| match part {
         Component::Normal(name) => Some(name.to_string_lossy().into_owned()),
         _ => None,

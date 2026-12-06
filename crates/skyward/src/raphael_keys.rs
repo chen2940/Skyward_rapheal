@@ -23,9 +23,19 @@ const SECTOR: u64 = 512;
 
 /// sysfs uses 512-byte sectors even when the disk's GPT uses 4096-byte LBAs.
 pub fn is_expanded_layout() -> Result<bool> {
+    let cust = Path::new(BY_NAME).join("cust");
+    if !cust.exists() || fs::canonicalize(&cust)? != Path::new("/dev/block/sda30") {
+        return Ok(false);
+    }
+    let cust_start: u64 = fs::read_to_string("/sys/class/block/sda30/start")?.trim().parse()?;
+    let cust_size = skyward_block::size_bytes(&cust)?;
+    if cust_start != 960 * MIB / SECTOR || ![1024 * MIB, 8192 * MIB].contains(&cust_size) {
+        return Ok(false);
+    }
+    let system_start = 960 * MIB + cust_size;
     for (label, device, offset) in [
-        ("system", "sda31", 1984 * MIB),
-        ("userdata", "sda32", (1984 + 6144) * MIB),
+        ("system", "sda31", system_start),
+        ("userdata", "sda32", system_start + 6144 * MIB),
         ("vendor", "sde53", 960 * MIB),
     ] {
         let partition = Path::new(BY_NAME).join(label);
@@ -44,7 +54,7 @@ pub fn is_expanded_layout() -> Result<bool> {
 /// Map the old ext4 span for backup only. dm-linear keeps the original UFS
 /// inline-encryption path, while a loop device cannot read those file contents.
 pub fn old_userdata_targets() -> Result<Option<[skyward_block::dm::Target; 2]>> {
-    if !is_expanded_layout()? {
+    if !is_expanded_layout()? || skyward_block::size_bytes(Path::new(BY_NAME).join("cust"))? != 1024 * MIB {
         return Ok(None);
     }
     use skyward_block::dm::Target;

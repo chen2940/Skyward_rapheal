@@ -296,9 +296,14 @@ pub const LOW_BATTERY: u8 = 20;
 /// the clock and every mark but the battery.
 pub fn status_bar(c: &mut Canvas, t: &Theme, f: &Fonts, bar: &Bar, ink: Rgba) {
     let m = &t.m;
-    let cy = m.status_cy;
     // Digits carry no descender, so centre on half their height (≈0.72 em).
-    c.text(&f.status, bar.clock, m.status_x, cy + m.status_px * 0.36, m.status_px, ink, None);
+    c.text(&f.status, bar.clock, m.status_x, m.status_cy + m.status_px * 0.36, m.status_px, ink, None);
+    status_marks(c, t, f, bar, ink);
+}
+
+pub(crate) fn status_marks(c: &mut Canvas, t: &Theme, f: &Fonts, bar: &Bar, ink: Rgba) {
+    let m = &t.m;
+    let cy = m.status_cy;
     let mut right = m.w as f32 - m.status_right;
     if let Some((level, charging)) = bar.battery {
         if let Some(kind) = charging {

@@ -21,8 +21,16 @@ pub enum Event {
 /// Milliseconds on the monotonic clock, which the touch panel stamps its
 /// events with.
 pub fn monotonic_ms() -> u64 {
+    clock_ms(libc::CLOCK_MONOTONIC)
+}
+
+pub fn boottime_ms() -> u64 {
+    clock_ms(libc::CLOCK_BOOTTIME)
+}
+
+fn clock_ms(clock: libc::clockid_t) -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    let rc = unsafe { libc::clock_gettime(clock, &mut ts) };
     assert_eq!(rc, 0, "read the monotonic clock");
     ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
 }

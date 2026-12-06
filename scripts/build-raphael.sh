@@ -107,9 +107,13 @@ trap clean_stage EXIT
 pack_options=()
 if [[ -n "$stock_reference" ]]; then
     printf 'raphael_dual_layout = true\n' > "$stage/device.toml"
-    cat -- "$profile" >> "$stage/device.toml"
+    sed -e 's/\r$//' -e '/^raphael_radio = true$/a raphael_standalone_radio = true' \
+        -e 's@/vendor/etc/wifi/WCNSS_qcom_cfg.ini@/skyward/raphael-radio/etc/wifi/WCNSS_qcom_cfg.ini@' \
+        "$profile" >> "$stage/device.toml"
     profile="$stage/device.toml"
-    pack_options+=(--raphael-stock-recovery "$stock_reference")
+    radio_runtime=$(realpath -e -- "${SKYWARD_RAPHAEL_RADIO_RUNTIME:?Set the local Raphael WLAN runtime directory}")
+    (cd -- "$radio_runtime" && sha256sum --strict -c SHA256SUMS)
+    pack_options+=(--raphael-stock-recovery "$stock_reference" --raphael-radio-runtime "$radio_runtime")
 fi
 if [[ -n "$kernel_build" ]]; then
     pack_options+=(--raphael-kernel-artifacts "$kernel_build/artifacts")
@@ -126,7 +130,7 @@ wlan_dir="$build_dir/raphael-wlan"
 bash scripts/build-raphael-wlan.sh "$wlan_dir"
 pack_options+=(--wlan-supplicant "$wlan_dir/wpa_supplicant" "$wlan_dir/licenses.txt")
 cargo build --locked --release -p skyward-pack
-cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward
+cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward --no-default-features
 "$build_dir/release/skyward-pack" recovery \
     --stock "$stock" --binary "$build_dir/aarch64-linux-android/release/skyward" \
     --config "$profile" --font "$font" "${pack_options[@]}" \

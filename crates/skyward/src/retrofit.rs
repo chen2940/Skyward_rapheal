@@ -13,6 +13,15 @@ const POINTS: [(&str, &str); 5] = [
     ("system_ext", "/system_ext"),
 ];
 
+#[cfg(any(test, target_os = "android"))]
+fn is_script_mount(
+    visible: &skyward_block::mount::Visible, logical: (u32, u32), backing: (u32, u32),
+    mapped: Option<(u32, u32)>, device_read_only: bool,
+) -> bool {
+    visible.device == logical && visible.read_only && visible.root == std::path::Path::new("/")
+        && mapped == Some(logical) && backing != logical && device_read_only
+}
+
 #[cfg(target_os = "android")]
 mod android {
     use super::*;
@@ -24,7 +33,30 @@ mod android {
 
     struct Layout {
         metadata: Metadata,
-        devices: [(u32, u32); 2],
+        devices: Vec<(u32, u32)>,
+    }
+
+    pub(crate) fn installed_backings(metadata: &Metadata) -> Result<Vec<(PathBuf, (u32, u32))>> {
+        let mut numbers = std::collections::BTreeSet::new();
+        let mut capacities = Vec::new();
+        let mut backings = Vec::new();
+        for name in raphael::installed_backing_names(metadata)? {
+            let path = crate::standalone::device(name)?;
+            let number = devnum(&path)?;
+            ensure!(numbers.insert(number), "Raphael backing device {name} aliases another backing device");
+            capacities.push(size_bytes(&path)?);
+            backings.push((path, number));
+        }
+        raphael::validate_installed(metadata, &capacities)?;
+        Ok(backings)
+    }
+
+    pub(crate) fn require_two_backings(operation: &str) -> Result<()> {
+        let system = crate::standalone::device("system")?;
+        let metadata = skyward_lp::read(&system, 0)?;
+        ensure!(raphael::installed_backing_names(&metadata)?.len() == 2,
+            "{operation} is not supported when physical cust is a Raphael LP backing device");
+        Ok(())
     }
 
     fn layout() -> Result<Layout> {
@@ -39,9 +71,11 @@ mod android {
         // liblp reserves two metadata slots on this layout. Only slot 0 holds the installed system.
         let metadata = skyward_lp::read(&system, 0).context("read Raphael retrofit LP metadata from physical system")?;
         let capacities = [size_bytes(&system)?, size_bytes(&vendor)?];
-        if !raphael::is_empty_layout(&metadata, capacities) {
-            raphael::validate(&metadata, capacities)?;
-        }
+        let devices = if raphael::is_empty_layout(&metadata, capacities) {
+            devices.to_vec()
+        } else {
+            installed_backings(&metadata)?.into_iter().map(|(_, number)| number).collect()
+        };
         Ok(Layout { metadata, devices })
     }
 
@@ -53,6 +87,75 @@ mod android {
         format!("skyward-retrofit-{name}")
     }
 
+    pub(crate) fn independent_cust() -> Result<bool> {
+        if !crate::standalone::present("cust")? { return Ok(false); }
+        let number = devnum(crate::raphael_parts::device("cust")?)?;
+        Ok(!layout()?.devices.contains(&number))
+    }
+
+    pub(crate) fn logical_images() -> Result<Vec<(&'static str, u64)>> {
+        let layout = layout()?;
+        Ok(POINTS.iter().filter_map(|&(name, _)| layout.metadata.partition(name)
+            .filter(|part| !part.extents.is_empty()).map(|part| (name, part.bytes()))).collect())
+    }
+
+    pub(crate) fn with_logical<T>(name: &str, write: bool, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+        with_logical_kept(name, write, &Default::default(), work)
+    }
+
+    pub(crate) fn with_restore_logicals<T>(requested: &[(&str, u64)], mut mapped: std::collections::BTreeMap<String, PathBuf>,
+        work: impl FnOnce(&std::collections::BTreeMap<String, PathBuf>) -> Result<T>) -> Result<T>
+    {
+        let Some((&(name, size), remaining)) = requested.split_first() else { return work(&mapped) };
+        ensure!(skyward_backup::raphael_image_target(true, name) == Some(skyward_backup::RaphaelImageTarget::Logical),
+            "{name} is not a Raphael logical restore target");
+        let known = mapped.values().map(devnum).collect::<Result<std::collections::BTreeSet<_>>>()?;
+        with_logical_kept(name, true, &known, |path| {
+            ensure!(size_bytes(path)? == size, "{name} is not the size it was backed up at");
+            ensure!(mapped.insert(name.to_owned(), path.to_owned()).is_none(), "duplicate logical restore target: {name}");
+            with_restore_logicals(remaining, mapped, work)
+        })
+    }
+
+    fn with_logical_kept<T>(name: &str, write: bool, kept: &std::collections::BTreeSet<(u32, u32)>,
+        work: impl FnOnce(&Path) -> Result<T>) -> Result<T>
+    {
+        let (_, at) = POINTS.iter().find(|(known, _)| *known == name).context("unknown Raphael logical partition")?;
+        let layout = layout()?;
+        let part = layout.metadata.partition(name).filter(|part| !part.extents.is_empty()).context("logical partition is absent")?;
+        if write {
+            ensure!(crate::raphael_parts::logical_wipe(name), "{name} is reserved for Recovery");
+            ensure!(layout.metadata.damaged.is_empty(), "repair the LP metadata before writing a logical partition");
+            ensure!(dm::status(&mapping(name))?.is_none() && !mount::is_mount_point(Path::new(at))?, "unmount {name} first");
+            ensure!(part.extents.iter().all(|extent| matches!(extent, Extent::Linear { .. })), "{name} has non-writable extents");
+            let mut known = kept.clone();
+            for (other, _) in POINTS {
+                if let Some(device) = dm::status(&mapping(other))? { known.insert(device); }
+            }
+            for (major, minor) in &layout.devices {
+                for holder in std::fs::read_dir(format!("/sys/dev/block/{major}:{minor}/holders"))? {
+                    let number = std::fs::read_to_string(holder?.path().join("dev"))?;
+                    let (major, minor) = number.trim().split_once(':').context("invalid holder device number")?;
+                    ensure!(known.contains(&(major.parse()?, minor.parse()?)), "an unknown device still uses Raphael LP backing storage");
+                }
+            }
+        }
+        let targets: Vec<_> = part.extents.iter().map(|extent| match *extent {
+            Extent::Linear { sectors, device, sector } => dm::Target::Linear { sectors, device: layout.devices[device], offset: sector },
+            Extent::Zero { sectors } => dm::Target::Zero { sectors },
+        }).collect();
+        let temporary = format!("skyward-partwork-{name}");
+        ensure!(dm::status(&temporary)?.is_none(), "{name} already has a partition operation in progress");
+        let path = dm::create(&temporary, &targets, !write)?;
+        let result = work(&path);
+        let cleanup = dm::remove(&temporary);
+        match (result, cleanup) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Ok(_), Err(error)) | (Err(error), Ok(())) => Err(error),
+            (Err(error), Err(cleanup)) => Err(error).context(format!("also failed to remove {temporary}: {cleanup:#}")),
+        }
+    }
+
     // Only these ordinary physical filesystems are valid here. In particular
     // `system` and `vendor` are backing devices, not format targets.
     pub const PHYSICAL: [(&str, &str, &str); 3] = [
@@ -62,11 +165,19 @@ mod android {
     ];
 
     pub fn physical_entries(name: &str) -> Result<Vec<skyward_block::fstab::Entry>> {
+        physical_fstab_entries(name, true)
+    }
+
+    pub fn physical_entries_without_fallback(name: &str) -> Result<Vec<skyward_block::fstab::Entry>> {
+        physical_fstab_entries(name, false)
+    }
+
+    fn physical_fstab_entries(name: &str, recovery_fallback: bool) -> Result<Vec<skyward_block::fstab::Entry>> {
         use skyward_block::fstab;
         let (_, point, partition) = PHYSICAL.iter().find(|(known, _, _)| *known == name)
             .context("unknown Raphael physical filesystem")?;
         let mut entries = fstab::read(point)?;
-        if entries.is_empty() && name == "metadata" {
+        if entries.is_empty() && name == "metadata" && recovery_fallback {
             // The reference recovery lists a physical ext4 metadata partition
             // even if this ROM's vendor fstab omits it.
             let table = std::fs::read_to_string("/system/etc/recovery.fstab").context("read the Raphael recovery fstab")?;
@@ -128,15 +239,19 @@ mod android {
                     && dm::status(&mapping(name))? == Some(visible.device) => Some(visible.filesystem),
                 _ => None,
             };
+            let wipe = crate::raphael_parts::logical_wipe(name) && partition.extents.iter().all(|e| matches!(e, Extent::Linear { .. }));
             rows.push(skyward_ui::app::FsRow {
-                name: name.into(), mount_point: point.into(), filesystem, size: partition.bytes(), others: Vec::new(), inspect_only: true,
+                name: name.into(), mount_point: point.into(), filesystem, size: partition.bytes(),
+                others: if wipe { vec!["ext4".into()] } else { Vec::new() }, inspect_only: !wipe,
             });
         }
         Ok(rows)
     }
 
     pub fn backup_devices(boot: bool, system: bool, efs: bool) -> Result<Vec<(skyward_backup::Part, &'static str, PathBuf)>> {
-        layout()?;
+        let layout = layout()?;
+        ensure!(!system || layout.devices.len() == 2,
+            "raw system backup is not supported when physical cust is a Raphael LP backing device");
         // Copy the two backing partitions in full, including the LP metadata.
         crate::standalone::physical_backup_devices(boot, system, efs)
     }
@@ -259,20 +374,23 @@ mod android {
         Ok(())
     }
 
+    fn script_mount(partition: &str, point: &Path) -> Result<skyward_install::RaphaelSystem> {
+        let visible = mount::visible(point)?.with_context(|| format!("logical {partition} is not mounted"))?;
+        let name = mapping(partition);
+        let logical = Path::new("/dev/block/mapper").join(&name);
+        let backing = std::fs::canonicalize(crate::standalone::device(partition)?)?;
+        ensure!(is_script_mount(&visible, devnum(&logical)?, devnum(&backing)?, dm::status(&name)?,
+            skyward_block::read_only(&logical)?), "{partition} is not a Raphael read-only logical partition");
+        Ok(skyward_install::RaphaelSystem { logical, backing })
+    }
+
     pub fn prepare_script_system() -> Result<skyward_install::RaphaelSystem> {
+        script_mount("vendor", Path::new("/vendor")).context("verify the dynamic ROM's vendor before patching Boot")?;
         let point = Path::new("/system_root");
         if mount::visible(point)?.is_none() {
             change("system", true)?;
         }
-        let visible = mount::visible(point)?.context("logical system is not mounted")?;
-        let name = mapping("system");
-        let logical = Path::new("/dev/block/mapper").join(&name);
-        let backing = std::fs::canonicalize(crate::standalone::device("system")?)?;
-        let number = devnum(&logical)?;
-        ensure!(visible.device == number && visible.read_only && visible.root == Path::new("/")
-            && dm::status(&name)? == Some(number) && devnum(&backing)? != number && skyward_block::read_only(&logical)?,
-            "system is not a Raphael read-only logical partition");
-        Ok(skyward_install::RaphaelSystem { logical, backing })
+        script_mount("system", point)
     }
 
     pub fn prepare_info_partitions() -> Result<()> {
@@ -428,6 +546,20 @@ mod android {
     }
 
     #[test]
+    #[ignore = "run on Raphael Android against isolated loopback fixtures"]
+    fn live_probe_three_backings() -> Result<()> {
+        isolate_test_mounts()?;
+        let backings = installed_backings(&layout()?.metadata)?;
+        ensure!(backings.len() == 3, "the test needs three Raphael backing devices");
+        for (path, _) in backings {
+            ensure!(path.canonicalize()?.file_name().is_some_and(|name| name.as_encoded_bytes().starts_with(b"loop"))
+                && skyward_block::read_only(&path)?, "the test needs read-only loopback devices");
+        }
+        ensure!(crate::standalone::probe_raphael_layout()? == (true, false), "the fixture did not probe as an installed dynamic ROM");
+        live_read_only_mounts()
+    }
+
+    #[test]
     #[ignore = "run through unshare -m as root on the Raphael retrofit with unencrypted userdata"]
     fn live_open_plain_storage() -> Result<()> {
         isolate_test_mounts()?;
@@ -471,4 +603,34 @@ mod android {
 }
 
 #[cfg(target_os = "android")]
-pub use android::{backup_devices, change, check_legacy_ota, filesystem_rows, physical_entries, prepare_fstab_partitions, prepare_info_partitions, prepare_legacy_ota, prepare_script_system, release_for_install, release_install_firmware, rows};
+pub use android::{backup_devices, change, check_legacy_ota, filesystem_rows, physical_entries, physical_entries_without_fallback, prepare_fstab_partitions, prepare_info_partitions, prepare_legacy_ota, prepare_script_system, release_for_install, release_install_firmware, rows};
+#[cfg(target_os = "android")]
+pub(crate) use android::{installed_backings, require_two_backings};
+#[cfg(target_os = "android")]
+pub(crate) use android::{independent_cust, logical_images, with_logical, with_restore_logicals};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skyward_block::mount::Visible;
+    use std::path::PathBuf;
+
+    #[test]
+    fn magisk_requires_the_complete_read_only_logical_mount() {
+        let logical = (253, 7);
+        let backing = (259, 3);
+        let mut visible = Visible { device: logical, filesystem: "erofs".into(), read_only: true, root: PathBuf::from("/") };
+        assert!(is_script_mount(&visible, logical, backing, Some(logical), true));
+        assert!(!is_script_mount(&visible, logical, backing, None, true));
+        assert!(!is_script_mount(&visible, logical, logical, Some(logical), true));
+        assert!(!is_script_mount(&visible, logical, backing, Some(logical), false));
+        visible.device = backing;
+        assert!(!is_script_mount(&visible, logical, backing, Some(logical), true));
+        visible.device = logical;
+        visible.read_only = false;
+        assert!(!is_script_mount(&visible, logical, backing, Some(logical), true));
+        visible.read_only = true;
+        visible.root = PathBuf::from("/subtree");
+        assert!(!is_script_mount(&visible, logical, backing, Some(logical), true));
+    }
+}

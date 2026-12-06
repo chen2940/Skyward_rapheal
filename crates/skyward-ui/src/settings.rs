@@ -407,7 +407,7 @@ mod tests {
         assert_eq!(keeper.due(Settings::default(), 0), None, "what the file holds is not written again");
         let dark = Settings { dark: true, ..Settings::default() };
         assert_eq!(keeper.due(dark.clone(), 1_000), None);
-        let dim = Settings { brightness: 0.5, ..dark.clone() };
+        let dim = Settings { brightness: 0.3, ..dark.clone() };
         assert_eq!(keeper.due(dim.clone(), 2_500), None, "a change waits again");
         assert_eq!(keeper.due(dim.clone(), 4_000), None);
         assert_eq!(keeper.due(dim.clone(), 4_500), Some(dim.clone()), "having stood for the wait since the last change");

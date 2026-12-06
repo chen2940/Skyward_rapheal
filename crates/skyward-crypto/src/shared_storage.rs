@@ -3,6 +3,12 @@
 use anyhow::{Context, Result};
 use std::path::Path;
 
+pub(crate) const RAPHAEL_STAGING: &str = ".skyward-staging";
+
+pub(crate) fn raphael_media_directory(standard_staging: bool) -> &'static str {
+    if standard_staging { RAPHAEL_STAGING } else { "media" }
+}
+
 pub(crate) fn direct_directory(path: &Path) -> Result<bool> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -59,6 +65,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn raphael_standard_staging_leaves_the_android_media_tree_uncreated() -> Result<()> {
+        use std::fs;
+        use std::os::unix::fs::MetadataExt;
+
+        let data = std::env::temp_dir().join(format!("skyward-standard-staging-{}", std::process::id()));
+        fs::create_dir(&data)?;
+        let staged = data.join(raphael_media_directory(true));
+        let owner = staged.join("0");
+        let result = (|| -> Result<()> {
+            let root = fs::metadata(&data)?;
+            let ids = (root.uid(), root.gid());
+            prepare_shared_dirs(&staged, &owner, ids)?;
+            fs::write(owner.join("update.zip"), b"test package")?;
+            prepare_shared_dirs(&staged, &owner, ids)?;
+            assert_eq!(fs::read(owner.join("update.zip"))?, b"test package");
+            assert!(!data.join(raphael_media_directory(false)).exists());
+            Ok(())
+        })();
+        if staged.is_dir() {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&staged, fs::Permissions::from_mode(0o700))?;
+        }
+        fs::remove_dir_all(data)?;
+        result
+    }
+
+    #[test]
     fn creates_only_owner_storage_and_preserves_existing_files_and_modes() -> Result<()> {
         use std::fs;
         use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
@@ -97,4 +130,5 @@ mod tests {
         fs::remove_dir_all(data)?;
         result
     }
+
 }

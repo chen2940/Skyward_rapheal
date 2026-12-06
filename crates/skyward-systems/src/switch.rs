@@ -107,20 +107,7 @@ fn finish(places: &Places, state: &mut State, init_boot: Option<Vec<u8>>) -> Res
 /// in them. Skyward is not the only one that writes them: a computer does
 /// over fastboot, and erasing /metadata there takes the state away while
 /// the partitions stay as they are.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Held {
-    /// What the state says.
-    Recorded,
-    /// The other system's boot set by the state, and something another
-    /// hand wrote since in fact: the installed system's saved boot set is
-    /// not written over that unasked.
-    Rewritten,
-    /// The installed system's boot set by the state, and in fact an
-    /// init_boot image that starts a system from the data partition: the
-    /// state that said so is gone, and the installed system's saved boot
-    /// set with it where the data partition was erased as well.
-    Unrecorded,
-}
+pub use crate::Held;
 
 /// What the boot partitions hold, among the links in `by_name`: those of
 /// the slot the state says the other system's boot set is in, or, where it

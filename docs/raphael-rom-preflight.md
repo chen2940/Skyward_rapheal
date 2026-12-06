@@ -2,6 +2,30 @@
 
 从本机 `F:\Mindows` 读取原始 ZIP，没有执行包内程序、改写 ZIP 或连接手机。下表为包结构解析与主机布局模拟结果，不是实机刷写结果。
 
+## 单镜像刷写：标准与动态布局
+
+以 MIUI `V12.5.6.0.RFKCNXM` 线刷包的 `flash_all.sh` 和 `rawprogram*.xml` 为参照。表中大小为 Skyward 解析后占用的字节数（sparse 按展开大小计算），不是 TAR 成员的文件大小。直接选择解出的 `.img`；线刷 TAR 本身不是 Recovery 安装包。
+
+| 镜像 | 格式 / 展开大小 | 标准布局 | Raphael 动态布局 |
+| --- | --- | --- | --- |
+| `boot.img` | Android boot / 128 MiB | 物理 `boot` | 物理 `boot` |
+| `recovery.img` | Android recovery / 64 MiB | 物理 `recovery` | 物理 `recovery` |
+| `dtbo.img` | DTBO / 32 MiB | 物理 `dtbo` | 物理 `dtbo` |
+| `vbmeta.img` | AVB VBMeta / 4 KiB | 物理 `vbmeta` | 物理 `vbmeta` |
+| `logo.img` | 小米开机画面 / 32,874,496 字节 | 物理 `logo` | 物理 `logo` |
+| `system.img` | sparse ext4 / 3.5 GiB | 物理 `system` | 只允许同名逻辑 `system`；这份原厂镜像在 OS4 上超容量 |
+| `vendor.img` | sparse ext4 / 1.5 GiB | 物理 `vendor` | 只允许同名逻辑 `vendor`；这份原厂镜像在 OS4 上超容量 |
+| `cust.img` | sparse ext4 / 1 GiB | 物理 `cust` | 仅当 `cust` 独立于动态池且没有同名逻辑分区时，允许写物理 `cust` |
+| `cache.img` | sparse ext4 / 256 MiB | 物理 `cache` | 仅当独立的物理 `cache` 存在且容量足够时允许 |
+| `odm.img`、`product.img`、`system_ext.img` | ext4 / EROFS；非该线刷包成员 | 不开放 | 允许同名且有空间的逻辑分区 |
+
+- 标准待刷且 `vendor` 未写入时，先刷 `vendor.img` 再刷 `system.img`。`system.img` 必须覆盖分区头，避免把待刷标记留在已写入的文件系统中。
+- 动态布局分别验证 `system+vendor` 和 `system+vendor+cust` 两种 LP 承载表。不会创建或调整逻辑分区，目标不存在、镜像不适配或 LP 校验失败时不回退到其他目标。OS4 包的操作表将 `system` 定为 941,780,992 字节、`vendor` 定为 725,094,400 字节，两者低于原厂镜像的展开大小。`.new.dat.br`、`super_dummy.img` 不是可单刷的文件系统镜像。
+- 确认后重新核对分区和映射，再卸载或拒绝占用的目标；写入内容进行读回校验。通过检查不代表 ROM、Boot、DTBO 和 VBMeta 可以跨版本混刷，也不代表系统能启动。
+- `userdata`、`metadata`、`misc`、`persist`、设备专属数据、基带/引导固件、GPT/EDL 文件以及整张 `super` 镜像不开放通用单刷。整机恢复使用匹配的官方线刷流程；安装动态 ROM 使用匹配的 Recovery ZIP。
+
+test114 验收范围：已用九个原厂文件验证格式、容量和两类路由，用合成 LP 表验证两承载和三承载、缺失、超容、越界和 `cust` 独立性。尚未对真机执行写入或验证 Android 启动。
+
 ## 同一 Recovery 的双布局构建
 
 `build-raphael.sh --dual STOCK_RECOVERY_IMG HELIUM_BASE_IMG [NEW_OUTPUT_DIR]` 在 Helium 单槽底包上封装原厂 MIUI 12.5.6.0 的物理挂载表。旧的标准版和 `--dynamic` 构建仍可单独生成。双布局版开机时只读识别 `system` 和 `vendor`，拒绝猜测未知盘面；已识别的类型显示在「关于设备 → 分区类型」。
@@ -132,6 +156,55 @@ OTG 整包通过为用户实测确认，早先 test45/test50 的取消日志仍�
 - 标准布局切换到动态布局时若 USB 线在安装中途断开，系统可能留下 `/odm -> /vendor/odm -> /odm` 的别名循环。Recovery 现在在已读到有效 `/vendor/etc/fstab.qcom` 后跳过次级 fstab 别名的 `ELOOP`，不再因为 `read /odm/etc/fstab.qcom: Too many symbolic links` 阻塞启动；没有任何有效 fstab 时仍然报错，避免盲目继续。
 - 该修复不回滚已写入的分区内容，也不自动格式化 Data。先用 r5 Recovery 启动并导出日志，再重新执行布局检查或安装。
 
+## 标准 MIUI：Recovery 还原
+
+标准布局的「高级 → 固化skyward」已移除。Skyward 不再读写 Vendor 上的 MIUI Recovery 还原脚本，也不会自动撤销旧版本对脚本的重命名。保留原厂脚本时，启动 MIUI 仍可能恢复原厂 Recovery。
+
+## Magisk ZIP 安装兼容
+
+Raphael 的 Magisk 安装器和带 `#MAGISK` 标记的模块使用独立挂载命名空间。若已挂载的 Data 禁止执行二进制，只在安装器内部为 Magisk 工作目录建立可执行视图，其他 Data 路径和 Recovery 本身保留 `noexec`。Data 不可写或只是临时 `tmpfs` 时，同样的规则适用于已挂载的可写 Cache 工作目录。普通 ZIP 和 ROM 不启用此兼容模式。
+
+MIUI 的系统工具在安装器重新挂载 `/system` 后可能不可用。Recovery 默认让 Magisk 保留强制加密，即使它无法通过 `getprop` 读取加密状态；不会为安装而调整 Vendor 或关闭完整性验证。
+
+在标准布局的国行 MIUI V12.5.6.0 手机上，Magisk 23.0 和 31.1 的原版安装函数均在隔离的 RAM 目录内完成原厂 Boot 解包、修补，以及将补丁写入普通文件；两版都保留了完整性验证和强制加密。这两次测试没有改写物理 Boot。test67 的 ARM64 安装器集成测试覆盖普通 ZIP 保持 `noexec`、Magisk 工作目录可执行，以及 Data 只读时回退到 Cache。后续的 Linux 隔离挂载回归直接调用同一工作目录选择函数，覆盖 Data 可写、只读、未挂载和被临时 `tmpfs` 覆盖的情况。可用下列测试复验两个原包是否进入兼容路径：
+
+```bash
+SKYWARD_MAGISK_ZIP_DIR=/path/to/magisk-zips \
+  cargo test --locked -p skyward-install --lib original_magisk_archives -- --ignored
+```
+
+test67 实机排查（2026-12-04）：物理 Boot 的 SHA-256 从原厂的 `a7577d1df492027894a96c27c03331d0d8b73b20c518709f1fead0023c396ca6` 变为 `ef1db38190261cc37cb7b5965dfd65e7c3fe77ac44b0ae08e9d80dfd3abf2101`，VBMeta 标志仍为 `00 00 00 00`。读回的 Boot 已包含 Magisk ramdisk，但内核仍与原厂一致，保留 `skip_initramfs`，MIUI 启动后 Root 未生效。双布局 Recovery 从 Helium 底包继承了 `androidboot.super_partition=system`；这使标准布局也进入 Magisk 的动态分区分支，跳过旧版 system-as-root 所需的内核补丁。
+
+test69 标准布局实机验收（2026-12-04）：双布局镜像不再固化动态标记，标准布局实测 `/proc/cmdline` 和 `ro.boot.super_partition` 均不含该标记。从 Recovery 刷入原版 Magisk 31.1 后，MIUI `V12.5.6.0.RFKCNXM` 启动正常，`magisk -V` 返回 `31100`；Shell 获得授权后，`su -c id` 返回 `uid=0(root) gid=0(root)`、`context=u:r:magisk:s0`。
+
+test70 切换校验（2026-12-04）：待刷布局校验物理 `vendor` 头；动态待刷另校验 `system` 上两份 LP geometry 和两个槽的主备区，避免把仍可读取主表的半成品当成完整布局。临时分区文件覆盖双向写入、损坏拒绝和进程内回滚；Linux 私有挂载空间验证动态标记只读，返回标准时标记消失。实机仅刷 Recovery，镜像读回 SHA-256 为 `bcfdfb8f31c61ba05a824ba69ac727a790173de8ae056e7cc98f4f07b11a08ed`，开机识别为 `standard`，未发布动态标记。另在真机私有挂载空间验证动态标记可读、全局 cmdline 不变，并以 Recovery 域验证 Android 属性服务接受 `ro.boot.super_partition=system`，随后重启清除临时属性。
+
+test70 标准 → 动态实机验收（2026-12-04）：从切换页滑动确认后自动重启至同一 Recovery，盘面识别为 `dynamic`，待刷 Data 为 F2FS，metadata 为 ext4，物理 system/vendor 仍为 3.5 / 1.5 GiB。Recovery 启动完成后，`/proc/cmdline` 显示 `androidboot.super_partition=system`，且 `ro.boot.super_partition` 返回 `system`。物理 `system` 的首 1 MiB 与 test44 校验过的空 LP 镜像相同，`vendor` 的首 1 MiB 全零。设备仍用原 VBMeta（标志 `00 00 00 00`）；本地三份改版动态 ROM 的包内 VBMeta 标志均为 `00 00 00 02`，尚未刷入。Magisk 31.1 已重新传入 Recovery 并校验，未对待刷盘面执行 Magisk 安装。真机证据见 `target/raphael-probe/test70-live/`。
+
+test70 此轮只验收标准 → 动态的待刷盘面；后续动态 ROM 启动结果见 test71。此轮动态 → 标准实机回切尚未验收。Recovery 发布属性不代表早期 init 已读到该属性。实机切换会格式化 Data。进程内回滚只恢复两个分区头，不恢复 Data，也不保证断电时原子回滚。
+
+test71 增加动态 Magisk 安装前的挂载校验：`/vendor` 和 `/system_root` 必须来自对应的只读逻辑分区，不能用物理分区、错设备或子目录挂载替代。此校验在安装脚本执行前完成，不等同于完整 ROM 校验。主机单测和 ARM64 构建、ZIP 校验通过。真机仅刷写 Recovery，启动后识别为 `dynamic`，读回 SHA-256 为 `91ffc6a9897d0d0215c29806bd42e76fff1365b3074b7d31f187356dfa0bb8de`；动态标记及 F2FS Data 保持不变。
+
+test71 动态待刷实测：ADB sideload 发送原版 Magisk 31.1，Recovery 识别脚本 ZIP 后在执行前拒绝，提示先装与布局匹配的完整 ROM。ADB 退出码 0 只代表侧载会话完成，安装结果以 Recovery 日志为准。Boot 和 VBMeta 的前后哈希相同，未再次格式化 Data。证据见 `target/raphael-probe/test71-live/`。
+
+test71 从动态待刷状态实刷 MIUI 14 3.8（2026-12-04）：从安装页进入 ADB sideload，原包脚本成功退出，Recovery 在同一次会话确认 ROM 就绪，并将逻辑 `system`、`vendor`、`odm` 以 EROFS 只读挂载，`/firmware` 恢复。Boot 和 VBMeta 前 4096 字节与包内镜像一致，VBMeta 标志为 `00 00 00 02`；未单独改写 VBMeta，Recovery 哈希不变。证据见 `target/raphael-probe/test71-dynamic-miui14/`。此项只验证 Recovery 刷写，不代表 Android 已启动。
+
+同一 Recovery 会话，从打开的 F2FS Data 安装 `/sdcard/Download/Magisk-v31.1.zip`，日志确认安装脚本成功退出（`Ran { wipe_cache: false }`）。重启后 `sys.boot_completed=1`，Android 13 `V14.0.23.10.15.DEV`。该 ROM 不把 `/debug_ramdisk` 放在 Shell 的 `PATH`；`/debug_ramdisk/magisk -V` 返回 `31100`，授权 Shell 后 `/debug_ramdisk/su -c id` 返回 `uid=0(root)`。Boot SHA-256 从 `711195cd5f73f62dacc880b24863ab72aaa4afa5a8fcb4f5868f8689c697d7ca` 变为 `37fff016218e6cbf373ae1ad64e7aeebe2ed30db44a624ceace7620217a32e4c`，VBMeta 与 Recovery 的分区哈希保持不变。
+
+待刷重启保护：Recovery 主动请求进入系统前，检查当前会话是否仍待刷匹配的完整 ROM；未就绪时保留 Recovery。不拦截进入 Recovery、Fastboot 或关机；同一会话确认 ROM 就绪后可正常重启到系统。这不是对 Bootloader 或外部 ADB 重启命令的限制。
+
+test72 离线验收：ARM64 双布局镜像 SHA-256 为 `af4f27a6d0abb7cc96d5f5c427577e3a58a55e092c1ec6a70a8f536c35c946b8`，发布 ZIP 解出的 64 MiB 镜像与原镜像一致；标准与动态升级配置都接受此包，并各在 WSL 临时环回设备完成写入与回读。隔离挂载测试验证了反复切换时 `/proc/cmdline` 的动态标记有无及只读属性。标准回刷原包哈希已核对，目前未向手机写入 test72，也未清空 Data。
+
+test73 补充动态待刷检查：LP 分区表已分配空间，但逻辑 `system` 或 `vendor` 不含 EROFS/ext4 签名时，保持待刷，不把可读取的分区表当作完整 ROM。检查按已校验的逻辑区段只读取前缀，不创建映射，也不判断文件内容是否完整；旧签名仍残留的中断情形不能仅靠此检查识别。缺 `system`、仅缺 `vendor`、两者就绪的回归用例通过；当前动态 MIUI 14 的两个逻辑设备实测均含 EROFS 签名。
+
+test73 已装动态 ROM 真机回归（2026-12-04）：只写入 Recovery，读回 SHA-256 为 `233cb0eaf45dacc077af88fbb2d3b19701dfa7d0c5f3598c31e009996d11d402`。冷启动识别为 `dynamic`，逻辑 `system`、`vendor`、`odm` 和 `/firmware` 只读挂载；没有误报待刷，Boot 和 VBMeta 哈希不变。重启回 MIUI 14 后 `sys.boot_completed=1`、Magisk 版本 `31100`、Shell Root `uid=0(root)`，未清空 Data。证据见 `target/raphael-probe/test73-dynamic-live/01-recovery.txt` 至 `03-android.txt`。
+
+test73 动态 → 标准真机回切（2026-12-04）：从「分区类型」滑动确认后，设备自动回到同一 test73，启动 ID 变化，盘面识别为 `standard`。物理 `system` 读到 `SKYWARD-RAPHAEL-STANDARD-WAITING-v1`，Data 和 metadata 均读到 ext4 签名，Recovery 与 VBMeta 的哈希在切换前后不变。`/proc/cmdline` 不含 `androidboot.super_partition`，`ro.boot.super_partition` 为空；Recovery 自带 `/prop.default` 仍声明 `ro.boot.dynamic_partitions=true`，不能拿这个通用属性判断当前盘面。通过「重启 → 系统」滑动确认，Recovery 记录 `system reboot stopped: Raphael is waiting for a matching ROM`，ADB 仍连接到同一启动会话。证据见 `target/raphael-probe/test73-dynamic-live/06-standard-waiting.txt` 和 `09-reboot-blocked.txt`。
+
+同一会话侧载原版 MIUI `V12.5.6.0.RFKCNXM`，安装脚本成功退出，Recovery 解除待刷限制。物理 `system` 和 `vendor` 读回 ext4 签名，Boot、VBMeta 前 4096 字节与原包一致，物理 `/vendor` 与 `/firmware` 只读挂载。继续侧载原版 Magisk 31.1，脚本成功退出，物理 Boot 哈希由 `a7577d1df492027894a96c27c03331d0d8b73b20c518709f1fead0023c396ca6` 变为 `e3266f0bf6d3e2622f1d1f71eb96a35da6e60d4e5fe80a7ce9d2fcbd27b394be`，VBMeta 与 Recovery 哈希不变。随后由恢复界面请求启动系统。刷写证据见 `target/raphael-probe/test73-dynamic-live/12-after-stock-rom.txt` 和 `14-after-magisk.txt`。
+
+标准 MIUI 首次重启后实测 `sys.boot_completed=1`、Android 11、`V12.5.6.0.RFKCNXM`。标准 ROM 同样不把 `/debug_ramdisk` 放在默认 `PATH`，`/debug_ramdisk/magisk -V` 返回 `31100`；安装管理器并允许 Shell 后，`/debug_ramdisk/su -c id` 返回 `uid=0(root)` 和 `context=u:r:magisk:s0`。在首次启动的 Android 会话中只读核对 Boot、VBMeta 和 Recovery，三者哈希均与重启前一致；Recovery 仍为 test73（SHA-256 `233cb0eaf45dacc077af88fbb2d3b19701dfa7d0c5f3598c31e009996d11d402`），这次首启没有覆盖它，不代表其他启动或 ROM 场景也不会覆盖。证据见 `target/raphael-probe/test73-dynamic-live/16-standard-android.txt`、`17-standard-root.txt` 和 `18-standard-post-boot-partitions.txt`。
+
 ## ROM 矩阵
 
 | ROM | 安装路径 | 3.5 / 1.5 GiB 物理 system/vendor | 6 / 5 GiB 扩容布局 |
@@ -144,7 +217,48 @@ OTG 整包通过为用户实测确认，早先 test45/test50 的取消日志仍�
 
 三份动态包的 `super_dummy.img` 都描述 `3.5 GiB system + 1.5 GiB vendor` 两个物理设备，约 5 GiB 是合计容量，不是 HyperOS 2 或 HyperOS 4 要求单独的 5 GiB `system`。逻辑 `system` 可以跨这两个物理设备；不要按 ZIP 大小或物理 `system` 单独判断动态包能否安装。OS4 原包不会被重打包成标准版。
 
+2026-12-04 的 OS4 故障报告描述的是设备上已安装的 LP 表，与上述本地 ZIP 的模板不同：`system`、`vendor` 之外还有 `cust`，报告中的 extent 未使用 `cust`。Recovery 的启动探测和只读挂载接受这两种物理设备表，按 LP 表顺序解析 `target_source`，并校验每个实际设备、容量和 extent 范围。即使 `cust` 没有 extent，也会核对其设备与容量。现有动态 ROM 刷写入口、原始系统备份／恢复和布局切换仍限双设备；三设备的 OS4 盘面尚未在真机复测。
+
+test74 复测（2026-12-04）：双布局 ARM64 镜像已打包，`recovery.img` 和 ZIP 成员的 SHA-256 均为 `6a1486de032605ec6092313bfc28b41757addcda625ed55ba36e4cb2ecf51fa2`。主机复跑 Raphael LP、启动探测和本地 OS4 ZIP 预检通过。在仍装标准 MIUI 的 `ffa1ebd` 上用 `fastboot boot` 临时启动 test74，日志显示识别为 `standard`、首页已呈现，`vendor` 和 `/firmware` 只读挂载，Boot、VBMeta、物理 Recovery 的哈希与临时启动前一致。证据见 `target/raphael-probe/test74-os4/`。尚需在已安装三设备 OS4 的机器上临时启动 test74，核验 `dynamic`、首页和逻辑分区只读挂载；不需要刷 ROM 或清空 Data。
+
+test74 Android 内核模拟盘复测：在同一标准测试机的私有挂载命名空间，用三个只读 loop 设备模拟报告中的 3.5 / 1.5 / 1 GiB 盘面。`cust` 未被使用、`vendor` extent 位于 `cust` 两种情况均由实际启动探测函数识别为非待刷动态布局，并通过实际挂载代码把 `system`、`vendor`、`product`、`odm`、`system_ext` 以只读 device-mapper 挂载。模拟盘和 ext4 内容为合成数据，未启动已安装三设备 OS4 的 Recovery 界面；Boot、VBMeta、物理 Recovery 的哈希再次核对无变化。证据见 `target/raphael-probe/test74-os4/06-android-unused-cust.txt`、`06-android-used-cust.txt` 与 `07-after-android-fixtures.txt`。
+
+test74 标准 → 动态待刷真机复测（2026-12-04）：在 `ffa1ebd` 上用 Fastboot 只写入 `recovery`，分区读回 SHA-256 与 test74 镜像一致，先确认标准盘面可以进入首页。用户从 Recovery 界面执行切换后，新启动会话仍为 test74，识别为 `dynamic` 并呈现首页；F2FS Data 正常挂载，MTP 已打开会话。物理 `system` 的 LP 主备 geometry 校验通过；槽 0、1 的主备 header/table 校验均通过，均为 `system` 3.5 GiB、`vendor` 1.5 GiB 的空表，没有逻辑分区。Boot、VBMeta 哈希未变。此轮未安装 OS4，不能据此验收装有三设备 OS4 的启动或挂载。
+
 本地、OTG 和 sideload 共用 ZIP 预检。动态包按 LP 分配逻辑模拟完整操作表，并检查每份 transfer list 的范围。扩容布局还在确认前只读核对已知 GPT 边界、旧 userdata 跨区痕迹和两个 LP 槽；只有确认后才会在独占设备时复检并按需校正 LP 表。静态包先拒绝仍有 LP 标识的物理 `system`，再按 transfer list 的最高目标块比较物理容量。不允许跨 Recovery 配置安装。独立的 `K20PRO扩容SYSTEM至6GB.zip` 会写 GPT，本入口拒绝，不自动执行扩容、迁移或格式化。刷机包原有 `update-binary` 仍会运行；预检不等于对整个安装脚本做了安全审计。
+
+## 分区类型中的物理容量选项
+
+分区类型页将最终布局和物理容量分开选择。在标准或动态布局下，都可扩容 `system` / `vendor` 至 6 / 5 GiB 或恢复 3.5 / 1.5 GiB，也可扩容实体 `cust` 至 8 GiB 或恢复 1 GiB。容量默认不选；可以单独选一项，也可以同时选两项。保持当前分区类型即可只调整容量。普通切换不改 GPT，也不会自动恢复已扩容分区。容量变更和普通切换都会移除当前系统并清空 Data；改 `cust` 容量也会清除旧 `cust` 文件系统。
+
+初始化动态布局时，`super` 的新 LP 表根据 `system` / `vendor` 实际物理设备及其尺寸生成，不复用旧逻辑映射。SYSTEM 扩容后，物理 `system` 会移到 Data 所在 UFS LUN，仍按分区名加入 `super`，配合物理 `vendor` 组成 6 / 5 GiB 双设备布局；恢复原容量后重新按 3.5 / 1.5 GiB 生成。调整 `cust` 容量不会自动将它纳入 `super`；若当前 ROM 已把 `cust` 当作第三个 LP 设备，仍拒绝执行此处的分区调整。
+
+容量预检比对 UFS 主备 GPT 和内核分区边界，只接受已知 Raphael 盘面。两项都扩容时，按 `cust`（8 GiB）、`system`（6 GiB）、`userdata` 顺序统一生成最终边界，保留原 `userdata` 终点及至少 8 GiB 空间；如果合并方案不满足条件，界面不提供确认，执行层也会拒绝。保存旧 GPT 后才通过 `misc` 标记并开始写入。`system` 跨 LUN 时先从源 GPT 移除，再添加到目标 GPT；每个 LUN 保留至少一份已校验的表，逐份写入并读回。重启后只有两块 UFS 的主备表和内核边界都匹配目标，才格式化和初始化；已知的中断状态恢复原表并再次重启。
+
+批量操作必须能重启回支持它的 Recovery；先将同一新版安装到 Recovery，不能用临时启动后会回到旧版的环境执行。容量变更不刷 VBMeta。GPT 回滚只恢复边界，不能找回已格式化的数据；如果设备无法进入对应 Recovery、存储故障或 GPT 状态未知，则不能依赖自动恢复。
+
+test91 真机（2026-12-05）：在 512 GB `ffa1ebd` 上刷入 Recovery 并验证分区读回 SHA-256。先保持标准布局单独恢复 `cust` 至 1 GiB，再在同一次确认中勾选 `cust` 和 `system` 扩容。重启后 test91 完成初始化、仍识别为标准布局，读回 `cust`（`sda30`）8 GiB、`system`（`sda31`）6 GiB、`vendor`（`sde53`）5 GiB；`userdata` 迁到 `sda32`，终点保持不变。两块 UFS 的 GPT 均经 `sgdisk --verify` 校验，只有与基线相同的表尺寸及保留间隙提示；其他分区的列表条目、Boot 与 VBMeta 哈希不变。设备停留在标准待刷状态，未安装 ROM；中断回滚只在模拟盘验证。证据见 `target/raphael-probe/test91-gpt-live/`。
+
+ColorOS Test16 使用双设备 LP 模板，但另外写入约 3.595 GiB 的实体 `cust.img`。安装前检查实体分区容量，空间不足会拒绝。包内 `install/` 大于原 Recovery 默认的 `/tmp`，安装器在私有挂载命名空间内用 Data 临时目录承载 `/tmp/install`；开始前须在 Recovery 打开 Data。
+
+test78 在 `ffa1ebd` 从动态切到标准并勾选 SYSTEM 扩容：写前保存现场主备 GPT，重启后日志确认 GPT 和内核边界一致、初始化完成，标准 Recovery 首页正常。实体 `system` 为 `/dev/block/sda31`（6 GiB），`vendor` 为 `/dev/block/sde53`（5 GiB），`userdata` 移到 `/dev/block/sda32`，`cust` 仍为 1 GiB。Boot 和 VBMeta 未被容量操作改写。证据见 `target/raphael-probe/test78-gpt/`。
+
+### Flyme 10 解密和 SYSTEM 原厂容量回退（2026-12-05）
+
+- Flyme 10 在标准布局使用 Android 13 归档式 Runtime APEX 和对应 Vendor 的 VNDK 30。私有解密助手同时支持这类归档和 MIUI 展开式 APEX；归档负载在有容量上限的临时文件系统中展开并只读挂载。Keystore2 封装的硬件密钥交回 Keymaster 4.0；未创建合成密码的用户，仅在锁设置未记录保护器且硬件能够解包对应 CE 密钥时自动解锁。
+- test81、test82 在 512 GB 真机上解密同一份已初始化的 Flyme Data，`/data` 和 `/sdcard` 以 ext4 + `inlinecrypt` 挂载，既有 Download 目录可读，没有仍锁定的用户。该机未设置锁屏凭据，本轮未验收 Flyme 的 PIN/图案解锁。
+- test82 修正同布局容量操作的入口，实机保持标准布局并回退 SYSTEM/VENDOR；这一步移除 Flyme 并清空 Data。回退后 `system` = `/dev/block/sde54`（3.5 GiB），`vendor` = `/dev/block/sde53`（1.5 GiB），`userdata` = `/dev/block/sda31`（503224184832 字节），`cust` 仍为 1 GiB。sda/sde 主备表共四份读回与扩容前逐字节一致；容量回退没有改写 Boot 或 VBMeta。
+- 64/128/256/512 GB 恢复包仅作边界参考。部分参考的 Data 终点不等于末尾可用 LBA，甚至 64 GB 包记录的盘长与名称不符。容量操作保留现场 GPT 的 Data 终点、盘长、原有 GUID 和无关条目，不写入参考包的整张表。四种容量的模拟回归覆盖不同终点和扩容/回退；目前只在 512 GB 机上做了实机回退。证据见 `target/raphael-probe/test78-gpt/`。
+- 原厂容量下，官方 MIUI V12.5.6.0.RFKCNXM 侧载并启动成功。系统报告 `ro.crypto.state=encrypted`、`ro.crypto.type=file`，并在内部存储写入验证文件。MIUI 启动后恢复了原厂 Recovery，故用 `fastboot boot` 临时启动 test82；`/data` 和 `/sdcard` 以 ext4 + `inlinecrypt` 挂载，MTP 建立会话，验证文件 SHA-256 与 MIUI 系统内一致。这只验证了文件访问，不证明该目录使用了文件加密策略。安装 MIUI 后重新读回 sda/sde 主备 GPT，四份仍与扩容前完全一致。证据见 `target/raphael-probe/test78-gpt/` 的 28–31 号记录。
+
+### 官方 MIUI 锁屏凭据回归
+
+- 设置锁屏凭据后，test82 未提示验证就挂载了 `/sdcard`。实机的 `/data/system_de/0` 有加密标记，但 `/data/data`、`/data/media/0` 和已有验证文件没有加密标记。已确认有锁屏凭据，但不能把此处的文件读写记为解密通过。
+- test83 区分无加密策略、密钥未加载、密钥已加载。512 GB 标准布局实机临时启动 test83 后，日志报告 `/data/data` 缺少文件加密策略，`/data` 和 `/sdcard` 未保留挂载，验证文件未暴露。没有清空 Data，也没有改写 Recovery 分区。
+- 随后正常启动官方 MIUI，并在手机输入锁屏凭据。`vold` 在准备机主存储时报告 `Failed to set encryption policy of /data/media/0 … Directory not empty`；Data 支持 ext4 `encrypt`，机主的 DE 目录策略已验证，失败发生在对非空的机主共享目录应用 CE 策略时。
+- test84 将标准布局下等待 ROM、以及 ROM 尚未初始化的旧版 ICE Data 的 `/sdcard` 安装中转区放在 `/data/.skyward-staging/0`，不再提前创建或写入 Android 的 `/data/media/0`。暂存区只用于安装包，不是加密用户存储。此变更不移动已存在的明文文件，也不改写已有加密策略。
+- 真正的凭据解密复测应使用由 MIUI 初始化、已确认有文件加密策略的机主目录及验证文件。每次冷启动 Recovery 后，先确认文件不能读取且提示输入锁屏密码；正确凭据由用户在设备上输入，随后验证文件哈希与系统内一致。此正向用例尚未验收。
+- test85 恢复已有明文目录的可读写挂载；有加密策略、但尚无密钥的目录仍走原有解锁流程。512 GB 标准布局实机用同一份 MIUI Data 验证 `/data`、`/sdcard` 读写挂载，现有验证文件 SHA-256 不变，临时文件写入、同步及读回通过。只刷写 Recovery，其读回 SHA-256 与镜像一致；未格式化 Data。此项只验收挂载及读写。
 
 复现只读真包测试（在 WSL）：
 

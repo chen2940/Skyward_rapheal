@@ -92,7 +92,10 @@ impl App {
                 let dock = self.frame.as_ref().and_then(|fr| fr.dock.as_ref()).map(|d| (d, self.h as f32 - d.canvas.h as f32));
                 let on_dock = dock.filter(|&(_, top)| y >= top);
                 let button = self.frame.as_ref().and_then(|fr| fr.button).map(|(_, a)| (a, widgets::button_rect(&t)));
-                let hit = if self.frame.as_ref().is_some_and(|fr| fr.back) && back.contains(x, y) {
+                let timer = self.can_open_clock().then(|| self.clock_badges(&t).find(|(_, rect)| rect.contains(x, y))).flatten();
+                let hit = if let Some((tab, rect)) = timer {
+                    Some((Action::Clock(ClockAction::Open(tab)), rect))
+                } else if self.frame.as_ref().is_some_and(|fr| fr.back) && back.contains(x, y) {
                     Some((Action::Back, back))
                 } else if let Some(button) = button.filter(|(_, r)| r.contains(x, y)) {
                     Some(button)

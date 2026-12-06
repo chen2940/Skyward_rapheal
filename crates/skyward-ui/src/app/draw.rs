@@ -5,6 +5,17 @@
 use super::*;
 
 impl App {
+    fn paint_clock_badges(&self, out: &mut Canvas, theme: &Theme, fonts: &Fonts) {
+        let metrics = &theme.m;
+        for (tab, rect) in self.clock_badges(theme) {
+            let cy = rect.y + rect.h / 2.0;
+            let text = duration_text(self.state.clock_tools.seconds(tab));
+            let prefix = if tab == ClockTab::Stopwatch { "+" } else { "−" };
+            out.fill_round_rect(rect.x, cy - metrics.dp(9.0), rect.w, metrics.dp(18.0), metrics.dp(9.0), theme.pal.card);
+            out.text_center_in(&fonts.heading, &format!("{prefix} {text}"), rect.x + rect.w / 2.0, cy, metrics.dp(11.0), theme.pal.accent, rect.w - metrics.dp(4.0));
+        }
+    }
+
     /// What the status bar shows, its clock reading `clock`: the battery,
     /// the network joined, the data partition's lock, the slot the system
     /// runs from, and the battery's temperature.
@@ -172,8 +183,14 @@ impl App {
                 let lang = self.state.lang;
                 let center = out.w as f32 * 0.5;
                 let height = out.h as f32;
-                out.clear(theme.pal.bg);
-                out.text_center(&f.display, "Skyward", center, height * 0.4, theme.m.dp(38.0), theme.pal.text);
+                if let Some((_, wallpaper)) = &self.state.wallpaper {
+                    out.clear(theme.pal.bg.with_alpha(0));
+                    crate::wallpaper::Backdrop::get(&mut self.wallpaper_backdrop, wallpaper, out, theme.pal.bg, theme.dark).paint(out);
+                } else {
+                    out.clear(theme.pal.bg);
+                }
+                out.text_center(&f.display, clock, center, height * 0.33, theme.m.dp(60.0), theme.pal.text);
+                widgets::status_marks(out, &theme, f, &self.bar(clock, info), theme.pal.status);
                 out.text_center(&f.body, lang.among("向上滑动解锁", "向上滑動解鎖", "Swipe up to unlock"), center,
                     height * 0.78, theme.m.dp(16.0), theme.pal.text);
             } else {
@@ -341,6 +358,7 @@ impl App {
         self.shown = Some(view);
 
         widgets::status_bar(out, &t, f, &self.bar(clock, info), t.pal.status);
+        self.paint_clock_badges(out, &t, f);
         if let Some((text, _)) = &self.toast {
             widgets::toast(out, &t, f, text);
         }
@@ -375,6 +393,9 @@ impl App {
             }
         };
         let frame = self.frame.as_ref().expect("a page is drawn from its frame");
+        let backdrop = self.state.wallpaper.as_ref().filter(|_| frame.hero.is_none()).map(|(_, wallpaper)| {
+            crate::wallpaper::Backdrop::get(&mut self.wallpaper_backdrop, wallpaper, out, frame.bg, t.dark)
+        });
         let (_, big, small) = self.titles.as_mut().expect("a page's titles are drawn with it");
         // The row a finger holds darkens as part of the page, under what is
         // laid over the page.
@@ -449,6 +470,9 @@ impl App {
                 self.spare.clear();
             }
             press_row(out);
+            if let Some(backdrop) = backdrop {
+                backdrop.paint(out);
+            }
             if let Some(fold) = &frame.fold {
                 let (_, words) = self.search_words.as_ref().expect("a folding search bar's words are made with its page");
                 fold.draw(out, t, words, offset);
@@ -487,10 +511,18 @@ impl App {
         }
         if let Some((p, top)) = strip {
             out.put(&p.canvas, top.round() as i32);
+            if let Some(backdrop) = backdrop {
+                let start = top.round().max(0.0) as u32;
+                let end = (top.round() + p.canvas.h as f32).clamp(0.0, out.h as f32) as u32;
+                backdrop.paint_rows(out, start..end);
+            }
             shine(out, Group::Strip);
         }
         if let Some(d) = &frame.dock {
             out.put(&d.canvas, (out.h - d.canvas.h) as i32);
+            if let Some(backdrop) = backdrop {
+                backdrop.paint_rows(out, out.h - d.canvas.h..out.h);
+            }
             shine(out, Group::Dock);
         }
         if frame.back {
@@ -593,6 +625,9 @@ impl App {
             let below = m.content_top + m.search_h;
             out.put_rows(&frame.canvas, below.floor() as i32, frame.canvas.h as i32, (below - morph.scroll + rise).floor() as i32);
         }
+        if let Some((_, wallpaper)) = &self.state.wallpaper {
+            crate::wallpaper::Backdrop::get(&mut self.wallpaper_backdrop, wallpaper, out, frame.bg, t.dark).paint(out);
+        }
         let title = morph.title.get_or_insert_with(|| Blurs::new(widgets::big_title(&t, f, pages::HOME_TITLE)));
         let level = (1.0 - q / MORPH_TITLE_GONE).clamp(0.0, 1.0);
         draw_faded(out, title, 0.0, rise - morph.scroll, t.pal.text, level, (1.0 - level) * m.dp(TITLE_BLUR_DP));
@@ -614,6 +649,7 @@ impl App {
         draw_faded(out, cross, 0.0, 0.0, t.pal.text, shown, blur);
         self.morph = Some(morph);
         widgets::status_bar(out, &t, f, &self.bar(clock, info), t.pal.status);
+        self.paint_clock_badges(out, &t, f);
         if let Some((text, _)) = &self.toast {
             widgets::toast(out, &t, f, text);
         }
@@ -671,6 +707,22 @@ impl App {
         self.say(why, now);
     }
 
+    pub fn wallpaper_list(&mut self, result: Result<Vec<String>, String>) {
+        self.state.wallpapers = result;
+        self.refresh();
+    }
+
+    pub fn wallpaper_applied(&mut self, result: Result<Option<(String, crate::wallpaper::Wallpaper)>, String>, now: u64) {
+        match result {
+            Ok(wallpaper) => {
+                self.state.wallpaper = wallpaper;
+                self.wallpaper_backdrop = None;
+                self.refresh();
+            }
+            Err(why) => self.say(&format!("{}: {why}", self.state.lang.among("壁纸应用失败", "桌布套用失敗", "Wallpaper could not be applied")), now),
+        }
+    }
+
     pub(super) fn say(&mut self, text: &str, now: u64) {
         self.toast = Some((text.to_string(), now + TOAST_MS));
         self.dirty = true;
@@ -706,6 +758,7 @@ mod tests {
             Screen::Tools,
             Screen::Clock,
             Screen::Calculator,
+            Screen::FilePlaces,
             Screen::Files,
             Screen::Terminal,
             Screen::Language,
@@ -851,6 +904,95 @@ mod tests {
         assert_eq!(lock(&mut app, Data::Erased), None, "nothing to open once wiped");
         let none = app.bar("12:00", &info());
         assert_eq!((none.slot, none.temp), (None, None), "a phone without slots or a fuel gauge");
+    }
+
+    #[test]
+    fn wallpaper_settings_only_import_when_storage_is_open_and_keep_the_previous_on_error() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = App::new(Screen::Settings, W, H, PPD);
+        assert!(app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::Open(Screen::Wallpaper)));
+        assert_eq!(app.act(Action::Open(Screen::Wallpaper), 0), vec![Effect::ReadWallpapers]);
+        app.wallpaper_list(Ok(vec!["photo.jpg".into()]));
+        assert!(app.act(Action::PickWallpaper(0), 0).is_empty());
+        app.data_waiting(None);
+        assert_eq!(app.frame(&fonts, &info).rows.as_ref().unwrap().count(), 1);
+        assert_eq!(app.act(Action::PickWallpaper(0), 1), vec![Effect::SetWallpaper(Some("photo.jpg".into()))]);
+        let pixels = crate::wallpaper::Wallpaper::decode(include_bytes!("../../../../assets/hero.jpg"), (24, 52)).unwrap();
+        app.wallpaper_applied(Ok(Some(("photo.jpg".into(), pixels))), 1);
+        app.wallpaper_applied(Err("bad image".into()), 2);
+        assert_eq!(app.state.wallpaper.as_ref().unwrap().0, "photo.jpg");
+        app.data_waiting(Some((0, Keys::Digits)));
+        assert_eq!(app.act(Action::ClearWallpaper, 3), vec![Effect::SetWallpaper(None)]);
+        app.wallpaper_applied(Ok(None), 3);
+        assert!(app.state.wallpaper.is_none());
+    }
+
+    #[test]
+    fn wallpaper_pages_and_search_transitions_composite_to_an_opaque_screen() {
+        let (fonts, info) = (fonts(), info());
+        let wallpaper = crate::wallpaper::Wallpaper::decode(include_bytes!("../../../../assets/hero.jpg"), (W, H)).unwrap();
+        for dark in [false, true] {
+            let mut app = App::new(Screen::Home, W, H, PPD);
+            app.state.dark = dark;
+            let mut canvas = Canvas::new(W, H);
+            app.compose(&mut canvas, &fonts, &info, "12:00", 0);
+            let original = canvas.data.clone();
+            app.wallpaper_applied(Ok(Some(("photo.jpg".into(), wallpaper.clone()))), 1);
+            for now in [100, 400] {
+                app.compose(&mut canvas, &fonts, &info, "12:00", now);
+                assert!(canvas.data.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
+                assert_ne!(canvas.data, original);
+            }
+            tap_at(&mut app, &fonts, &info, Action::Open(Screen::Search), 1000);
+            for now in [1067, 2500] {
+                app.compose(&mut canvas, &fonts, &info, "12:00", now);
+                assert!(canvas.data.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
+            }
+            tap_at(&mut app, &fonts, &info, Action::CloseSearch, 3000);
+            for now in [3067, 5000] {
+                app.compose(&mut canvas, &fonts, &info, "12:00", now);
+                assert!(canvas.data.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
+            }
+            app.wallpaper_applied(Ok(None), 6000);
+            app.compose(&mut canvas, &fonts, &info, "12:00", 6000);
+            assert_eq!(canvas.data, original);
+        }
+    }
+
+    #[test]
+    fn the_wake_lock_shows_a_live_clock_and_the_regular_status_marks() {
+        let (width, height, density) = (480, 1040, 1.25);
+        let fonts = fonts();
+        let mut info = DeviceInfo { battery: Some(battery_at(64, Charge::Charging)), ..info() };
+        let mut app = App::new(Screen::Home, width, height, density);
+        app.wake_locked = true;
+        let theme = app.theme();
+        let split = (width * 4) as usize;
+        let half = split / 2;
+        let bar_rows = widgets::bar_bottom(&theme).ceil() as usize;
+        let mut first = Canvas::new(width, height);
+        app.compose(&mut first, &fonts, &info, "12:00", 0);
+
+        let mut normal = Canvas::new(width, height);
+        normal.clear(theme.pal.bg);
+        widgets::status_bar(&mut normal, &theme, &fonts, &app.bar("12:00", &info), theme.pal.status);
+        for (locked, normal) in first.data.chunks_exact(split).zip(normal.data.chunks_exact(split)).take(bar_rows) {
+            assert_eq!(&locked[half..], &normal[half..]);
+            assert!(locked[..half].chunks_exact(4).all(|pixel| pixel == [theme.pal.bg.r, theme.pal.bg.g, theme.pal.bg.b, theme.pal.bg.a]));
+        }
+
+        let mut next = Canvas::new(width, height);
+        app.compose(&mut next, &fonts, &info, "12:01", 60_000);
+        let changed_rows: Vec<_> = first.data.chunks_exact(split).zip(next.data.chunks_exact(split)).enumerate()
+            .filter_map(|(row, (first, next))| (first != next).then_some(row)).collect();
+        assert!(!changed_rows.is_empty());
+        assert!(changed_rows.iter().all(|&row| row > bar_rows && row < (height as f32 * 0.4) as usize));
+
+        info.battery.as_mut().unwrap().level = 63;
+        app.state.data = Data::Open;
+        app.compose(&mut next, &fonts, &info, "12:00", 60_000);
+        assert_ne!(&first.data[..split * bar_rows], &next.data[..split * bar_rows]);
+        assert_eq!(&first.data[split * bar_rows..], &next.data[split * bar_rows..]);
     }
 
     #[test]

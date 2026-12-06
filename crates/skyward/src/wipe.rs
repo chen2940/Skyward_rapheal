@@ -156,13 +156,19 @@ fn failed(step: Step) -> impl FnOnce(anyhow::Error) -> Stop {
 pub struct Plan {
     data: Entry,
     cache: Option<Entry>,
-    metadata: Entry,
-    /// The filesystem each partition is made afresh as, where the system
-    /// asked for one.
+    metadata: Option<Entry>,
     reformat: Option<String>,
-    retrofit: bool,
+    layout: ResetLayout,
+    legacy_ice_ext4: bool,
     /// Recovery may prepare and reopen this filesystem without Android's keys.
     plain_raphael_data: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ResetLayout {
+    Generic,
+    RaphaelStandard,
+    RaphaelDynamic,
 }
 
 /// Raphael ROMs can list a mountable fallback filesystem ahead of the
@@ -180,34 +186,47 @@ fn plain_raphael_data(entry: &Entry, entries: &[Entry]) -> Result<bool> {
         && encryption::plain_data(entries)?)
 }
 
-/// Find what a factory reset erases: the data partition, the cache
-/// partition where the phone has one, and /metadata. An update the system
-/// has still to finish holds it back, as Android's own recovery is held back
-/// by one it cannot finish for the system. The data partition is erased
-/// only as one the system makes afresh as it starts, unless `reformat`
-/// names the filesystem to make here. A plain Raphael userdata filesystem
-/// can also be prepared by recovery as part of a default reset.
-pub fn factory_reset(reformat: Option<String>, retrofit: bool) -> Result<Plan, Stop> {
+fn raphael_reset_plan(
+    layout: ResetLayout, candidates: &[Entry], cache: Option<Entry>, metadata: Option<Entry>, reformat: Option<String>,
+) -> Result<Result<Plan, Refusal>> {
+    let data = raphael_reset_entry(candidates, reformat.as_deref())
+        .context("userdata filesystem is not listed in the Raphael fstab")?;
+    let legacy_ice_ext4 = layout == ResetLayout::RaphaelStandard && candidates.iter().all(|entry| {
+        entry.filesystem == "ext4" && entry.extra("reservedsize") == Some("128M")
+            && encryption::legacy_qti_ice(std::slice::from_ref(entry))
+            && !entry.extras.iter().any(|flag| matches!(flag.split('=').next(),
+                Some("keydirectory" | "metadata_encryption" | "forceencrypt" | "forcefdeorfbe" | "encryptable")))
+    });
+    ensure!(metadata.is_some() || legacy_ice_ext4, "missing physical metadata in the Raphael fstab");
+    if !legacy_ice_ext4 && !made_afresh(&data) && reformat.is_none() {
+        return Ok(Err(Refusal::NotRebuilt));
+    }
+    let plain_raphael_data = plain_raphael_data(&data, candidates)?;
+    Ok(Ok(Plan { data, cache, metadata, reformat, layout, legacy_ice_ext4, plain_raphael_data }))
+}
+
+/// Plan a factory reset without changing the partitions. Recovery recreates
+/// MIUI's legacy ext4 itself; MIUI sets up the new encryption keys on boot.
+/// MIUI does not use the physical metadata partition for these keys.
+pub fn factory_reset(reformat: Option<String>, layout: ResetLayout) -> Result<Plan, Stop> {
     let plan = (|| -> Result<Result<Plan, Refusal>> {
         if let Some(hold) = update_hold()? {
             return Ok(Err(Refusal::Update(hold)));
         }
-        let (data, cache, metadata, plain_raphael_data) = if retrofit {
+        if layout != ResetLayout::Generic {
             let candidates = crate::retrofit::physical_entries("data")?;
-            let data = raphael_reset_entry(&candidates, reformat.as_deref())
-                .context("userdata filesystem is not listed in the Raphael fstab")?;
             let cache = crate::retrofit::physical_entries("cache")?.into_iter().next();
-            let metadata = crate::retrofit::physical_entries("metadata")?.into_iter().next()
-                .context("missing physical metadata in the Raphael fstab")?;
-            let plain = plain_raphael_data(&data, &candidates)?;
-            (data, cache, metadata, plain)
-        } else {
-            (first(DATA)?, cache()?, first(METADATA)?, false)
-        };
+            let metadata = match layout {
+                ResetLayout::RaphaelStandard => crate::retrofit::physical_entries_without_fallback("metadata")?,
+                _ => crate::retrofit::physical_entries("metadata")?,
+            }.into_iter().next();
+            return raphael_reset_plan(layout, &candidates, cache, metadata, reformat);
+        }
+        let (data, cache, metadata) = (first(DATA)?, cache()?, Some(first(METADATA)?));
         if !made_afresh(&data) && reformat.is_none() {
             return Ok(Err(Refusal::NotRebuilt));
         }
-        Ok(Ok(Plan { data, cache, metadata, reformat, retrofit, plain_raphael_data }))
+        Ok(Ok(Plan { data, cache, metadata, reformat, layout, legacy_ice_ext4: false, plain_raphael_data: false }))
     })();
     match plan {
         Ok(Ok(plan)) => Ok(plan),
@@ -221,34 +240,41 @@ pub fn factory_reset(reformat: Option<String>, retrofit: bool) -> Result<Plan, S
 /// /metadata that does not mount keeps track of no update to lose, and
 /// erasing makes it afresh.
 fn update_hold() -> Result<Option<Hold>> {
-    let Some(current) = skyward_vab::current_slot()? else { return Ok(None) };
-    let at = Path::new(METADATA);
-    if !mount::is_mount_point(at)? {
-        let device = fstab::device(&first(METADATA)?)?;
-        if let Err(e) = mount::mount_ro(Path::new(&device), at) {
-            skyward_sys::kmsg(&format!("{METADATA} does not mount, so it keeps no update: {e:#}"))?;
-            return Ok(None);
+    #[cfg(not(feature = "ab"))]
+    return Ok(None);
+    #[cfg(feature = "ab")]
+    {
+        let Some(current) = skyward_vab::current_slot()? else { return Ok(None) };
+        let at = Path::new(METADATA);
+        if !mount::is_mount_point(at)? {
+            let device = fstab::device(&first(METADATA)?)?;
+            if let Err(e) = mount::mount_ro(Path::new(&device), at) {
+                skyward_sys::kmsg(&format!("{METADATA} does not mount, so it keeps no update: {e:#}"))?;
+                return Ok(None);
+            }
         }
+        Ok(skyward_vab::update()?.and_then(|u| u.holds_wipe(current)))
     }
-    Ok(skyward_vab::update()?.and_then(|u| u.holds_wipe(current)))
 }
 
 impl Plan {
     /// The parts, in the order they are erased.
     pub fn steps(&self) -> Vec<Step> {
         let cache = self.cache.as_ref().map(|_| Step::Cache);
-        std::iter::once(Step::Data).chain(cache).chain(std::iter::once(Step::Metadata)).collect()
+        std::iter::once(Step::Data).chain(cache).chain(self.metadata.as_ref().map(|_| Step::Metadata)).collect()
+    }
+
+    fn auxiliary_filesystem<'a>(&'a self, entry: &'a Entry) -> &'a str {
+        match self.layout {
+            ResetLayout::Generic => self.reformat.as_deref().unwrap_or(&entry.filesystem),
+            _ => &entry.filesystem,
+        }
     }
 
     /// Erase each part, telling `tell` of each as it begins. The programs
     /// holding the data partition end and the partition is closed; then it
-    /// is discarded whole, and the system makes it afresh the next time it
-    /// starts, under a new key where it encrypts it. Asked for another
-    /// filesystem, every part is made afresh as it here instead, as
-    /// Android's own recovery makes them: the data partition on the
-    /// partition itself, which a system that encrypts it whole encrypts
-    /// again as it next starts. On a plain Raphael layout, a default reset
-    /// formats userdata after discard so it can be mounted in recovery.
+    /// is discarded whole for a default reset. Either Recovery or Android
+    /// prepares the new filesystem; Android sets up its own encryption keys.
     /// Unless `keep_memtag_mode`, the memory tagging asked of the bootloader
     /// is forgotten too.
     pub fn carry_out(self, keep_memtag_mode: bool, tell: &mut dyn FnMut(Event)) -> Result<(), Stop> {
@@ -257,31 +283,35 @@ impl Plan {
         // partition and /metadata: the installed system's goes back into
         // the boot partitions first, while /metadata still tells where it
         // is kept. One that does not mount keeps track of none.
-        if !self.retrofit && mount::is_mount_point(Path::new(METADATA)).map_err(failed(Step::Data))? {
+        #[cfg(feature = "ab")]
+        if self.layout == ResetLayout::Generic && mount::is_mount_point(Path::new(METADATA)).map_err(failed(Step::Data))? {
             skyward_systems::install::ensure_installed().map_err(failed(Step::Data))?;
         }
         release_data().map_err(failed(Step::Data))?;
         let device = fstab::device(&self.data).map_err(failed(Step::Data))?;
         let device = Path::new(&device);
-        if self.reformat.is_none() {
+        let legacy_format = self.legacy_ice_ext4.then(|| erase::RaphaelIceExt4::prepare(device))
+            .transpose().map_err(failed(Step::Data))?;
+        if self.reformat.is_none() || self.legacy_ice_ext4 {
             erase::discard(device).map_err(failed(Step::Data))?;
             tell(Event::DataReset { reopenable: false });
         }
-        if self.reformat.is_some() || self.plain_raphael_data {
+        if let Some(format) = legacy_format {
+            format.make().map_err(failed(Step::Data))?;
+        } else if self.reformat.is_some() || self.plain_raphael_data {
             let filesystem = self.reformat.as_deref().unwrap_or(&self.data.filesystem);
             let casefold = casefolds(&self.data, self.plain_raphael_data, skyward_sys::bool_prop(CASEFOLD, false));
             erase::make(device, filesystem, &self.data.extras, casefold).map_err(failed(Step::Data))?;
             tell(Event::DataReset { reopenable: self.plain_raphael_data });
         }
-        let made_as = |entry: &Entry| {
-            if self.retrofit { entry.filesystem.clone() } else { self.reformat.clone().unwrap_or_else(|| entry.filesystem.clone()) }
-        };
         if let Some(cache) = &self.cache {
             tell(Event::At(Step::Cache));
-            remake_cache(cache, &made_as(cache)).map_err(failed(Step::Cache))?;
+            remake_cache(cache, self.auxiliary_filesystem(cache)).map_err(failed(Step::Cache))?;
         }
-        tell(Event::At(Step::Metadata));
-        remake(&self.metadata, &made_as(&self.metadata)).map_err(failed(Step::Metadata))?;
+        if let Some(metadata) = &self.metadata {
+            tell(Event::At(Step::Metadata));
+            remake(metadata, self.auxiliary_filesystem(metadata)).map_err(failed(Step::Metadata))?;
+        }
         if !keep_memtag_mode {
             bcb::forget_memtag_mode(&bcb::misc()).map_err(failed(Step::Metadata))?;
         }
@@ -998,6 +1028,45 @@ mod tests {
         encrypted[1].extras.pop();
         encrypted[1].extras.push("metadata_encryption=aes-256-xts".into());
         assert!(!plain_raphael_data(&default, &encrypted).unwrap());
+    }
+
+    const MIUI_DATA: &str = "/dev/block/bootdevice/by-name/userdata /data ext4 noatime,inlinecrypt latemount,wait,check,fileencryption=ice,wrappedkey,quota,reservedsize=128M";
+
+    #[test]
+    fn miui_factory_reset_rebuilds_ext4_without_touching_undeclared_metadata() {
+        let entries = fstab::entries(MIUI_DATA);
+        let cache = fstab::entries("/dev/block/by-name/cache /cache ext4 noatime wait").pop();
+        assert!(!made_afresh(&entries[0]));
+        let plan = raphael_reset_plan(ResetLayout::RaphaelStandard, &entries, cache, None, None).unwrap().unwrap();
+        assert_eq!(plan.steps(), [Step::Data, Step::Cache]);
+        assert!(plan.legacy_ice_ext4);
+        assert!(!plan.plain_raphael_data);
+        assert!(raphael_reset_plan(ResetLayout::RaphaelDynamic, &entries, None, None, None).is_err());
+        let mut whole = entries;
+        whole[0].extras.push("keydirectory=/metadata/vold/metadata_encryption".into());
+        assert!(raphael_reset_plan(ResetLayout::RaphaelStandard, &whole, None, None, None).is_err());
+    }
+
+    #[test]
+    fn raphael_reset_keeps_each_auxiliary_partitions_filesystem() {
+        let candidates = fstab::entries("/dev/block/by-name/userdata /data f2fs rw wait,formattable,keydirectory=/metadata/vold/metadata_encryption");
+        let cache = fstab::entries("/dev/block/by-name/cache /cache ext4 rw wait").pop();
+        let metadata = fstab::entries("/dev/block/by-name/metadata /metadata ext4 rw wait").pop();
+        for layout in [ResetLayout::RaphaelDynamic, ResetLayout::RaphaelStandard] {
+            let plan = raphael_reset_plan(layout, &candidates, cache.clone(), metadata.clone(), Some("f2fs".into())).unwrap().unwrap();
+            assert_eq!(plan.steps(), [Step::Data, Step::Cache, Step::Metadata]);
+            assert_eq!(plan.auxiliary_filesystem(plan.cache.as_ref().unwrap()), "ext4");
+            assert_eq!(plan.auxiliary_filesystem(plan.metadata.as_ref().unwrap()), "ext4");
+        }
+    }
+
+    #[test]
+    #[ignore = "read-only factory reset preflight on standard Raphael MIUI"]
+    fn live_standard_miui_factory_reset_preflight() {
+        let plan = factory_reset(None, ResetLayout::RaphaelStandard).unwrap();
+        assert_eq!(plan.steps(), [Step::Data, Step::Cache]);
+        assert!(plan.legacy_ice_ext4 && !plan.plain_raphael_data);
+        erase::RaphaelIceExt4::prepare(Path::new(&fstab::device(&plan.data).unwrap())).unwrap();
     }
 
     fn quiet(_: Event) {}

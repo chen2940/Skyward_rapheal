@@ -103,10 +103,11 @@ impl App {
                 self.state.asking_delete = false;
             }
             Screen::Files => {
-                if let Some(up) = self.state.files.up() {
+                if self.state.files.path != self.state.file_location.root() && let Some(up) = self.state.files.up() {
                     return vec![Effect::ReadDir(up)];
                 }
-                // Leaving the file manager puts a picked entry down.
+            }
+            Screen::FilePlaces => {
                 self.state.clip = None;
             }
             Screen::Choose(place) => {
@@ -133,6 +134,10 @@ impl App {
             // Turning the choice down leaves the entry picked, for another
             // folder.
             Screen::Clash => self.state.clash = None,
+            Screen::BackupPassword | Screen::RestorePassword => {
+                self.state.backup_password = BackupPassword::default();
+                self.state.backup_password_first = None;
+            }
             Screen::WlanPassword => {
                 self.state.joining = None;
                 self.state.password.clear();
@@ -179,6 +184,7 @@ impl App {
             }
             Screen::RestoreBackup => {
                 self.state.restore = None;
+                self.state.restore_images.clear();
                 self.state.asking_delete = false;
             }
             // The page stays while Skyward is updated: once downloaded, the
@@ -272,7 +278,7 @@ impl App {
         // changed what it holds.
         match self.screen() {
             Screen::Restore => fx.push(self.find_backups()),
-            Screen::Mount if left == Screen::Decrypt => fx.push(Effect::ReadMounts),
+            Screen::Wallpaper if left == Screen::Decrypt => fx.push(Effect::ReadWallpapers),
             Screen::Filesystem | Screen::Filesystems if left == Screen::PartWork => fx.push(Effect::ReadFilesystems),
             _ => {}
         }
@@ -289,17 +295,20 @@ impl App {
     /// how it learns which control a user's screen lock is answered with.
     pub(super) fn arrive_at(&mut self, s: Screen) -> Vec<Effect> {
         match s {
+            Screen::Wallpaper => vec![Effect::ReadWallpapers],
             Screen::Mount => vec![Effect::ReadMounts],
             Screen::Filesystems => vec![Effect::ReadFilesystems],
+            #[cfg(feature = "ab")]
             Screen::Slot | Screen::Reboot => vec![Effect::ReadSlots],
             Screen::PartitionLayout => {
                 self.state.layout_target = None;
+                self.state.layout_resize = [false; 2];
                 self.state.confirm = 0.0;
                 Vec::new()
             }
             Screen::Systems => vec![Effect::ReadSystems],
             Screen::Restore => vec![self.find_backups()],
-            Screen::Files => vec![Effect::ReadDir(self.state.files.path.clone())],
+            Screen::Files if self.state.file_location.available(&self.state) => vec![Effect::ReadDir(self.state.files.path.clone())],
             Screen::Choose(place) if self.state.place_open(place) => vec![Effect::ReadPlace(place, self.state.folder(s).path.clone())],
             Screen::Search => {
                 self.state.search.clear();
@@ -461,7 +470,7 @@ mod tests {
             (Screen::Home, Screen::Backup),
             (Screen::Home, Screen::Restore),
             (Screen::Home, Screen::Advanced),
-            (Screen::Advanced, Screen::Files),
+            (Screen::Tools, Screen::FilePlaces),
             (Screen::Advanced, Screen::Terminal),
             (Screen::Advanced, Screen::Logs),
             (Screen::Settings, Screen::Language),
@@ -476,8 +485,27 @@ mod tests {
             tap(&mut app, &f, &i, Action::Open(to));
             assert_eq!(app.screen(), to, "from {from:?}");
         }
-        let mut app = App::new(Screen::Reboot, W, H, PPD);
-        tap(&mut app, &f, &i, Action::Open(Screen::Slot));
-        assert_eq!(app.screen(), Screen::Slot);
+        #[cfg(feature = "ab")]
+        {
+            let mut app = App::new(Screen::Reboot, W, H, PPD);
+            tap(&mut app, &f, &i, Action::Open(Screen::Slot));
+            assert_eq!(app.screen(), Screen::Slot);
+        }
+    }
+
+    #[cfg(not(feature = "ab"))]
+    #[test]
+    fn raphael_omits_upstream_entries_but_keeps_partition_layout() {
+        let (fonts, info) = (fonts(), DeviceInfo { slot: Some(Slot::B), ..info() });
+        let mut app = App::new(Screen::Advanced, W, H, PPD);
+        app.state.dual_boot = true;
+        app.state.raphael_layout = Some(false);
+        for screen in [Screen::Slot, Screen::Systems, Screen::Relabel, Screen::Update] {
+            assert!(!app.state.offers(screen));
+            assert!(!app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::Open(screen)));
+        }
+        assert!(app.state.offers(Screen::PartitionLayout));
+        let mut reboot = App::new(Screen::Reboot, W, H, PPD);
+        assert!(!reboot.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::Open(Screen::Slot)));
     }
 }

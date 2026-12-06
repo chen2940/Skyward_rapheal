@@ -2,10 +2,14 @@
 //! recovery: the libraries their partitions were built against, and a
 //! service directory that knows the phone describes them.
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result};
+#[cfg(feature = "ab")]
+use anyhow::ensure;
+#[cfg(feature = "ab")]
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(feature = "ab")]
 use std::time::{Duration, Instant};
 
 /// Where a phone keeps the bundles of shared libraries its own partitions
@@ -28,51 +32,68 @@ const VENDOR_INTERFACE: &str = "ro.vndk.version";
 /// Where a recovery looks for the descriptions of the services the running
 /// system carries, and the one the recovery writes there of the phone's
 /// own.
+#[cfg(feature = "ab")]
 const RECOVERY_DESCRIPTIONS: &str = "/system/etc/vintf/manifest";
+#[cfg(feature = "ab")]
 const PHONE_DESCRIPTION: &str = "phone.xml";
 
 /// The name init knows the service directory by, and the program it runs.
+#[cfg(feature = "ab")]
 const DIRECTORY_SERVICE: &str = "servicemanager";
+#[cfg(feature = "ab")]
 const DIRECTORY_PROGRAM: &str = "/system/bin/servicemanager";
 
 /// Where init says which process each of its services runs as, one
 /// property per service, the service's name following this.
+#[cfg(feature = "ab")]
 const SERVICE_PIDS: &str = "init.svc_debug_pid.";
 
 /// How long a service init starts again may take to register again.
+#[cfg(feature = "ab")]
 const REGISTER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How long init may take to see a service it stopped gone.
+#[cfg(feature = "ab")]
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The loader a program built to run before anything is mounted asks for,
 /// and where the installed system keeps the one it was built for: in the
 /// bundle that carries the rest of its own runtime.
+#[cfg(feature = "ab")]
 const EARLY_LOADER: &str = "/system/bin/bootstrap/linker64";
+#[cfg(feature = "ab")]
 const RUNTIME_BUNDLE: &str = "com.android.runtime";
+#[cfg(feature = "ab")]
 const BUNDLE_LOADER: &str = "bin/linker64";
 
 /// Which programs may register which hardware services, and where the
 /// directory for those services looks for that.
+#[cfg(feature = "ab")]
 const SERVICE_LABELS: &str = "/mnt/system/system/etc/selinux/plat_hwservice_contexts";
+#[cfg(feature = "ab")]
 const RECOVERY_LABELS: &str = "/system/etc/selinux";
 
 /// The driver the phone's hardware services talk over, as they expect to
 /// find it and as a recovery has it.
+#[cfg(feature = "ab")]
 const HARDWARE_DRIVER: &str = "/dev/hwbinder";
+#[cfg(feature = "ab")]
 const HARDWARE_DRIVER_NODE: &str = "/dev/binderfs/hwbinder";
 
 /// The directory for those services is itself one of them, and it turns
 /// itself off when the running system does not describe it.
+#[cfg(feature = "ab")]
 const HARDWARE_DIRECTORY: &str = "android.hidl.manager@1.2::IServiceManager/default";
 
 /// What says the directory is off. It is read by the services, and in a
 /// recovery there is nothing else to set it.
+#[cfg(feature = "ab")]
 const DIRECTORY_OFF: &str = "hwservicemanager.disabled";
 
 /// Where a recovery is given the descriptions of the services the running
 /// system carries. A recovery has no framework of its own, so this is read
 /// as the framework's description of what it offers.
+#[cfg(feature = "ab")]
 const RECOVERY_MANIFEST: &str = "/system/etc/vintf/manifest.xml";
 
 /// What the directory for the phone's hardware services of the older kind
@@ -84,6 +105,7 @@ const RECOVERY_MANIFEST: &str = "/system/etc/vintf/manifest.xml";
 /// filesystem, does not have.
 ///
 /// `wanted` names the hardware services that will be asked for.
+#[cfg(feature = "ab")]
 pub fn prepare_hardware_directory(wanted: &[String]) -> Result<()> {
     // A loader and the lowest libraries are built together and agree
     // between them on how a program's own storage is laid out, so the
@@ -139,6 +161,7 @@ pub fn prepare_hardware_directory(wanted: &[String]) -> Result<()> {
 /// asked for, and of the directory they are asked of. Each is named as the
 /// package it is in and the rest of its name, which is how a description
 /// holds the two.
+#[cfg(feature = "ab")]
 fn describe_hardware(wanted: &[String]) -> Result<String> {
     let mut out = String::from("<manifest version=\"1.0\" type=\"framework\">\n");
     for name in std::iter::once(HARDWARE_DIRECTORY).chain(wanted.iter().map(String::as_str)) {
@@ -202,6 +225,7 @@ fn image(file: &Path) -> Result<(u64, u64)> {
 /// description of one program or in the one a whole partition shares, and
 /// the directory reads the whole of its description directory at once, so
 /// that one file it cannot make sense of leaves it describing nothing.
+#[cfg(feature = "ab")]
 pub fn publish_descriptions(wanted: &[String]) -> Result<()> {
     let into = Path::new(RECOVERY_DESCRIPTIONS);
     fs::create_dir_all(into).with_context(|| format!("make {}", into.display()))?;
@@ -258,6 +282,7 @@ pub fn publish_descriptions(wanted: &[String]) -> Result<()> {
 
 /// What has registered with the service directory, each with the init
 /// service whose process serves it; the directory's own entry is left out.
+#[cfg(feature = "ab")]
 fn registered() -> Result<Vec<(String, String)>> {
     let Some(directory) = crate::services::running(DIRECTORY_PROGRAM) else { return Ok(Vec::new()) };
     let binder = skyward_binder::driver::Binder::open()?;
@@ -282,6 +307,7 @@ fn registered() -> Result<Vec<(String, String)>> {
 /// until each name is registered once more. A restart through init waits
 /// out the pause it keeps between two starts of a service, seconds after
 /// the service last started; stopping it and starting it does not.
+#[cfg(feature = "ab")]
 fn register_again(registered: &[(String, String)]) -> Result<()> {
     let services: BTreeSet<&str> = registered.iter().map(|(_, service)| service.as_str()).collect();
     for service in &services {
@@ -308,12 +334,14 @@ fn register_again(registered: &[(String, String)]) -> Result<()> {
 /// into the place both readers take as the framework's, and the newer of
 /// the two readers drops the whole set over one description that says it
 /// is the phone's.
+#[cfg(feature = "ab")]
 fn as_framework(text: &str) -> String {
     text.replace("type=\"device\"", "type=\"framework\"").replace("type='device'", "type='framework'")
 }
 
 /// Say the same of the descriptions already there, which a recovery ships
 /// with, and give how many had to be rewritten.
+#[cfg(feature = "ab")]
 fn say_framework(dir: &Path) -> Result<usize> {
     let mut rewritten = 0;
     for entry in fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))? {
@@ -334,6 +362,7 @@ fn say_framework(dir: &Path) -> Result<usize> {
 /// Wait until the service directory is a new process and takes calls
 /// again. init is only asked to restart it, so for a moment the one that
 /// has not read the new descriptions is still the one answering.
+#[cfg(feature = "ab")]
 fn answering_again(was: Option<u32>) -> Result<()> {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {

@@ -74,7 +74,7 @@ pub fn check_raphael(image: &[u8], profile: Profile) -> Result<()> {
 pub fn write_raphael(dir: &Path, image: &[u8], progress: &mut dyn FnMut(u64, u64)) -> Result<()> {
     use skyward_block::{devnum, mount, size_bytes};
     ensure!(image.len() as u64 == RAPHAEL_RECOVERY_SIZE, "Raphael requires a full 64 MiB recovery image");
-    ensure!(skyward_vab::current_slot()?.is_none(), "Raphael requires an unslotted device");
+    ensure!(skyward_block::slot_suffix()?.is_none(), "Raphael requires an unslotted device");
     for name in ["recovery_a", "recovery_b", "boot_a", "boot_b", "super"] {
         ensure!(!dir.join(name).try_exists()?, "{name} indicates a different layout");
     }

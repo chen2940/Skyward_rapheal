@@ -4,13 +4,17 @@
 //! recovery partitions: on a thread of their own that tells the screen how
 //! far they have come.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
+#[cfg(feature = "ab")]
+use anyhow::Context;
 use skyward_install::upgrade::{self, Profile};
 use skyward_net::download::{self, Damaged, Failure, NoRoom, Progress, Refused, Sum};
 use skyward_net::github::{self, Build, Newest, RaphaelToken};
 use skyward_net::http::{self, Servers};
 use skyward_net::reach::{self, Reach};
-use skyward_net::release::{self, Installed, Release, Unanswered};
+#[cfg(feature = "ab")]
+use skyward_net::release::{self, Installed, Release};
+use skyward_net::release::Unanswered;
 use skyward_vab::Slot;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -36,9 +40,11 @@ pub enum Task {
     /// Ask `server` for the newest system for `installed`. Where that
     /// fails, `probe`, the page that tells whether the network joined
     /// reaches the internet, says whether the network is why.
+    #[cfg(feature = "ab")]
     Check { server: String, probe: String, installed: Installed },
     /// Download `release`'s full package to `path`; `server` is asked again
     /// for where it is when the addresses it gave have run out.
+    #[cfg(feature = "ab")]
     Download { server: String, installed: Installed, release: Release, path: PathBuf },
     /// Ask GitHub for Skyward's newest release and its zip for the phone
     /// `codename` names; where that fails, `probe` says whether the network
@@ -52,6 +58,7 @@ pub enum Task {
 }
 
 pub enum Event {
+    #[cfg(feature = "ab")]
     Checked(Result<Option<Release>, Unanswered>),
     /// What GitHub answered of Skyward's newest release.
     SkywardChecked(Result<Newest, Unanswered>),
@@ -100,6 +107,7 @@ impl Worker {
                 // The package's exact length is asked of where it is
                 // downloaded from: the server gives it rounded, in units
                 // of 1024. Without it the rounded one shows.
+                #[cfg(feature = "ab")]
                 Task::Check { server, probe, installed } => {
                     let a = http::agent(servers.clone());
                     *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
@@ -117,6 +125,7 @@ impl Worker {
                 // A signed address runs out a day after the server gave
                 // it: once one is turned down, the server is asked again
                 // for where the package is.
+                #[cfg(feature = "ab")]
                 Task::Download { server, installed, release, path } => {
                     let mut asked_again = false;
                     let mut refused = |a: &ureq::Agent| {
@@ -255,6 +264,7 @@ enum Again {
     From(Vec<String>),
     /// Try again, as after any other failure.
     Retry,
+    #[cfg(feature = "ab")]
     End(End),
 }
 
@@ -334,6 +344,7 @@ fn fetch(
                     url = 0;
                     continue;
                 }
+                #[cfg(feature = "ab")]
                 Again::End(end) => return end,
                 Again::Retry => {}
             }
@@ -365,9 +376,14 @@ fn write(path: &Path, codename: &str, profile: Profile, tell: &dyn Fn(Event)) ->
             upgrade::check_raphael(&image, profile)?;
             return Ok((image, Vec::new()));
         }
-        upgrade::check(&image, codename)?;
-        let next = skyward_vab::boot::next_slot().context("ask which slot starts next")?;
-        Ok((image, upgrade::slots(dir, next)?))
+        #[cfg(feature = "ab")]
+        {
+            upgrade::check(&image, codename)?;
+            let next = skyward_vab::boot::next_slot().context("ask which slot starts next")?;
+            Ok((image, upgrade::slots(dir, next)?))
+        }
+        #[cfg(not(feature = "ab"))]
+        anyhow::bail!("this build cannot update {codename} with an A/B recovery image");
     };
     let (image, slots) = match ready() {
         Ok(ready) => ready,
@@ -383,7 +399,10 @@ fn write(path: &Path, codename: &str, profile: Profile, tell: &dyn Fn(Event)) ->
     let written = if profile.release_device().is_some() {
         upgrade::write_raphael(dir, &image, &mut progress)
     } else {
-        upgrade::write(dir, &image, &slots, &mut progress)
+        #[cfg(feature = "ab")]
+        { upgrade::write(dir, &image, &slots, &mut progress) }
+        #[cfg(not(feature = "ab"))]
+        Err(anyhow::anyhow!("this build cannot write an A/B recovery image"))
     };
     let _ = skyward_sys::kmsg(&format!("Skyward's build written (profile={profile:?}, slots={slots:?}): {written:?}"));
     match written {

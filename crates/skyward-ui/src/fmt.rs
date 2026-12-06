@@ -286,6 +286,8 @@ pub fn backup_refusal(l: Lang, r: &BackupRefusal, restore: bool) -> String {
     use texts::backup::refused;
     match r {
         BackupRefusal::Room { needed, free } => refused::room(l, gb(*needed), gb(*free)),
+        BackupRefusal::UnlockBackup => l.among("备份密码错误，或加密清单已损坏。", "備份密碼錯誤，或加密清單已損壞。",
+            "Wrong backup password or damaged encrypted metadata.").into(),
         BackupRefusal::Update(state) => l
             .pick(match (state, restore) {
                 (SnapshotState::Snapshotted | SnapshotState::Merging, false) => refused::BACKUP_UNTIL_MERGED,
@@ -784,6 +786,10 @@ pub fn image_kind(l: Lang, kind: ImageKind) -> (&'static str, String) {
         ImageKind::VendorBoot => (image::VENDOR_BOOT, holds::VENDOR_RAMDISK),
         ImageKind::Dtbo => (image::DTBO, holds::OVERLAYS),
         ImageKind::Vbmeta => (image::VBMETA, holds::VERIFIED_BOOT_DATA),
+        ImageKind::Logo => return (
+            l.among("开机画面", "開機畫面", "Boot logo"),
+            l.among("小米开机画面镜像", "小米開機畫面映像", "Xiaomi boot logo image").into(),
+        ),
         ImageKind::Super => (image::WHOLE_SUPER, holds::LOGICAL_PARTITIONS),
         ImageKind::Filesystem(filesystem) => return (l.pick(image::PARTITION), holds::filesystem(l, filesystem.name())),
         ImageKind::Other => (image::PARTITION, holds::UNIDENTIFIED),
@@ -796,7 +802,7 @@ pub fn partition_role(l: Lang, partition: &FlashTarget) -> &'static str {
     use texts::image::role;
     l.pick(match (partition.place, partition.name.as_str()) {
         (FlashPlace::Logical, _) => role::LOGICAL,
-        (FlashPlace::Single, "system" | "vendor" | "product" | "odm" | "system_ext") => role::RETROFIT_LOGICAL,
+        (FlashPlace::RetrofitLogical, _) => role::RETROFIT_LOGICAL,
         (FlashPlace::Single, "super") => role::WHOLE_SUPER,
         (FlashPlace::Slotted | FlashPlace::Single, "boot") => role::BOOT,
         (FlashPlace::Slotted, "init_boot") => role::INIT_BOOT,
