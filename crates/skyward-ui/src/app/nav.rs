@@ -88,7 +88,24 @@ impl App {
             self.start_morph(false, now);
         }
         let left = self.screen();
+        if left == Screen::Aera && self.state.aera_browser.as_ref().is_some_and(|browser| browser.manager) {
+            return self.aera_browser_action(super::BrowserAction::Manager);
+        }
+        if left == Screen::Aera && let Some(browser) = self.state.aera_browser.as_mut().filter(|browser| browser.keyboard) {
+            browser.draft = None;
+            browser.keyboard = false;
+            self.refresh();
+            return fx;
+        }
         match left {
+            Screen::Aera => {
+                self.state.aera = None;
+                self.state.aera_review = false;
+                self.state.aera_browser_review = false;
+                self.state.aera_browser = None;
+                fx.push(Effect::CloseAera);
+            }
+            Screen::AeraCatalog => self.state.aera_catalog = None,
             Screen::Mount => self.state.mount_failure = None,
             // A slot picked and not switched to is put down.
             Screen::Slot => self.state.next_slot = None,
@@ -251,7 +268,7 @@ impl App {
                 | Install::Choosing(_)
                 | Install::SystemChoosing(_)
                 | Install::Confirming { .. }
-                | Install::ConfirmingScript => {
+                | Install::ConfirmingScript { .. } => {
                     self.state.install = Install::Ending;
                     fx.push(Effect::Cancel);
                 }
@@ -269,6 +286,10 @@ impl App {
             self.leave(true);
         }
         self.stack.pop();
+        if left == Screen::Media {
+            self.state.media = None;
+            self.state.audio = None;
+        }
         self.state.confirm = 0.0;
         self.settle_page();
         self.refresh();

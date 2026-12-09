@@ -23,7 +23,38 @@ impl App {
             }
             Action::OpenData => return self.open_data(),
             Action::Clock(action) => return self.clock_action(action, now),
+            Action::OpenAeraCatalog if self.screen() == Screen::Tools => {
+                self.state.aera_catalog = None;
+                self.open(Screen::AeraCatalog);
+                if self.state.data.storage_open() { return vec![Effect::ScanAera]; }
+            }
+            Action::ScanAera if self.screen() == Screen::AeraCatalog && self.state.data.storage_open() => return vec![Effect::ScanAera],
+            Action::SelectAera(index) if self.screen() == Screen::AeraCatalog && self.state.data.storage_open()
+                && self.state.aera_catalog.as_ref().and_then(|result| result.as_ref().ok())
+                    .is_some_and(|catalog| index < catalog.plugins.len()) => return vec![Effect::SelectAera(index)],
+            Action::StartAera if self.screen() == Screen::Aera && self.state.aera_review && self.state.data.storage_open() => return vec![Effect::StartAera],
+            Action::AeraButton(id) if self.screen() == Screen::Aera && !self.state.aera_review => return vec![Effect::AeraButton(id)],
+            Action::Browser(BrowserAction::Close) if self.screen() == Screen::Aera => {
+                if let Some(browser) = self.state.aera_browser.as_mut() {
+                    browser.keyboard = false;
+                    browser.manager = false;
+                    return self.back(now);
+                }
+            }
+            Action::Browser(action) => return self.aera_browser_action(action),
+            Action::OpenAeraCatalog | Action::ScanAera | Action::SelectAera(_) | Action::StartAera | Action::AeraButton(_) => (),
             Action::BrowseFiles(location) => return self.browse_files(location),
+            Action::AudioToggle => return self.audio_toggle(),
+            Action::AudioSkip(next) => return self.audio_skip(next),
+            Action::MediaZoom(action) => {
+                let viewport = crate::media::Photo::viewport(&self.theme());
+                if self.screen() == Screen::Media && let Some(view) = &mut self.state.media
+                    && view.kind == crate::media::Kind::Image && let Some(frame) = &view.frame
+                {
+                    view.photo.zoom(action, frame.size(), viewport);
+                    self.refresh();
+                }
+            }
             Action::ToggleDataMount if self.screen() == Screen::Decrypt && self.state.data.can_toggle_mount() => {
                 return if self.state.data.mounted() { vec![Effect::CloseData] } else { self.open_data() };
             }
@@ -95,7 +126,6 @@ impl App {
                     Switch::FileTransfer => &mut self.state.file_transfer,
                     Switch::Compress => &mut self.state.compress,
                     Switch::Verify => &mut self.state.verify,
-                    Switch::Signature => &mut self.state.check_signature,
                     Switch::KeepRecovery => &mut self.state.keep_recovery,
                     Switch::ShowPassword => &mut self.state.show_password,
                     Switch::Wlan | Switch::SystemTimeZone | Switch::RememberCredential => unreachable!("the switch is turned above"),
@@ -173,8 +203,8 @@ impl App {
                 _ => self.say(l.pick(INSTALL_UNFINISHED), now),
             },
             Action::FlashPartition(k) => {
-                if let Install::Choosing(choice) = &mut self.state.install {
-                    choice.partition = k;
+                if let Install::Choosing(choice) = &mut self.state.install && k < choice.partitions.len() {
+                    choice.partition = Some(k);
                     self.refresh();
                 }
             }
@@ -374,7 +404,7 @@ impl App {
                 self.state.logs_to = k;
                 self.refresh();
             }
-            Action::ExportLogs if self.screen() == Screen::Installing && self.state.install == Install::ConfirmingScript => {
+            Action::ExportLogs if self.screen() == Screen::Installing && matches!(self.state.install, Install::ConfirmingScript { .. }) => {
                 return vec![Effect::ExportLogs { recovery: true, kernel: true, place: self.state.install_log_destination() }];
             }
             Action::ExportLogs => {
@@ -443,6 +473,11 @@ impl App {
                     }
                     FileKind::File if matches!(files::file_type(&entry.name), FileType::Text | FileType::Code) => {
                         return vec![Effect::OpenText(self.state.files.inside(&entry.name))];
+                    }
+                    FileKind::File if let Some(kind) = crate::media::Kind::from_name(&entry.name) => {
+                        let path = self.state.files.inside(&entry.name);
+                        self.start_media(entry, kind);
+                        return vec![Effect::OpenMedia { path, kind }];
                     }
                     _ if installs(&entry) => {
                         let path = self.state.files.inside(&entry.name);
@@ -723,6 +758,9 @@ impl App {
     /// A key of the on-screen keyboard. A capital lasts one letter; return
     /// opens the first result of a search, and runs a terminal's command.
     fn type_key(&mut self, cap: Cap, now: u64) -> Vec<Effect> {
+        if self.screen() == Screen::Aera && self.state.aera_browser.is_some() {
+            return self.aera_browser_type(cap);
+        }
         let (l, layer) = (self.state.lang, self.state.layer);
         if matches!(self.screen(), Screen::BackupPassword | Screen::RestorePassword)
             && self.state.backup_password.as_str().len() >= 128 && matches!(cap, Cap::Char(_) | Cap::Space)
@@ -906,7 +944,7 @@ impl App {
                 }
             }
             Confirm::RunScript => {
-                if self.state.install == Install::ConfirmingScript {
+                if matches!(self.state.install, Install::ConfirmingScript { .. }) {
                     self.state.install = Install::Scripting { stage: None, running: false };
                     fx.push(Effect::Install);
                     self.refresh();
@@ -1019,8 +1057,8 @@ impl App {
                 }
             }
             Confirm::Flash => {
-                if let Install::Choosing(choice) = &self.state.install {
-                    let FlashTarget { name, place } = choice.partitions[choice.partition].clone();
+                if let Install::Choosing(choice) = &self.state.install && let Some(partition) = choice.partition {
+                    let FlashTarget { name, place } = choice.partitions[partition].clone();
                     fx.push(Effect::Flash { partition: name.clone(), place, pick: choice.pick });
                     self.state.install = Install::Flashing { partition: name, stage: None };
                     self.refresh();

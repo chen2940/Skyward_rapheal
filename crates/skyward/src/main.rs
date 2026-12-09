@@ -54,6 +54,8 @@ mod raphael_layout;
 mod raphael_gpt;
 #[cfg(any(target_os = "android", test))]
 mod raphael_parts;
+#[cfg(any(target_os = "android", test))]
+mod raphael_unmount;
 #[cfg(target_os = "android")]
 mod raphael_resize;
 #[cfg(any(target_os = "android", test))]
@@ -62,6 +64,10 @@ mod retrofit;
 mod systems;
 #[cfg(target_os = "android")]
 mod ui;
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
+mod aera;
+#[cfg(target_os = "android")]
+mod media;
 #[cfg(target_os = "android")]
 mod updates;
 #[cfg(any(target_os = "android", test))]
@@ -1003,6 +1009,11 @@ fn recovery() -> Result<()> {
             {
                 skyward_sys::kmsg(&format!("unslotted ROM mounts and services not prepared: {e:#}"))?;
             }
+            if cfg.raphael_retrofit && !cfg.raphael_waiting_for_rom && matches!(request.work, bcb::Work::Menu)
+                && let Err(error) = raphael_keys::prewarm_modern()
+            {
+                skyward_sys::kmsg(&format!("Raphael Keymaster prewarm unavailable: {error:#}"))?;
+            }
             let root = Path::new("/");
             let mut font = root.join(ramdisk::FONT);
             if let Some(spec) = &cfg.display.boot_font {
@@ -1072,7 +1083,13 @@ fn prepare_standalone_vendor(cfg: &DeviceConfig) -> Result<()> {
         let by_name = Path::new(skyward_block::BY_NAME).join("vendor");
         let fallback = Path::new("/dev/block/bootdevice/by-name/vendor");
         let vendor = if by_name.exists() { &by_name } else { fallback };
-        mount::mount(vendor, at, "ext4", &["ro".into(), "noload".into()])?;
+        if cfg.device.codename == "raphael" {
+            let (filesystem, options) = standalone::physical_mount(true, "vendor", std::fs::File::open(vendor)?, skyward_block::size_bytes(vendor)?)?;
+            let options = options.iter().map(|option| (*option).into()).collect::<Vec<_>>();
+            mount::mount(vendor, at, filesystem, &options)?;
+        } else {
+            mount::mount(vendor, at, "ext4", &["ro".into(), "noload".into()])?;
+        }
     }
     if let Some(firmware) = &cfg.firmware {
         mount_firmware(&firmware.partition, cfg.raphael_dual_layout)?;
@@ -1126,6 +1143,7 @@ fn info(config: &str) -> Result<()> {
     println!("panel         = {:?}", i.panel);
     println!("screen        = {:?} in", i.screen);
     println!("os_version    = {:?}", i.os_version);
+    println!("os_display    = {:?}", i.os_display_version);
     println!("android       = {:?}", i.android);
     println!("patch         = {:?}", i.security_patch);
     println!("kernel        = {}", i.kernel);

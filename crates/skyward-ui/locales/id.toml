@@ -687,8 +687,6 @@ sideload = "Jalankan adb sideload di komputer"
 what_raphael_retrofit = "Memasang paket ZIP untuk partisi dinamis Raphael dan ZIP dengan skrip yang kompatibel. Mendukung pemasangan citra partisi fisik serta citra ext4 atau EROFS untuk system, system_ext, vendor, odm, dan product. Pembaruan resmi dan OTA A/B tidak didukung."
 what_with_second_system = "Menginstal paket OTA lengkap A/B, zip flashable yang berisi skrip instalasi, dan paket sistem kedua, serta mem-flash image partisi, termasuk yang berformat sparse: image boot, init_boot, vendor_boot, recovery, dtbo, vbmeta, super, dan partisi logis di super, serta image lain yang filenya dinamai sesuai partisinya, misalnya modem.img. Update sistem diinstal ke slot lainnya, yang booting setelah mulai ulang; sistem kedua diinstal ke partisi data, dan Dual boot digunakan untuk beralih ke sistem itu. Saat memilih file, hanya folder serta file .zip dan .img yang ditampilkan."
 what = "Menginstal paket OTA lengkap A/B dan zip flashable yang berisi skrip instalasi, serta mem-flash image partisi, termasuk yang berformat sparse: image boot, init_boot, vendor_boot, recovery, dtbo, vbmeta, super, dan partisi logis di super, serta image lain yang filenya dinamai sesuai partisinya, misalnya modem.img. Update sistem diinstal ke slot lainnya, yang booting setelah mulai ulang. Saat memilih file, hanya folder serta file .zip dan .img yang ditampilkan."
-verify_signatures = "Verifikasi tanda tangan zip"
-verify_signatures_note = "Jika aktif, hanya zip yang ditandatangani dengan kunci resmi ponsel ini yang diinstal."
 flash_skyward_again = "Flash ulang Skyward"
 flash_skyward_again_note = "Jika aktif, Skyward di-flash kembali ke partisi recovery yang ditimpa oleh update sistem atau zip flashable."
 

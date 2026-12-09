@@ -45,8 +45,24 @@ pub(crate) fn has_ice_policy(dir: &Path, descriptor: &[u8; DESCRIPTOR_BYTES]) ->
 
 #[cfg(target_os = "android")]
 pub fn add_ice_key(mount: &Path, raw: &[u8], descriptor: &[u8; DESCRIPTOR_BYTES]) -> Result<()> {
-    install_key(mount, raw, true, 1, descriptor)?;
-    Ok(())
+    install_ice_key(raw, || std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default(),
+        |wrapped| install_key(mount, raw, wrapped, 1, descriptor).map(|_| ()))
+}
+
+/// Helium's legacy v1 ICE path accepts the 64-byte blob without the v2
+/// wrapped-key flag. Pass the original blob unchanged; the kernel handles
+/// the legacy filename derivation and storage key setup separately.
+#[cfg(any(target_os = "android", test))]
+fn install_ice_key(raw: &[u8], kernel_release: impl FnOnce() -> String,
+                   mut install: impl FnMut(bool) -> Result<()>) -> Result<()> {
+    match install(true) {
+        Err(error) if raw.len() == 64
+            && error.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error) == Some(libc::EINVAL)
+            && kernel_release().trim() == "5.4.302-Zundamon-NEXT-v1.0-alpha5" => {
+            install(false).context("install the descriptor using the Helium legacy ICE interface")
+        }
+        result => result,
+    }
 }
 
 /// Let `raw` into the filesystem mounted at `mount`, and give the name the
@@ -127,6 +143,14 @@ fn read_policy(dir: &Path, folder: &std::fs::File) -> Result<Option<[u8; 32]>> {
         return Err(e).with_context(|| format!("read how {} is encrypted", dir.display()));
     }
     Ok(Some(policy))
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn has_policy(dir: &Path) -> Result<bool> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let folder = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir).with_context(|| format!("open {}", dir.display()))?;
+    Ok(read_policy(dir, &folder)?.is_some())
 }
 
 /// Whether `dir` is readable, including directories that were never encrypted.
@@ -245,6 +269,40 @@ mod tests {
         wrapped[0] ^= 1;
         assert_ne!(ice_descriptor(&wrapped).unwrap(), expected);
         assert!(ice_descriptor(&wrapped[..63]).is_err());
+    }
+
+    #[test]
+    fn helium_retries_the_legacy_ice_descriptor_without_the_wrapped_flag() {
+        let mut flags = Vec::new();
+        install_ice_key(&[0x42; 64], || "5.4.302-Zundamon-NEXT-v1.0-alpha5\n".into(), |wrapped| {
+            flags.push(wrapped);
+            if wrapped {
+                return Err(std::io::Error::from_raw_os_error(libc::EINVAL)).context("let a key into /data");
+            }
+            Ok(())
+        }).unwrap();
+        assert_eq!(flags, [true, false]);
+    }
+
+    #[test]
+    fn other_ice_outcomes_do_not_retry_as_an_untagged_key() {
+        let helium = "5.4.302-Zundamon-NEXT-v1.0-alpha5";
+        for (size, release, errno) in [
+            (64, helium, None),
+            (64, "4.14.180-perf", Some(libc::EINVAL)),
+            (64, helium, Some(libc::EIO)),
+            (65, helium, Some(libc::EINVAL)),
+        ] {
+            let mut calls = 0;
+            let result = install_ice_key(&vec![0x42; size], || release.into(), |wrapped| {
+                assert!(wrapped);
+                calls += 1;
+                errno.map_or(Ok(()), |errno| Err(std::io::Error::from_raw_os_error(errno).into()))
+            });
+            assert_eq!(calls, 1);
+            assert_eq!(result.err().and_then(|error| error.downcast::<std::io::Error>().ok())
+                .and_then(|error| error.raw_os_error()), errno);
+        }
     }
 
     #[test]

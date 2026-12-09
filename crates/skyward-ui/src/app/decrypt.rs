@@ -67,6 +67,18 @@ impl Data {
 }
 
 impl App {
+    pub(super) fn decrypt_deadline(&self, now: u64) -> Option<u64> {
+        (self.screen() == Screen::Decrypt && self.display_on && self.panel(now).is_some()
+            && !self.wake_locked && matches!(self.state.data, Data::Opening | Data::Locked { checking: true, .. }))
+            .then(|| self.decrypt_paint_at.saturating_add(66))
+    }
+
+    pub fn show_startup_decrypt(&mut self) {
+        if self.screen() == Screen::Home {
+            self.push(Screen::Decrypt);
+        }
+    }
+
     /// The data partition is open: every user's own files with it, or
     /// those of `waiting`, the user and the control their screen lock is
     /// answered with, still closed.
@@ -191,6 +203,19 @@ mod tests {
     /// Whether the page shows a key of the keypad or keyboard to tap.
     fn keys_shown(app: &mut App, f: &Fonts, i: &DeviceInfo) -> bool {
         app.frame(f, i).hits.iter().any(|h| matches!(h.action, Action::Type(_)))
+    }
+
+    #[test]
+    fn startup_decrypt_opens_data_once_and_can_be_skipped() {
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        app.show_startup_decrypt();
+        app.show_startup_decrypt();
+        assert_eq!(app.screen(), Screen::Decrypt);
+        assert_eq!(app.arrive(), vec![Effect::OpenData]);
+        assert!(app.arrive().is_empty());
+        app.data_waiting(Some((0, Keys::Digits)));
+        app.key(Key::Back, 0);
+        assert_eq!(app.screen(), Screen::Home);
     }
 
     #[test]
@@ -319,18 +344,43 @@ mod tests {
     #[test]
     fn decrypt_switches_do_not_overlap_the_credential_input() {
         let (fonts, info) = (fonts(), info());
-        let mut app = App::new(Screen::Decrypt, W, H, PPD);
-        for keys in [Keys::Pattern, Keys::Digits, Keys::Letters] {
-            app.data_waiting(Some((0, keys)));
-            let frame = app.frame(&fonts, &info);
-            let rect = |action| frame.hits.iter().find(|hit| hit.action == action).unwrap().rect;
-            let mount = rect(Action::ToggleDataMount);
-            let remember = rect(Action::Toggle(Switch::RememberCredential));
-            let skip = rect(Action::Skip);
-            assert!(mount.y + mount.h <= remember.y && remember.y + remember.h < skip.y);
-            for input in frame.hits.iter().filter(|hit| matches!(hit.action, Action::Type(_) | Action::Pattern)) {
-                assert!(input.rect.y + input.rect.h <= mount.y || input.rect.y > skip.y + skip.h);
+        for (width, height, density) in [(W, H, PPD), (1080, 2340, 2.75), (1080, 1920, 2.75)] {
+            let mut app = App::new(Screen::Decrypt, width, height, density);
+            for keys in [Keys::Pattern, Keys::Digits, Keys::Letters] {
+                app.data_waiting(Some((0, keys)));
+                let frame = app.frame(&fonts, &info);
+                let rect = |action| frame.hits.iter().find(|hit| hit.action == action).unwrap().rect;
+                let mount = rect(Action::ToggleDataMount);
+                let remember = rect(Action::Toggle(Switch::RememberCredential));
+                let skip = rect(Action::Skip);
+                assert!(mount.y < height as f32 / 4.0, "switches follow the title");
+                assert!(mount.y + mount.h <= remember.y && remember.y + remember.h < skip.y);
+                for input in frame.hits.iter().filter(|hit| matches!(hit.action, Action::Type(_) | Action::Pattern)) {
+                    assert!(input.rect.y > remember.y + remember.h);
+                    assert!(input.rect.y + input.rect.h <= frame.canvas.h as f32);
+                }
             }
         }
+    }
+
+    #[test]
+    fn decrypt_progress_is_painted_only_while_work_is_visible() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = App::new(Screen::Decrypt, W, H, PPD);
+        app.state.data = Data::Opening;
+        let track = app.frame(&fonts, &info).decrypt_progress.unwrap();
+        assert!(track.y > 0.0);
+        app.tick(90);
+        assert_eq!(app.decrypt_deadline(90), Some(156));
+        app.state.data = Data::Locked { user: 0, keys: Keys::Digits, checking: true };
+        app.refresh();
+        assert!(app.frame(&fonts, &info).decrypt_progress.is_some());
+        assert!(app.frame(&fonts, &info).hits.iter().all(|hit| !matches!(hit.action, Action::Type(_))));
+        app.data_waiting(Some((0, Keys::Digits)));
+        assert!(app.frame(&fonts, &info).decrypt_progress.is_none());
+        assert_eq!(app.decrypt_deadline(100), None);
+        app.state.data = Data::Opening;
+        app.wake_locked = true;
+        assert_eq!(app.decrypt_deadline(100), None);
     }
 }

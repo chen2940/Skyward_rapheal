@@ -2,6 +2,8 @@
 
 适配目标为 Redmi K20 Pro（`raphael` / `raphaels`），基线是国行 MIUI `V12.5.6.0.RFKCNXM`（Android 11，安全补丁 `2021-10-01`）。设备布局和历史排查记录见 [设备适配记录](raphael.md)。
 
+当前 Helium 双布局实验镜像 `0.5.2.raphael.test12` 的本机路径、离线依赖及复现命令见 [WSL 构建环境](raphael-wsl-build.md)。该镜像的若干必需输入存放在 WSL 缓存目录中，不能把整个缓存当作编译输出删除。
+
 ## 迁移所需文件
 
 | 文件 | 迁移方式 |
@@ -10,7 +12,7 @@
 | 原厂国行底包中的 `images/boot.img` 和 `images/recovery.img` | 两张镜像放在同一目录，按下方 SHA-256 确认。旧工作区可从 `target/raphael-probe/stock/` 单独复制这两个文件。 |
 | 真机测试镜像 | 需要对照设备行为时，保留 r9 和 r10 各自的 `recovery.img`、`SHA256SUMS`，以及已配套刷入的 `boot.img`。 |
 | 个人备份和故障现场 | 另存 USB OTG 上的 `Skyward/backups/`、有用的真机日志、扩容前后 GPT 转储以及用于复现的扩容 ZIP、Flyme ZIP。设备数据备份和诊断文件应存放在受控的本地位置。 |
-| 构建缓存 | `target/`、WSL 下的 `~/.cache/skyward-build/`、Cargo 下载缓存和 NDK 可重新生成。先从 `target/` 取出上表需要留存的文件。 |
+| 构建缓存 | 普通编译输出可重新生成。迁移或清理前，先从 `target/` 取出上表的留存文件；Helium 实验镜像还需要保留 [WSL 构建环境](raphael-wsl-build.md#保留与迁移) 中列出的缓存输入。 |
 
 用以下 SHA-256 核对原厂输入。
 
@@ -47,6 +49,8 @@ bash scripts/build-raphael.sh "$stock_dir/recovery.img" "$out_dir"
 
 `build-raphael.sh` 为标准、动态及双布局镜像统一关闭 Cargo 的默认 `ab` 特性。Raphael 不编译 A/B 启动槽操作、Virtual A/B 快照合并、A/B OTA 执行器或第二系统运行模块。其他设备仍可使用默认构建。Raphael 动态布局的 LP 元数据槽、主备副本及物理承载分区不属于 A/B 启动槽，仍由原有读写和校验路径管理。
 
+`0.5.2.raphael.test1` 基于上游 `v0.5.2`（`f1a8297f1a452ba323e48510a1a65bfd5af1552e`）选择性同步：WLAN 冷启动遇到驱动暂忙时限时重试，Windows 构建工具识别 Android 根路径，打包时继承来源镜像的 AVB 回滚索引（双布局版只采用原厂 MIUI Recovery，而不是第三方 ramdisk 底包）。保留 Raphael WLAN 独立预载、双布局和社区刷写策略；未同步其他机型配置、A/B 保留 Recovery 改动或横屏侧栏。
+
 输出目录由脚本创建，包含 `boot.img`、`recovery.img` 和 `SHA256SUMS`。首次构建需下载 Cargo 依赖、小米官方 MiSans Regular、libnl 3.11.0 和 wpa_supplicant 2.11。脚本会校验字体和 WLAN 源归档的哈希。需要复用缓存时，可以迁移 `$CARGO_TARGET_DIR/raphael-font/MiSans-Regular.ttf` 和 `$CARGO_TARGET_DIR/raphael-wlan/sources/`。
 
 ```bash
@@ -67,6 +71,7 @@ cargo test --locked -p skyward-ui -p skyward-block -p skyward-crypto \
 - **r10 待验收。** 单槽位备份支持把解密后的 `Data` 和内部存储导出到 USB OTG。恢复只接收同机型单槽位的 Skyward 文件备份，校验归档后写入可写的 `userdata`。镜像已构建、通过 AVB 校验，Fastboot 报告刷写 `recovery` 成功。随后 `fastboot reboot recovery` 返回 Fastboot，`fastboot boot` 报告 `Load Error`。下一次先用音量上键和电源键进入 Recovery，读取版本和挂载表，再验证 USB OTG 导出和写回。镜像 SHA-256 为 `0f1249a14777eca34ca8f074d2d0572ea6a87c725573279fb752723f58c58385`。
 - **恢复顺序。** 先从只读旧数据导出到 USB OTG，并完成备份校验。系统镜像写入扩容后的 `system` 时会覆盖旧 ext4 的开头。目标系统初始化独立的 `userdata` 后，重新进入 Skyward 解密，从 USB OTG 还原 `Data` 和内部存储。Flyme 环境的挂载、解密、WLAN 及上述完整流程仍待真机验证。单槽位 boot/system/EFS 分区镜像当前用于备份。
 - **旧容量的动态刷机包。** 对带 `System/super_dummy.img` 旧容量模板及条件刷入脚本的包，扩容设备在安装前把现有 LP 表中的物理容量从 `3.5 / 1.5 GiB` 校正为 `6 / 5 GiB`。安装器仍按原包的操作列表分配逻辑分区。校正不改 GPT、现有逻辑区段、原 ZIP 或 Data；需要已有可读的动态分区表，不适用于静态布局转动态。
+- **使用 CUST 的动态池。** EvolutionX、crDroid 等带三承载模板的 ZIP 使用 `3.5 / 1.5 / 1 GiB` 的 LP 池。在已验证的物理 `cust` 8 GiB 布局上仍只使用模板声明的前 1 GiB，不缩物理分区。安装可识别的双承载全量包（如 MIUI14、ColorOS16）时，Skyward 退出三承载池，恢复独立 `cust`。若旧逻辑区段实际用了 `cust`，先确认全量包在双承载池可分配，再清除已失效的旧 CUST 文件系统头并将 LP 表置为待安装。所有实际 ROM 刷写仍交给原脚本，切池不改 GPT 或 Data。ColorOS16 需要足够大的独立 `cust`；物理扩容、还原通过【分区管理】执行，需要格式化 Data。旧的手工切 GPT 的 `K20P扩容cust至8GB.zip` 不直接运行。
 
 可用下面的只读检查核实当前设备、`system` 容量和挂载状态。`sda31/size` 以 512 字节扇区计数，本次 6 GiB 布局应为 `12582912`。
 

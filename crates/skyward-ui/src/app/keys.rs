@@ -16,10 +16,11 @@ impl App {
                 self.adjusting.toggle();
                 if self.adjusting {
                     let said = match which {
-                        Slider::Brightness => texts::toast::BRIGHTNESS_KEYS,
-                        Slider::Vibration => texts::toast::VIBRATION_KEYS,
+                        Slider::Brightness => l.pick(texts::toast::BRIGHTNESS_KEYS),
+                        Slider::Vibration => l.pick(texts::toast::VIBRATION_KEYS),
+                        Slider::MediaVolume => l.among("用音量键调整媒体音量", "用音量鍵調整媒體音量", "Use the volume keys to adjust media volume"),
                     };
-                    self.say(l.pick(said), now);
+                    self.say(said, now);
                 }
                 Vec::new()
             }

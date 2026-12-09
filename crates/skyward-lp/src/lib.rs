@@ -397,9 +397,13 @@ pub fn read_from(file: &File, slot: u32) -> Result<Metadata> {
 /// the metadata, its names taken as they are.
 pub fn read_image(path: &Path) -> Result<Metadata> {
     let data = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
-    let geometry = data.get(..GEOMETRY_SIZE as usize).with_context(|| format!("{} ends inside its geometry", path.display()))?;
-    let geometry = Geometry::parse(geometry).with_context(|| format!("read the geometry of {}", path.display()))?;
-    parse_metadata(&geometry, &data[GEOMETRY_SIZE as usize..], None).with_context(|| format!("read the metadata of {}", path.display()))
+    read_image_bytes(&data).with_context(|| format!("parse LP image {}", path.display()))
+}
+
+pub fn read_image_bytes(data: &[u8]) -> Result<Metadata> {
+    let (geometry, metadata) = data.split_at_checked(GEOMETRY_SIZE as usize).context("LP image ends inside its geometry")?;
+    let geometry = Geometry::parse(geometry).context("read the LP image geometry")?;
+    parse_metadata(&geometry, metadata, None).context("read the LP image metadata")
 }
 
 /// Read the metadata for `slot` out of an image of a whole super, which
@@ -460,6 +464,22 @@ pub fn write_to(file: &mut File, md: &Metadata, slots: &[u32]) -> Result<()> {
         put(file, backup, &blob)?;
         for offset in [primary, backup] {
             ensure!(read(file, offset, blob.len())? == blob, "LP metadata for slot {slot} did not read back at {offset}");
+        }
+    }
+    Ok(())
+}
+
+pub fn verify_copies(file: &File, md: &Metadata) -> Result<()> {
+    for offset in [RESERVED_BYTES, RESERVED_BYTES + GEOMETRY_SIZE] {
+        let mut bytes = vec![0; GEOMETRY_SIZE as usize];
+        file.read_exact_at(&mut bytes, offset)?;
+        ensure!(Geometry::parse(&bytes)? == md.geometry, "LP geometry copy does not match at {offset}");
+    }
+    for slot in 0..md.geometry.metadata_slot_count {
+        for offset in [md.geometry.primary_offset(slot), md.geometry.backup_offset(slot)] {
+            let mut bytes = vec![0; md.geometry.metadata_max_size as usize];
+            file.read_exact_at(&mut bytes, offset)?;
+            ensure!(parse_metadata(&md.geometry, &bytes, Some(slot))? == *md, "LP metadata copy does not match at {offset}");
         }
     }
     Ok(())

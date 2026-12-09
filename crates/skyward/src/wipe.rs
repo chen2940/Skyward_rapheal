@@ -197,11 +197,12 @@ fn raphael_reset_plan(
             && !entry.extras.iter().any(|flag| matches!(flag.split('=').next(),
                 Some("keydirectory" | "metadata_encryption" | "forceencrypt" | "forcefdeorfbe" | "encryptable")))
     });
-    ensure!(metadata.is_some() || legacy_ice_ext4, "missing physical metadata in the Raphael fstab");
+    let plain_raphael_data = plain_raphael_data(&data, candidates)?;
+    ensure!(metadata.is_some() || legacy_ice_ext4 || (layout == ResetLayout::RaphaelStandard && plain_raphael_data),
+        "missing physical metadata in the Raphael fstab");
     if !legacy_ice_ext4 && !made_afresh(&data) && reformat.is_none() {
         return Ok(Err(Refusal::NotRebuilt));
     }
-    let plain_raphael_data = plain_raphael_data(&data, candidates)?;
     Ok(Ok(Plan { data, cache, metadata, reformat, layout, legacy_ice_ext4, plain_raphael_data }))
 }
 
@@ -215,7 +216,13 @@ pub fn factory_reset(reformat: Option<String>, layout: ResetLayout) -> Result<Pl
         }
         if layout != ResetLayout::Generic {
             let candidates = crate::retrofit::physical_entries("data")?;
-            let cache = crate::retrofit::physical_entries("cache")?.into_iter().next();
+            let cache = if layout == ResetLayout::RaphaelStandard {
+                let entries = crate::retrofit::standard_cache_entries()?;
+                if let Some(first) = entries.first() {
+                    let actual = skyward_block::probe::filesystem(Path::new(&fstab::device(first)?))?;
+                    entries.iter().find(|entry| Some(entry.filesystem.as_str()) == actual.as_deref()).or(Some(first)).cloned()
+                } else { None }
+            } else { crate::retrofit::physical_entries("cache")?.into_iter().next() };
             let metadata = match layout {
                 ResetLayout::RaphaelStandard => crate::retrofit::physical_entries_without_fallback("metadata")?,
                 _ => crate::retrofit::physical_entries("metadata")?,
@@ -286,6 +293,10 @@ impl Plan {
         #[cfg(feature = "ab")]
         if self.layout == ResetLayout::Generic && mount::is_mount_point(Path::new(METADATA)).map_err(failed(Step::Data))? {
             skyward_systems::install::ensure_installed().map_err(failed(Step::Data))?;
+        }
+        #[cfg(target_os = "android")]
+        if self.layout != ResetLayout::Generic {
+            crate::raphael_unmount::prepare_data().map_err(failed(Step::Data))?;
         }
         release_data().map_err(failed(Step::Data))?;
         let device = fstab::device(&self.data).map_err(failed(Step::Data))?;

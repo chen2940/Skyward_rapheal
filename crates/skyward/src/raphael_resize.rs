@@ -127,12 +127,13 @@ struct Journal {
     original: [Gpt; 2],
     target: Profile,
     dynamic: bool,
+    reset_cust: bool,
 }
 
 impl Journal {
     fn save(&self) -> Result<()> {
         let mut bytes = Vec::from(MAGIC.as_slice());
-        bytes.extend([u8::from(self.target.system), u8::from(self.target.cust), u8::from(self.dynamic)]);
+        bytes.extend([u8::from(self.target.system), u8::from(self.target.cust), u8::from(self.dynamic) | (u8::from(self.reset_cust) << 1)]);
         for table in &self.original {
             for backup in [false, true] {
                 let image = table.copy_bytes(backup);
@@ -160,7 +161,7 @@ impl Journal {
             Ok(bytes)
         })?;
         ensure!(bytes.len() >= 43 && bytes.len() as u64 <= MAX_JOURNAL && &bytes[..8] == MAGIC
-            && bytes[8..11].iter().all(|&byte| byte <= 1), "invalid Raphael GPT journal");
+            && bytes[8..10].iter().all(|&byte| byte <= 1) && bytes[10] <= 3, "invalid Raphael GPT journal");
         let (contents, hash) = bytes.split_at(bytes.len() - 32);
         ensure!(&Sha256::digest(contents)[..] == hash, "damaged Raphael GPT journal");
         let mut tail = &contents[11..];
@@ -182,10 +183,11 @@ impl Journal {
         let original = [take(&disks[0])?, take(&disks[1])?];
         ensure!(tail.is_empty(), "unexpected trailing GPT journal data");
         let target = Profile { system: bytes[8] != 0, cust: bytes[9] != 0 };
-        let dynamic = bytes[10] != 0;
+        let dynamic = bytes[10] & 1 != 0;
+        let reset_cust = bytes[10] & 2 != 0;
         let previous = raphael_gpt::inspect(&original[0], &original[1])?;
         ensure!(previous != target, "unexpected unchanged Raphael journal target");
-        Ok(Self { original, target, dynamic })
+        Ok(Self { original, target, dynamic, reset_cust })
     }
 }
 
@@ -205,7 +207,7 @@ pub(crate) fn start(current: &skyward_config::DeviceConfig, dynamic: bool, chang
     raphael_layout::target_header(dynamic, target.backings(&next)?)?;
     skyward_block::tools::find(if dynamic { "make_f2fs" } else { "mke2fs" })?;
     if standalone::present("metadata")? { skyward_block::tools::find("mke2fs")?; }
-    raphael_layout::release(current)?;
+    let reset_cust = raphael_layout::release(current)?;
     let claims = ["cust", "userdata", "system", "vendor"].map(|name| {
         raphael_layout::claim(&standalone::device(name)?)
     });
@@ -213,7 +215,7 @@ pub(crate) fn start(current: &skyward_config::DeviceConfig, dynamic: bool, chang
     let _claims = [cust?, data?, system?, vendor?];
     let confirmed = tables(&disks)?;
     ensure!(confirmed.iter().zip(&original).all(|(current, expected)| current.same(expected)), "Raphael GPT changed during preparation");
-    let journal = Journal { original, target, dynamic };
+    let journal = Journal { original, target, dynamic, reset_cust };
     let misc = bcb::misc();
     ensure!(!pending(&bcb::read(&misc)?), "another Raphael GPT operation is pending");
     journal.save()?;
@@ -240,7 +242,7 @@ pub(crate) fn resume() -> Result<bool> {
     if state == TransactionState::Target {
         wait_for_kernel(&disks, &next, journal.target)?;
         skyward_sys::kmsg("Raphael GPT: verified new kernel boundaries; initializing target partitions")?;
-        raphael_layout::initialize(journal.dynamic, previous.cust != journal.target.cust, |_| {})?;
+        raphael_layout::initialize(journal.dynamic, journal.reset_cust || previous.cust != journal.target.cust, |_| {})?;
         skyward_sys::kmsg("Raphael GPT: finished initialization; keeping the prior GPT copies in cache")?;
         return Ok(false);
     }

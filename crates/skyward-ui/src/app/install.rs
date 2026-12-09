@@ -100,7 +100,7 @@ pub enum Install {
     Updating { version: Option<String>, stage: Option<Stage>, overwriting: bool },
     Flashing { partition: String, stage: Option<Stage> },
     /// A zip with an install script waits for the user to agree to run it.
-    ConfirmingScript,
+    ConfirmingScript { dynamic: bool, cust_pool: bool },
     /// A system to install beside the installed one waits for the room its
     /// root takes to be chosen.
     SystemChoosing(SystemChoice),
@@ -141,7 +141,7 @@ pub struct Choice {
     /// The partitions it can go to, the likeliest first.
     pub partitions: Vec<FlashTarget>,
     /// Which of them is chosen.
-    pub partition: usize,
+    pub partition: Option<usize>,
     pub pick: Pick,
 }
 
@@ -238,7 +238,7 @@ impl App {
         if matches!(ev, Event::Wipe | Event::Reboot(_)) {
             return;
         }
-        if matches!(ev, Event::Image { .. } | Event::Ready { .. } | Event::Script | Event::System { .. } | Event::Done(_) | Event::Finished(_)) {
+        if matches!(ev, Event::Image { .. } | Event::Ready { .. } | Event::Script { .. } | Event::System { .. } | Event::Done(_) | Event::Finished(_)) {
             self.wake(now);
         }
         let install = &mut self.state.install;
@@ -252,10 +252,10 @@ impl App {
                     *overwriting = true;
                 }
             }
-            Event::Image { kind, size, partitions } => {
-                *install = Install::Choosing(Choice { kind, size, partitions, partition: 0, pick: Pick::Current })
+            Event::Image { kind, size, partitions, suggestion } => {
+                *install = Install::Choosing(Choice { kind, size, partitions, partition: suggestion, pick: Pick::Current })
             }
-            Event::Script => *install = Install::ConfirmingScript,
+            Event::Script { dynamic, cust_pool } => *install = Install::ConfirmingScript { dynamic, cust_pool },
             Event::System { name, version, sizes } => *install = Install::SystemChoosing(SystemChoice { name, version, sizes, size: 0 }),
             Event::Running => {
                 *install = Install::Scripting { stage: None, running: true };
@@ -364,7 +364,7 @@ mod tests {
         let mut app = sideloading(&f, &i);
         app.install(Event::Checking { size: 201_326_592 }, 0);
         let kind = ImageKind::Boot { kernel: true, ramdisk: skyward_install::Ramdisk::Recovery };
-        app.install(Event::Image { kind, size: 201_326_592, partitions: slotted(&["recovery", "boot"]) }, 0);
+        app.install(Event::Image { kind, size: 201_326_592, partitions: slotted(&["recovery", "boot"]), suggestion: Some(0) }, 0);
         // The image lit the panel, so the user looks and taps past the wake
         // guard.
         tap_at(&mut app, &f, &i, Action::FlashPartition(1), 1000);
@@ -381,6 +381,17 @@ mod tests {
         app.key(Key::Back, 2000);
         assert_eq!(app.screen(), Screen::Install);
         assert_eq!(app.state.install, Install::Idle);
+    }
+
+    #[test]
+    fn an_unrecognized_image_requires_a_partition_before_the_flash_swipe() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = sideloading(&fonts, &info);
+        let partitions = ["boot", "logo"].map(|name| skyward_install::Target { name: name.into(), place: FlashPlace::Single }).to_vec();
+        app.install(Event::Image { kind: ImageKind::Other, size: 4096, partitions, suggestion: None }, 0);
+        assert!(!app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::Confirm(Confirm::Flash)));
+        tap_at(&mut app, &fonts, &info, Action::FlashPartition(1), 1000);
+        assert_eq!(swipe_to_flash(&mut app, &fonts, &info), vec![Effect::Flash { partition: "logo".into(), place: FlashPlace::Single, pick: Pick::Current }]);
     }
 
     #[test]
@@ -437,7 +448,7 @@ mod tests {
         let mut partitions = slotted(&["modem"]);
         partitions.extend([logical("odm"), logical("vendor")]);
         let kind = ImageKind::Filesystem(skyward_install::Filesystem::Erofs);
-        app.install(Event::Image { kind, size: 1 << 30, partitions }, 0);
+        app.install(Event::Image { kind, size: 1 << 30, partitions, suggestion: Some(0) }, 0);
         // The partition its file is named for comes first, and the phone
         // has it in both slots, which are there to pick.
         let picks = |app: &mut App| app.frame(&f, &i).hits.iter().filter(|h| matches!(h.action, Action::FlashSlots(_))).count();
@@ -464,7 +475,7 @@ mod tests {
         let (f, i) = (fonts(), info());
         let mut app = sideloading(&f, &i);
         let partitions = vec![FlashTarget { name: "super".into(), place: FlashPlace::Single }];
-        app.install(Event::Image { kind: ImageKind::Super, size: 9_663_676_416, partitions }, 0);
+        app.install(Event::Image { kind: ImageKind::Super, size: 9_663_676_416, partitions, suggestion: Some(0) }, 0);
         assert!(!app.frame(&f, &i).hits.iter().any(|h| matches!(h.action, Action::FlashSlots(_))));
         assert_eq!(swipe_to_flash(&mut app, &f, &i), vec![Effect::Flash { partition: "super".into(), place: FlashPlace::Single, pick: Pick::Current }]);
         app.install(Event::Finished(Outcome::Flashed { partition: "super".into(), slots: Vec::new() }), 1000);
@@ -476,7 +487,7 @@ mod tests {
     fn an_image_that_failed_part_way_names_its_partition() {
         let (f, i) = (fonts(), info());
         let mut app = sideloading(&f, &i);
-        app.install(Event::Image { kind: ImageKind::Dtbo, size: 1 << 20, partitions: slotted(&["dtbo"]) }, 0);
+        app.install(Event::Image { kind: ImageKind::Dtbo, size: 1 << 20, partitions: slotted(&["dtbo"]), suggestion: Some(0) }, 0);
         app.state.install = Install::Flashing { partition: "dtbo".into(), stage: None };
         app.install(Event::Progress(Stage::Flashing { done: 1 << 20, total: 4 << 20 }), 0);
         app.install(Event::Finished(Outcome::Failed(Failure::Disconnected)), 0);
@@ -516,8 +527,8 @@ mod tests {
         app.set_place(Place::Storage, String::new(), Ok(vec![entry("rom.zip", FileKind::File)]), LISTED);
         assert_eq!(tap(&mut app, &f, &i, Action::ChooseEntry(0)), vec![Effect::InstallFile(Place::Storage, "rom.zip".into())]);
         assert_eq!(app.state.package_name.as_deref(), Some("rom.zip"), "the question names the file");
-        app.install(Event::Script, 0);
-        assert_eq!(app.state.install, Install::ConfirmingScript);
+        app.install(Event::Script { dynamic: false, cust_pool: false }, 0);
+        assert_eq!(app.state.install, Install::ConfirmingScript { dynamic: false, cust_pool: false });
         // The question lit the panel, so the user swipes past the wake guard.
         let track = app.frame(&f, &i).hits.iter().find(|h| h.action == Action::Confirm(Confirm::RunScript)).unwrap().rect;
         let y = track.centre().1 - app.top().1;
@@ -556,11 +567,11 @@ mod tests {
             tap(&mut app, &fonts, &info, Action::Open(Screen::Choose(place)));
             app.set_place(place, String::new(), Ok(vec![entry("rom.zip", FileKind::File)]), LISTED);
             tap(&mut app, &fonts, &info, Action::ChooseEntry(0));
-            app.install(Event::Script, 0);
+            app.install(Event::Script { dynamic: false, cust_pool: false }, 0);
             assert_eq!(tap_at(&mut app, &fonts, &info, Action::ExportLogs, 1000), vec![Effect::ExportLogs {
                 recovery: true, kernel: true, place: Some(place),
             }]);
-            assert_eq!((app.screen(), app.state.install), (Screen::Installing, Install::ConfirmingScript));
+            assert_eq!((app.screen(), app.state.install), (Screen::Installing, Install::ConfirmingScript { dynamic: false, cust_pool: false }));
         }
     }
 
@@ -568,19 +579,19 @@ mod tests {
     fn a_script_turned_down_never_runs_and_one_that_failed_may_have_written_anywhere() {
         let (f, i) = (fonts(), info());
         let mut app = sideloading(&f, &i);
-        app.install(Event::Script, 0);
+        app.install(Event::Script { dynamic: false, cust_pool: false }, 0);
         assert_eq!(app.key(Key::Back, 1000), vec![Effect::Cancel], "turning it down cancels before it runs");
         assert_eq!((app.screen(), &app.state.install), (Screen::Install, &Install::Ending));
 
         let mut app = sideloading(&f, &i);
-        app.install(Event::Script, 0);
+        app.install(Event::Script { dynamic: false, cust_pool: false }, 0);
         app.state.install = Install::Scripting { stage: None, running: false };
         let full = "extract META-INF/com/google/android/update-binary: No space left on device (os error 28)";
         app.install(Event::Finished(Outcome::Failed(Failure::Error(full.into()))), 0);
         assert!(matches!(app.state.install, Install::Finished { damage: None, .. }), "a script that never ran wrote nothing");
         tap_at(&mut app, &f, &i, Action::Sideload, 1000);
         app.install(Event::Waiting, 1000);
-        app.install(Event::Script, 1000);
+        app.install(Event::Script { dynamic: false, cust_pool: false }, 1000);
         app.state.install = Install::Scripting { stage: None, running: false };
         app.install(Event::Running, 1000);
         app.install(Event::Print("! Could not write vendor_b".into()), 1000);
@@ -595,7 +606,7 @@ mod tests {
     fn a_script_page_keeps_the_latest_lines_its_script_showed() {
         let (f, i) = (fonts(), info());
         let mut app = sideloading(&f, &i);
-        app.install(Event::Script, 0);
+        app.install(Event::Script { dynamic: false, cust_pool: false }, 0);
         app.install(Event::Running, 0);
         for k in 0..SCRIPT_LINES + 2 {
             app.install(Event::Print(format!("line {k}")), 0);
@@ -605,6 +616,7 @@ mod tests {
         assert_eq!(app.frame(&f, &i).rows.as_ref().map(Rows::count), Some(SCRIPT_LINES));
     }
 
+    #[cfg(feature = "ab")]
     #[test]
     fn the_install_page_offers_to_keep_skyward_where_the_phone_has_recovery_partitions() {
         let (f, i) = (fonts(), info());
@@ -617,16 +629,6 @@ mod tests {
         assert!(app.state.keep_recovery, "on until turned off");
         tap(&mut app, &f, &i, Action::Toggle(Switch::KeepRecovery));
         assert!(!app.state.keep_recovery);
-    }
-
-    #[test]
-    fn the_install_page_offers_to_check_a_zips_signature_off_until_turned_on() {
-        let (f, i) = (fonts(), info());
-        let mut app = opened(Screen::Install, &f, &i);
-        assert!(app.frame(&f, &i).hits.iter().any(|h| h.action == Action::Toggle(Switch::Signature)), "on any phone");
-        assert!(!app.state.check_signature);
-        tap(&mut app, &f, &i, Action::Toggle(Switch::Signature));
-        assert!(app.state.check_signature);
     }
 
     #[test]
@@ -650,7 +652,7 @@ mod tests {
     fn how_skyward_went_back_stays_until_the_next_install() {
         let (f, i) = (fonts(), info());
         let mut app = sideloading(&f, &i);
-        app.install(Event::Script, 0);
+        app.install(Event::Script { dynamic: false, cust_pool: false }, 0);
         app.install(Event::Running, 0);
         let writing = Stage::Reflashing { done: 1 << 20, total: 4 << 20 };
         app.install(Event::Progress(writing.clone()), 0);

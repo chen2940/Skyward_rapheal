@@ -1,35 +1,37 @@
 use super::{MAX_UPDATER_SCRIPT, UPDATER_SCRIPT};
 use anyhow::{Context, Result, bail, ensure};
-use sha2::{Digest, Sha256};
-use skyward_lp::{ATTR_READONLY, Group, Metadata, Partition, raphael};
+use skyward_lp::{Metadata, raphael};
+#[cfg(test)]
+use skyward_lp::{ATTR_READONLY, Group, Partition};
 use std::io::{Read, Seek};
 use zip::ZipArchive;
 
 const BLOCK: u64 = 4096;
 const OP_LIST: &str = "dynamic_partitions_op_list";
-const HELPER: &str = "install/bin/flash_super_dummy.sh";
-const HELPER_DIGEST: &str = "8819ff2823010f98ac6c0044177d52bf5a40c5b964abe3cfea4dcdcfd656e68c";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum RetrofitScript {
     Ordinary,
     Magisk,
     Dynamic(Dynamic),
+    CustPool(Metadata),
+    LegacyCustResize,
     Static([u64; 2]),
 }
 
+#[cfg(test)]
 impl RetrofitScript {
     pub(crate) fn check_waiting_for_rom(&self, waiting: bool) -> Result<()> {
-        ensure!(!waiting || matches!(self, Self::Dynamic(_) | Self::Static(_)),
+        ensure!(!waiting || matches!(self, Self::Dynamic(_) | Self::CustPool(_) | Self::Static(_)),
             "Raphael is waiting for a full ROM matching the selected layout; install it before add-ons");
         Ok(())
     }
 
     pub(crate) fn check_profile(&self, dynamic: bool, standard: bool) -> Result<()> {
         match self {
-            Self::Dynamic(_) => ensure!(dynamic, "this Raphael ROM needs the dynamic Recovery profile and an existing retrofit layout"),
+            Self::Dynamic(_) | Self::CustPool(_) => ensure!(dynamic, "this Raphael ROM needs the dynamic Recovery profile and an existing retrofit layout"),
             Self::Static(_) => ensure!(standard, "this Raphael ROM requires the standard Recovery and physical system/vendor partitions"),
-            Self::Ordinary | Self::Magisk => {}
+            Self::Ordinary | Self::Magisk | Self::LegacyCustResize => {}
         }
         Ok(())
     }
@@ -37,11 +39,15 @@ impl RetrofitScript {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Dynamic {
-    group: String,
-    limit: u64,
-    partitions: Vec<(String, u64)>,
+    pub(crate) group: String,
+    pub(crate) limit: u64,
+    pub(crate) partitions: Vec<(String, u64)>,
     pub(crate) cust_bytes: Option<u64>,
     pub(crate) install_scratch: Option<u64>,
+}
+
+pub(super) fn has_dynamic_ops<R: Read + Seek>(zip: &ZipArchive<R>) -> bool {
+    zip.file_names().flatten().any(|name| name.rsplit('/').next() == Some(OP_LIST))
 }
 
 fn read<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str, limit: u64) -> Result<Vec<u8>> {
@@ -53,13 +59,45 @@ fn read<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str, limit: u64) -> Resu
     Ok(bytes)
 }
 
+pub(super) fn cust_pool<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<Option<Metadata>> {
+    const TEMPLATE: &str = "unsparse_super_empty.img";
+    if zip.index_for_name(OP_LIST).is_none() || zip.index_for_name(TEMPLATE).is_none() || zip.index_for_name(UPDATER_SCRIPT).is_none() {
+        return Ok(None);
+    }
+    let script = read(zip, UPDATER_SCRIPT, MAX_UPDATER_SCRIPT)?;
+    let call = format!("update_dynamic_partitions(package_extract_file(\"{OP_LIST}\"),package_extract_file(\"{TEMPLATE}\"))");
+    let uses_template = String::from_utf8_lossy(&script).lines().filter(|line| !line.trim_start().starts_with('#'))
+        .flat_map(str::chars).filter(|ch| !ch.is_ascii_whitespace()).collect::<String>().contains(&call);
+    if !uses_template {
+        return Ok(None);
+    }
+    let template = skyward_lp::read_image_bytes(&read(zip, TEMPLATE, 1 << 20)?)?;
+    if !template.block_devices.iter().map(|device| device.partition_name.as_str()).eq(["system", "vendor", "cust"]) {
+        return Ok(None);
+    }
+    raphael::validate_cust_pool_template(&template)?;
+    Ok(Some(template))
+}
+
 pub(super) fn identify<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<RetrofitScript> {
+    if ["sgdisk", "vbmeta.img", UPDATER_SCRIPT, super::UPDATE_BINARY].into_iter().all(|name| zip.index_for_name(name).is_some()) {
+        let binary = zip.by_name(super::UPDATE_BINARY)?;
+        let small = binary.size() <= 64 << 10;
+        drop(binary);
+        if small {
+            let bytes = read(zip, super::UPDATE_BINARY, 64 << 10)?;
+            let script = String::from_utf8_lossy(&bytes);
+            if script.starts_with("#!") && ["/dev/block/sda", "--delete=30", "--delete=31", "--change-name=30:cust",
+                "--change-name=31:userdata", "+8G"].into_iter().all(|token| script.contains(token)) {
+                return Ok(RetrofitScript::LegacyCustResize);
+            }
+        }
+    }
     let script = if zip.index_for_name(UPDATER_SCRIPT).is_some() {
         String::from_utf8_lossy(&read(zip, UPDATER_SCRIPT, MAX_UPDATER_SCRIPT)?).into_owned()
     } else {
         String::new()
     };
-    ensure!(zip.index_for_name("sgdisk").is_none(), "a Raphael GPT expansion package is not a ROM and cannot be installed here");
     let mut op_lists = Vec::new();
     for name in zip.file_names() {
         let name = name?;
@@ -67,15 +105,12 @@ pub(super) fn identify<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<Retrof
             op_lists.push(name.into_owned());
         }
     }
-    if !op_lists.is_empty() || script.contains("update_dynamic_partitions(") || zip.index_for_name(HELPER).is_some() {
+    if !op_lists.is_empty() {
         let [ops] = op_lists.as_slice() else { bail!("expected exactly one Raphael dynamic partition operation list") };
-        let (dir, _) = ops.rsplit_once('/').context("unsupported Raphael dynamic package directory")?;
-        ensure!(matches!(dir, "System" | "image" | "super"), "unsupported Raphael dynamic package directory {dir}");
+        let prefix = ops.strip_suffix(OP_LIST).expect("matched the operation list basename");
         ensure!(script.contains(&format!("update_dynamic_partitions(package_extract_file(\"{ops}\"))")),
             "the updater does not use the recognized Raphael operation list");
-        ensure!(format!("{:x}", Sha256::digest(read(zip, HELPER, 4096)?)) == HELPER_DIGEST,
-            "unrecognized Raphael super_dummy helper");
-        let dummy = read(zip, &format!("{dir}/super_dummy.img"), 1 << 20)?;
+        let dummy = read(zip, &format!("{prefix}super_dummy.img"), 1 << 20)?;
         let template = skyward_lp::read_with(|offset, size| {
             let start = usize::try_from(offset)?;
             let end = start.checked_add(size).context("invalid LP template offset")?;
@@ -84,17 +119,28 @@ pub(super) fn identify<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<Retrof
         ensure!(raphael::legacy_backing_sizes(&template), "unsupported Raphael dynamic backing template");
         let mut plan = dynamic(&read(zip, ops, 64 << 10)?)?;
         for (name, size) in &plan.partitions {
-            let end = transfer(zip, &format!("{dir}/{name}"))?;
+            let end = transfer(zip, &format!("{prefix}{name}"))?;
             ensure!(end <= *size, "{name} transfer list writes through byte {end}, beyond its {size}-byte logical partition");
         }
-        if dir == "super" {
+        let compact: String = script.chars().filter(|ch| !ch.is_ascii_whitespace()).collect();
+        let names = zip.file_names().map(|name| name.map(|name| name.into_owned())).collect::<Result<Vec<_>, _>>()?;
+        for name in names {
+            let base = name.rsplit('/').next().unwrap_or_default();
+            if matches!(base, "cust.img" | "cust2.img") && ["/dev/block/bootdevice/by-name/cust", "/dev/block/by-name/cust"].iter()
+                .any(|destination| compact.contains(&format!("package_extract_file(\"{name}\",\"{destination}\")"))) {
+                let entry = zip.by_name(&name)?;
+                ensure!(entry.is_file() && !entry.is_symlink() && entry.size() > 0, "invalid Raphael CUST image");
+                plan.cust_bytes = Some(plan.cust_bytes.unwrap_or(0).max(entry.size()));
+            }
+        }
+        if prefix == "super/" {
             let cust = "install/firmware-update/cust.img";
             ensure!(script.contains("package_extract_dir(\"install\", \"/tmp/install\")")
                 && script.contains(&format!("package_extract_file(\"{cust}\", \"/dev/block/bootdevice/by-name/cust\")")),
                 "unrecognized Raphael super ROM scratch or physical CUST write");
             let entry = zip.by_name(cust)?;
             ensure!(entry.is_file() && !entry.is_symlink() && entry.size() > 0, "invalid Raphael CUST image");
-            plan.cust_bytes = Some(entry.size());
+            plan.cust_bytes = Some(plan.cust_bytes.unwrap_or(0).max(entry.size()));
             drop(entry);
             let mut bytes = 0u64;
             for index in 0..zip.len() {
@@ -162,7 +208,18 @@ fn dynamic(bytes: &[u8]) -> Result<Dynamic> {
     Ok(Dynamic { group: group.to_string(), limit, partitions, cust_bytes: None, install_scratch: None })
 }
 
+#[cfg(test)]
 impl Dynamic {
+    fn check_allocation(&self, mut planned: Metadata) -> Result<Metadata> {
+        planned.groups = vec![Group { name: self.group.clone(), maximum_size: self.limit }];
+        planned.partitions.clear();
+        for (name, size) in &self.partitions {
+            planned.partitions.push(Partition { name: name.clone(), attributes: ATTR_READONLY, group: 0, extents: Vec::new() });
+            planned.resize(name, *size).with_context(|| format!("Raphael logical {name}: need {size} bytes on this layout"))?;
+        }
+        Ok(planned)
+    }
+
     pub(crate) fn check(&self, current: Metadata, capacities: [u64; 2]) -> Result<()> {
         let bootstrap = raphael::is_empty_layout(&current, capacities);
         if !bootstrap {
@@ -170,7 +227,7 @@ impl Dynamic {
         }
         ensure!(current.geometry.metadata_slot_count == 2 && u64::from(current.geometry.logical_block_size) == BLOCK
             && current.damaged.is_empty(), "unexpected or damaged Raphael LP geometry");
-        let mut planned = match capacities {
+        let planned = match capacities {
             raphael::LEGACY_CAPACITIES => {
                 ensure!(raphael::legacy_backing_sizes(&current), "unrecognized Raphael legacy logical partition table");
                 current
@@ -178,17 +235,12 @@ impl Dynamic {
             raphael::EXPANDED_CAPACITIES => raphael::expand_legacy_backing_sizes(&current, capacities)?.unwrap_or(current),
             _ => bail!("unsupported Raphael backing capacities: system {} bytes, vendor {} bytes", capacities[0], capacities[1]),
         };
-        planned.groups = vec![Group { name: self.group.clone(), maximum_size: self.limit }];
-        planned.partitions.clear();
-        for (name, size) in &self.partitions {
-            planned.partitions.push(Partition { name: name.clone(), attributes: ATTR_READONLY, group: 0, extents: Vec::new() });
-            planned.resize(name, *size).with_context(|| format!("Raphael logical {name}: need {size} bytes on this layout"))?;
-        }
-        raphael::validate(&planned, capacities)
+        raphael::validate(&self.check_allocation(planned)?, capacities)
     }
 }
 
-pub(crate) fn check_static(required: [u64; 2], capacities: [u64; 2]) -> Result<()> {
+#[cfg(test)]
+fn check_static(required: [u64; 2], capacities: [u64; 2]) -> Result<()> {
     ensure!(matches!(capacities, raphael::LEGACY_CAPACITIES | raphael::EXPANDED_CAPACITIES),
         "unsupported Raphael backing capacities: system {} bytes, vendor {} bytes", capacities[0], capacities[1]);
     for ((name, required), capacity) in ["system", "vendor"].into_iter().zip(required).zip(capacities) {
@@ -259,6 +311,55 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires the original EvolutionX ZIP, opened read-only"]
+    fn evolutionx_cust_pool_uses_the_original_zip() -> Result<()> {
+        let root = std::env::var_os("SKYWARD_RAPHAEL_ROM_DIR").context("set SKYWARD_RAPHAEL_ROM_DIR")?;
+        let path = std::path::PathBuf::from(root).join("EvolutionX-16.0-20260710-raphael-11.9-Official.zip");
+        let open = || std::fs::File::open(&path).map(std::io::BufReader::new);
+        let (dynamic_marker, preparation) = super::super::raphael_script(open()?)?;
+        assert!(dynamic_marker);
+        let RetrofitScript::CustPool(template) = preparation else { bail!("EvolutionX did not select the CUST pool") };
+        let mut zip = super::super::open_zip(open()?)?;
+        let plan = dynamic(&read(&mut zip, OP_LIST, 64 << 10)?)?;
+        assert_eq!(plan.partitions.iter().map(|(_, bytes)| bytes).sum::<u64>(), 6_297_006_080);
+        assert!(plan.check_allocation(fixture()).is_err());
+        let allocated = plan.check_allocation(template.clone())?;
+        raphael::validate_installed(&allocated, &raphael::CUST_POOL_CAPACITIES)?;
+        assert!(allocated.partitions.iter().flat_map(|partition| &partition.extents)
+            .any(|extent| matches!(extent, Extent::Linear { device: 2, .. })));
+        for (name, expected_cust) in [("Raphael_MIUI14_3.8_by_KameYuki.zip", false), ("Raphael_ColorOS16.0.7.200.PLZ110_dynamic_Test16.zip", true)] {
+            let package = path.with_file_name(name);
+            let (true, RetrofitScript::Dynamic(legacy)) = super::super::raphael_script(std::io::BufReader::new(std::fs::File::open(package)?))? else {
+                bail!("{name} did not select the independent CUST preparation");
+            };
+            assert_eq!(legacy.cust_bytes.is_some(), expected_cust, "{name}");
+            let mut capacities = raphael::CUST_POOL_CAPACITIES;
+            if expected_cust {
+                capacities[2] = raphael::EXPANDED_CUST_BYTES;
+            }
+            let changes = raphael::independent_cust_ota_changes([&allocated, &allocated], capacities,
+                &legacy.group, legacy.limit, &legacy.partitions)?;
+            assert!(changes.clear_cust_header, "{name}");
+            assert!(changes.tables.iter().all(|slot| slot.as_ref().is_some_and(|metadata| raphael::is_empty_layout(metadata, raphael::LEGACY_CAPACITIES))));
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires the original crDroid ZIP, opened read-only"]
+    fn crdroid_cust_pool_uses_the_original_zip() -> Result<()> {
+        let root = std::env::var_os("SKYWARD_RAPHAEL_ROM_DIR").context("set SKYWARD_RAPHAEL_ROM_DIR")?;
+        let path = std::path::PathBuf::from(root).join("crDroidAndroid-16.0-20260831-raphael-v12.11.zip");
+        let open = || std::fs::File::open(&path).map(std::io::BufReader::new);
+        let (true, RetrofitScript::CustPool(template)) = super::super::raphael_script(open()?)? else {
+            bail!("crDroid did not select the CUST pool");
+        };
+        let mut zip = super::super::open_zip(open()?)?;
+        let allocated = dynamic(&read(&mut zip, OP_LIST, 64 << 10)?)?.check_allocation(template)?;
+        raphael::validate_installed(&allocated, &raphael::CUST_POOL_CAPACITIES)
+    }
+
+    #[test]
     fn dynamic_rom_may_span_both_backing_devices_but_not_exceed_the_layout() {
         let plan = dynamic(b"remove_all_groups\nadd_group raphael_dynamic_partitions 5364514816\nadd system raphael_dynamic_partitions\nadd vendor raphael_dynamic_partitions\nresize system 3980472320\nresize vendor 692764672\n").unwrap();
         assert!(plan.check(fixture(), raphael::LEGACY_CAPACITIES).is_ok());
@@ -315,6 +416,8 @@ mod tests {
             super::super::retrofit_script(open())
         };
         for name in ["Raphael_MIUI14_3.8_by_KameYuki.zip", "Raphael_HyperOS2_R8.7_KameYuki.zip", "Raphael_HyperOS4.0.0.16_V2.5_KameYuki.zip", "Raphael_ColorOS16.0.7.200.PLZ110_dynamic_Test16.zip"] {
+            let input = BufReader::new(File::open(root.join(name)).unwrap());
+            assert!(super::super::raphael_script(input).unwrap().0, "{name}");
             let script = inspect(name).unwrap_or_else(|error| panic!("{name}: {error:#}"));
             script.check_waiting_for_rom(true).unwrap();
             script.check_profile(true, false).unwrap();
@@ -345,6 +448,7 @@ mod tests {
             assert_eq!(check_static(required, raphael::LEGACY_CAPACITIES).is_ok(), fits_stock, "{name}");
             check_static(required, raphael::EXPANDED_CAPACITIES).unwrap();
         }
-        assert!(inspect("K20PRO扩容SYSTEM至6GB.zip").unwrap_err().to_string().contains("GPT expansion"));
+        assert_eq!(inspect("K20PRO扩容SYSTEM至6GB.zip").unwrap(), RetrofitScript::Ordinary);
+        assert_eq!(inspect("K20P扩容cust至8GB.zip").unwrap(), RetrofitScript::LegacyCustResize);
     }
 }

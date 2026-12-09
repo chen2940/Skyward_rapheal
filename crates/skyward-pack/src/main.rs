@@ -10,6 +10,7 @@ mod avb;
 mod described;
 mod raphael_kernel;
 mod raphael_radio;
+mod raphael_media;
 
 const RAPHAEL_RETROFIT_BASE: &str = "4161f9f59b510d5dac34d1e21138e9f904aab0f9ad4b86664ff908ec8e84b8bf";
 const RAPHAEL_STOCK_BASE: &str = "4f75a633c527229d5b71603429880a595bbdb1b90ebb2eb5f94f834dd0a2a90d";
@@ -94,6 +95,14 @@ enum Cmd {
         /// Bundle the standalone WLAN supplicant and its license notices.
         #[arg(long, num_args = 2, value_names = ["BINARY", "LICENSES"])]
         wlan_supplicant: Option<Vec<PathBuf>>,
+        /// Bundle the trusted launcher for separately installed AERA Browser packages.
+        #[arg(long)]
+        aera_browser_jail: Option<PathBuf>,
+        #[arg(long, num_args = 5, value_names = ["FFMPEG", "FFMPEG_LICENSE", "TINYPLAY", "TINYALSA_LICENSE", "FFPROBE"])]
+        media_decoder: Option<Vec<PathBuf>>,
+        /// Bundle the signed stock ADSP images and board-specific amplifier firmware.
+        #[arg(long, requires = "media_decoder")]
+        raphael_media_firmware: Option<PathBuf>,
         #[arg(long)]
         raphael_radio_runtime: Option<PathBuf>,
         /// Replace the kernel and device trees in a Raphael retrofit image.
@@ -168,8 +177,11 @@ fn main() -> Result<()> {
             img.kernel = BootImage::read(&kernel)?.kernel;
             write(&out, &img, &img.to_bytes()?)
         }
-        Cmd::Recovery { stock, binary, system_init, config, font, font_license, mono, mono_license, ramdisk_lzma, keep_boot_build_properties, wlan_supplicant, raphael_radio_runtime, raphael_kernel_artifacts, raphael_stock_recovery, out } => {
+        Cmd::Recovery { stock, binary, system_init, config, font, font_license, mono, mono_license, ramdisk_lzma, keep_boot_build_properties, wlan_supplicant, aera_browser_jail, media_decoder, raphael_media_firmware, raphael_radio_runtime, raphael_kernel_artifacts, raphael_stock_recovery, out } => {
             let size = partition_size(&stock)?;
+            let avb_source = raphael_stock_recovery.as_deref().unwrap_or(&stock);
+            let rollback_index = avb::stock_rollback_index(File::open(avb_source)?, partition_size(avb_source)?)
+                .with_context(|| format!("read AVB rollback index from {}", avb_source.display()))?;
             let mut build_properties = Vec::new();
             if keep_boot_build_properties && raphael_stock_recovery.is_none() {
                 build_properties = avb::stock_boot_properties(File::open(&stock)?, size)
@@ -215,6 +227,7 @@ fn main() -> Result<()> {
                 anyhow::bail!("{} holds {}, which is not a stock recovery", stock.display(), e.name);
             }
             let read = |p: &PathBuf| std::fs::read(p).with_context(|| format!("read {}", p.display()));
+            let raphael = cfg.raphael_image();
             let device = cfg.device;
             ensure!(!device.ab || system_init.is_some(), "--system-init is required for an A/B recovery");
             if img.header_version() == 1 {
@@ -247,6 +260,20 @@ fn main() -> Result<()> {
                 rd.add("system/bin/skyward-wpa_supplicant", 0o755, read(&files[0])?)?;
                 rd.add("skyward/wlan-licenses.txt", 0o644, read(&files[1])?)?;
             }
+            if let Some(files) = media_decoder {
+                rd.add("system/bin/skyward-ffprobe", 0o755, read(&files[4])?)?;
+                rd.add("system/bin/skyward-ffmpeg", 0o755, read(&files[0])?)?;
+                rd.add("skyward/ffmpeg-LGPL-2.1.txt", 0o644, read(&files[1])?)?;
+                rd.add("system/bin/skyward-tinyplay", 0o755, read(&files[2])?)?;
+                rd.add("skyward/tinyalsa-LICENSE.txt", 0o644, read(&files[3])?)?;
+            }
+            if let Some(jail) = aera_browser_jail {
+                rd.add("system/bin/skyward-aera-browser-jail", 0o755, read(&jail)?)?;
+            }
+            if let Some(firmware) = raphael_media_firmware {
+                ensure!(raphael, "Raphael media firmware requires a Raphael profile");
+                raphael_media::pack(&mut rd, &firmware)?;
+            }
             rd.add(paths::CONFIG, 0o644, read(&config)?)?;
             rd.add(paths::FONT, 0o644, read(&font)?)?;
             if let Some(font_license) = font_license {
@@ -278,7 +305,7 @@ fn main() -> Result<()> {
                 raphael_kernel::replace_payload(&mut img, &artifacts)?;
             }
             let bytes = img.to_bytes()?;
-            write(&out, &img, &avb::footed(&bytes, "recovery", size, &Sha256::digest(&bytes), &build_properties)?)
+            write(&out, &img, &avb::footed(&bytes, "recovery", size, &Sha256::digest(&bytes), &build_properties, rollback_index)?)
         }
         Cmd::Stock { config, out } => {
             let stock = skyward_config::DeviceConfig::load(&config)?.stock.with_context(|| format!("{} names no stock build", config.display()))?;

@@ -94,7 +94,12 @@ fn palette(t: &Theme) -> Palette {
 
 /// The colour of the page under the list.
 pub fn page(t: &Theme) -> Rgba {
-    palette(t).page.with_alpha(t.pal.bg.a)
+    if t.pal.bg.a == 0 { t.pal.bg } else { palette(t).page }
+}
+
+pub(crate) fn overlay(theme: &Theme) -> Rgba {
+    let background = page(theme);
+    if background.a == 0 { background.with_alpha(theme.pal.card.a) } else { background }
 }
 
 /// What a file holds, as its icon shows it.
@@ -241,7 +246,7 @@ pub fn row(c: &mut Canvas, t: &Theme, f: &Fonts, l: Lang, e: &FileRow, now: i64,
             FileKind::Special => FileType::Other,
             _ => file_type(&e.name),
         };
-        file_icon(c, f, ix, iy, size, p.page, kind);
+        file_icon(c, f, ix, iy, size, kind);
     }
     let (x, w) = (m.dp(TEXT_X_DP), name_width(t));
     let lines = name_lines(&f.heading, m.dp(NAME_DP), &e.name, w);
@@ -277,15 +282,19 @@ fn folder_icon(c: &mut Canvas, x: f32, y: f32, size: f32) {
 
 /// A file 40 units square scaled to `size`: a sheet with its top right
 /// corner folded down, in the colour of what the file holds, and a sign of
-/// that in white; `page` is the colour around it.
-fn file_icon(c: &mut Canvas, f: &Fonts, x: f32, y: f32, size: f32, page: Rgba, kind: FileType) {
+/// that in white.
+fn file_icon(c: &mut Canvas, f: &Fonts, x: f32, y: f32, size: f32, kind: FileType) {
     let u = size / 40.0;
     let at = |v: f32, w: f32| (x + v * u, y + w * u);
     let color = sheet(kind);
-    c.fill_round_rect(x + 4.0 * u, y, 32.0 * u, 40.0 * u, 8.0 * u, color);
-    // The corner cut away along the fold, and the flap folded down over the
-    // sheet, its inner corner rounded.
-    c.fill_convex(&[at(25.5, -0.5), at(36.5, -0.5), at(36.5, 10.5)], page);
+    let mut outline = vec![at(26.0, 0.0), at(36.0, 10.0)];
+    for (cx, cy, start) in [(28.0, 32.0, 0.0), (12.0, 32.0, 1.0), (12.0, 8.0, 2.0)] {
+        outline.extend((0..=6).map(|step| {
+            let angle = FRAC_PI_2 * (start + step as f32 / 6.0);
+            at(cx + 8.0 * angle.cos(), cy + 8.0 * angle.sin())
+        }));
+    }
+    c.fill_convex(&outline, color);
     let mut flap = vec![at(25.0, 0.0), at(26.0, 0.0), at(36.0, 10.0), at(36.0, 11.0)];
     flap.extend((0..=8).map(|k| {
         let a = FRAC_PI_2 * (1.0 + k as f32 / 8.0);
@@ -460,7 +469,7 @@ pub fn strip(t: &Theme, f: &Fonts, top: &str, folder: &str) -> Pinned {
     for (k, (name, &w)) in names.iter().zip(&widths).enumerate() {
         let here = k + 1 == names.len();
         let (fill, ink) = if here { (p.here, p.here_text) } else { (p.pill, p.pill_text) };
-        c.fill_round_rect(x, top, w, h, h / 2.0, fill);
+        c.fill_round_rect(x, top, w, h, h / 2.0, fill.with_alpha(t.pal.search.a));
         c.text_center(&f.value, name, x + w / 2.0, top + h / 2.0, px, ink);
         if !here {
             hits.push(Hit { rect: Rect::new(x, top, w, h), action: Action::OpenAncestor(k) });
@@ -553,6 +562,19 @@ mod tests {
     ];
 
     #[test]
+    fn the_folded_corner_leaves_the_surface_untouched() {
+        let fonts = crate::font::bundled();
+        for background in [Rgba::rgb(19, 159, 92).with_alpha(0), Rgba::rgb(19, 159, 92), Rgba::rgb(230, 145, 61).with_alpha(144)] {
+            let mut canvas = Canvas::filled(80, 80, background);
+            file_icon(&mut canvas, &fonts, 0.0, 0.0, 80.0, FileType::Text);
+            let pixel = |x: usize, y: usize| &canvas.data[(y * 80 + x) * 4..][..4];
+            assert_eq!(pixel(66, 7), [background.r, background.g, background.b, background.a]);
+            assert_ne!(pixel(65, 19), pixel(66, 7));
+            assert_eq!(pixel(65, 19)[3], 255);
+        }
+    }
+
+    #[test]
     fn each_type_has_an_icon_of_its_own() {
         let f = crate::font::bundled();
         let drawn: Vec<Canvas> = KINDS
@@ -560,7 +582,7 @@ mod tests {
             .map(|&kind| {
                 let mut c = Canvas::new(140, 140);
                 c.clear(WHITE);
-                file_icon(&mut c, &f, 0.0, 0.0, 140.0, WHITE, kind);
+                file_icon(&mut c, &f, 0.0, 0.0, 140.0, kind);
                 c
             })
             .collect();
@@ -580,7 +602,7 @@ mod tests {
         let mut c = Canvas::new(side, side);
         let page = Rgba::rgb(0, 0, 0);
         c.clear(page);
-        file_icon(&mut c, f, 0.0, 0.0, side as f32, page, kind);
+        file_icon(&mut c, f, 0.0, 0.0, side as f32, kind);
         let (mut l, mut t, mut r, mut b) = (u32::MAX, u32::MAX, 0, 0);
         for (i, p) in c.data.chunks(4).enumerate() {
             if p[..3].iter().all(|&v| v > 230) {

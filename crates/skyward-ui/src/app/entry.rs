@@ -76,6 +76,58 @@ impl App {
         self.open(Screen::Editor);
     }
 
+    pub fn set_aera_catalog(&mut self, catalog: Result<AeraCatalog, String>) {
+        if self.screen() == Screen::AeraCatalog {
+            self.state.aera_catalog = Some(catalog);
+            self.refresh();
+        }
+    }
+
+    pub fn aera_review(&mut self, title: String, version: String) {
+        self.review_aera(title, version, false);
+    }
+
+    pub fn review_aera(&mut self, title: String, version: String, browser: bool) {
+        self.state.aera = Some(AeraPage { title, body: version, ..Default::default() });
+        self.state.aera_review = true;
+        self.state.aera_browser_review = browser;
+        self.state.aera_browser = None;
+        self.open(Screen::Aera);
+    }
+
+    pub fn aera_page(&mut self, page: AeraPage) {
+        if self.screen() != Screen::Aera { return }
+        self.state.aera = Some(page);
+        self.state.aera_review = false;
+        self.refresh();
+    }
+
+    pub(super) fn start_media(&mut self, entry: FileRow, kind: crate::media::Kind) {
+        self.state.audio = (kind == crate::media::Kind::Audio).then(|| audio::Audio::new(&self.state.files, &entry.name));
+        self.state.media = Some(crate::media::View { name: entry.name, kind, frame: None, status: None, photo: Default::default(), movie: Default::default() });
+        self.open(Screen::Media);
+    }
+
+    pub(super) fn movie_frame(&self) -> Option<&crate::media::Frame> {
+        self.state.media.as_ref().filter(|view| self.screen() == Screen::Media && view.kind == crate::media::Kind::Video)?.frame.as_ref()
+    }
+
+    pub fn media_frame(&mut self, frame: crate::media::Frame) {
+        if self.screen() == Screen::Media && let Some(view) = &mut self.state.media {
+            let first = view.frame.is_none();
+            view.frame = Some(frame);
+            self.layer = None;
+            if first { self.refresh() } else { self.redraw() }
+        }
+    }
+
+    pub fn media_status(&mut self, status: String) {
+        if self.screen() == Screen::Media && let Some(view) = &mut self.state.media {
+            view.status = Some(status);
+            self.refresh();
+        }
+    }
+
     /// How writing the file the editor page shows went: done, it stands as
     /// saved; or why not.
     pub fn text_saved(&mut self, outcome: Result<(), String>, now: u64) {

@@ -9,6 +9,10 @@ use skyward_binder::{service, status};
 pub const SERVICE: &str = "android.hardware.security.keymint.IKeyMintDevice/default";
 
 const DEVICE: &str = "android.hardware.security.keymint.IKeyMintDevice";
+const COMPAT_SERVICE: &str = "android.security.compat";
+const COMPAT_INTERFACE: &str = "android.security.compat.IKeystoreCompatService";
+const GET_KEYMINT_DEVICE: u32 = 1;
+const TRUSTED_ENVIRONMENT: i32 = 1;
 const OPERATION: &str = "android.hardware.security.keymint.IKeyMintOperation";
 
 const GET_HARDWARE_INFO: u32 = 1;
@@ -123,6 +127,7 @@ pub struct Hardware {
 /// The phone's key service, as this program talks to it.
 pub struct KeyMint<'a> {
     device: Handle<'a>,
+    compat_hardware: Option<&'a Binder>,
 }
 
 impl<'a> KeyMint<'a> {
@@ -130,11 +135,44 @@ impl<'a> KeyMint<'a> {
     pub fn open(binder: &'a Binder) -> Result<KeyMint<'a>> {
         let device = service::find(binder, SERVICE)?
             .with_context(|| format!("{SERVICE} is not running; the phone's key service has to be started first"))?;
-        Ok(KeyMint { device })
+        Ok(KeyMint { device, compat_hardware: None })
+    }
+
+    pub fn open_compat(binder: &'a Binder, hardware: &'a Binder, sdk: u32) -> Result<Self> {
+        let service = service::find_in_system(binder, COMPAT_SERVICE, sdk)?
+            .context("the ROM's Keymaster compatibility service is not running")?;
+        let mut call = Parcel::system_call(COMPAT_INTERFACE);
+        call.i32(TRUSTED_ENVIRONMENT);
+        let reply = service.transact(GET_KEYMINT_DEVICE, &call).context("request the ROM's Keymaster adapter")?;
+        let mut read = reply.read();
+        status::ok(&mut read).context("request the ROM's Keymaster adapter")?;
+        let handle = read.object()?.context("the ROM's Keymaster adapter found no TEE")?;
+        let device = Handle::hold(binder, handle)?;
+        Ok(Self { device, compat_hardware: Some(hardware) })
+    }
+
+    pub(crate) fn verify_credential(&self, slot: u32, enrolled: &[u8], password: &[u8]) -> Result<Token> {
+        use crate::gatekeeper::Gatekeeper;
+        if let Some(hardware) = self.compat_hardware {
+            return Gatekeeper::open_hardware(hardware)?.verify(slot, enrolled, password);
+        }
+        let (binder, hardware) = (Binder::open()?, Binder::hardware()?);
+        Gatekeeper::open(&binder, &hardware)?.verify(slot, enrolled, password)
+    }
+
+    fn adapter_blob<'blob>(&self, blob: &'blob [u8]) -> Result<&'blob [u8]> {
+        match self.compat_hardware {
+            Some(_) => crate::keymaster::legacy_hardware_blob(blob),
+            None => Ok(blob),
+        }
+    }
+
+    fn call(&self, interface: &str) -> Parcel {
+        if self.compat_hardware.is_some() { Parcel::system_call(interface) } else { Parcel::call(interface) }
     }
 
     pub fn hardware(&self) -> Result<Hardware> {
-        let reply = self.device.transact(GET_HARDWARE_INFO, &Parcel::call(DEVICE)).context("ask the key service about itself")?;
+        let reply = self.device.transact(GET_HARDWARE_INFO, &self.call(DEVICE)).context("ask the key service about itself")?;
         let mut read = reply.read();
         status::ok(&mut read).context("ask the key service about itself")?;
         let end = read.structure()?;
@@ -153,6 +191,9 @@ impl<'a> KeyMint<'a> {
     /// secure world: what comes back is wrapped again, for the hardware to
     /// unwrap as it reads and writes.
     pub fn ephemeral_storage_key(&self, key: &[u8]) -> Result<Vec<u8>> {
+        if let Some(hardware) = self.compat_hardware {
+            return crate::keymaster::Keymaster::open(hardware)?.export_storage_key(key);
+        }
         match self.convert(key) {
             Err(e) if status::refused_with(&e) == Some(KEY_REQUIRES_UPGRADE) => {
                 // As with a key that decrypts, the key is renewed for the
@@ -167,7 +208,7 @@ impl<'a> KeyMint<'a> {
     }
 
     fn convert(&self, key: &[u8]) -> Result<Vec<u8>> {
-        let mut call = Parcel::call(DEVICE);
+        let mut call = self.call(DEVICE);
         call.blob(key);
         let reply = self.device.transact(CONVERT_STORAGE_KEY, &call).context("make a storage key for this start")?;
         let mut read = reply.read();
@@ -178,8 +219,8 @@ impl<'a> KeyMint<'a> {
     /// What the key service says a key may be used for: each entry is a tag
     /// and the number or length that came with it.
     pub fn authorizations(&self, key_blob: &[u8], app_id: &[u8]) -> Result<Vec<(i32, i64)>> {
-        let mut call = Parcel::call(DEVICE);
-        call.blob(key_blob);
+        let mut call = self.call(DEVICE);
+        call.blob(self.adapter_blob(key_blob)?);
         call.blob(app_id);
         call.blob(&[]);
         let reply = self.device.transact(GET_KEY_CHARACTERISTICS, &call).context("ask what the key may be used for")?;
@@ -213,6 +254,7 @@ impl<'a> KeyMint<'a> {
     /// something that looks like a key. A key guarded by a screen lock
     /// takes the note the secure world wrote when it was answered.
     pub fn gcm_decrypt(&self, key_blob: &[u8], app_id: &[u8], nonce: &[u8], body: &[u8], note: Option<&Token>) -> Result<Vec<u8>> {
+        let key_blob = self.adapter_blob(key_blob)?;
         let operation = match self.begin(key_blob, app_id, nonce, note) {
             Ok(operation) => operation,
             Err(e) if status::refused_with(&e) == Some(KEY_REQUIRES_UPGRADE) => {
@@ -255,7 +297,7 @@ impl<'a> KeyMint<'a> {
 
     /// Open a decryption with the key service and keep hold of it.
     fn begin(&self, key_blob: &[u8], app_id: &[u8], nonce: &[u8], note: Option<&Token>) -> Result<Handle<'a>> {
-        let mut call = Parcel::call(DEVICE);
+        let mut call = self.call(DEVICE);
         call.i32(PURPOSE_DECRYPT);
         call.blob(key_blob);
         Self::gcm_params(&mut call, app_id, nonce);
@@ -289,7 +331,7 @@ impl<'a> KeyMint<'a> {
     /// build. What it is bound to has to be given again, as `params` write
     /// it, or the service cannot tell it is the right key.
     fn upgrade(&self, key_blob: &[u8], params: impl FnOnce(&mut Parcel)) -> Result<Vec<u8>> {
-        let mut call = Parcel::call(DEVICE);
+        let mut call = self.call(DEVICE);
         call.blob(key_blob);
         params(&mut call);
         let reply = self.device.transact(UPGRADE_KEY, &call).context("renew the key")?;
@@ -299,7 +341,7 @@ impl<'a> KeyMint<'a> {
     }
 
     fn update(&self, operation: &Handle, input: &[u8]) -> Result<Vec<u8>> {
-        let mut call = Parcel::call(OPERATION);
+        let mut call = self.call(OPERATION);
         call.blob(input);
         call.none();
         call.none();
@@ -310,7 +352,7 @@ impl<'a> KeyMint<'a> {
     }
 
     fn finish(&self, operation: &Handle) -> Result<Vec<u8>> {
-        let mut call = Parcel::call(OPERATION);
+        let mut call = self.call(OPERATION);
         call.opt_blob(None);
         call.opt_blob(None);
         call.none();
@@ -323,7 +365,7 @@ impl<'a> KeyMint<'a> {
     }
 
     fn abort(&self, operation: &Handle) -> Result<()> {
-        let reply = operation.transact(ABORT, &Parcel::call(OPERATION)).context("drop the decryption")?;
+        let reply = operation.transact(ABORT, &self.call(OPERATION)).context("drop the decryption")?;
         status::ok(&mut reply.read()).context("drop the decryption")
     }
 
@@ -333,7 +375,7 @@ impl<'a> KeyMint<'a> {
     /// unwrap, as one made under another build or bound to something not
     /// given back to it is, apart from one that merely decrypts to nothing.
     pub fn usable(&self, key_blob: &[u8], app_id: &[u8]) -> Result<()> {
-        let operation = self.begin(key_blob, app_id, &[0; NONCE_BYTES], None)?;
+        let operation = self.begin(self.adapter_blob(key_blob)?, app_id, &[0; NONCE_BYTES], None)?;
         self.abort(&operation)
     }
 }

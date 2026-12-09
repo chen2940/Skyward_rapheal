@@ -1,6 +1,12 @@
 # The stock HALs use private Binder and volatile storage. Expose only a
 # read-only mapping of the secure-storage partition to the QSEE listeners.
 set -eu
+modern=0
+if [ "${1:-}" = --modern ]; then
+    modern=1
+    recovery_pid=$2
+    shift 2
+fi
 export PATH=/system/bin:/vendor/bin
 umask 077
 base=$(mktemp -d /tmp/skyward-key.XXXXXX)
@@ -31,6 +37,10 @@ trap cleanup EXIT
 trap 'trap - EXIT; cleanup; exit 1' TERM HUP INT
 
 system=/system_root/system
+hardware_manager="$system/bin/hwservicemanager"
+if [ "$modern" = 1 ] && [ -x /system_ext/bin/hwservicemanager ]; then
+    hardware_manager=/system_ext/bin/hwservicemanager
+fi
 property_from() {
     awk -F= -v name="$1" '$1 == name { print $2; exit }' "$2"
 }
@@ -38,7 +48,7 @@ has_runtime() {
     [ -r "$system/build.prop" ] &&
     [ -d "$system/etc" ] &&
     [ -x "$system/bin/servicemanager" ] &&
-    [ -x "$system/bin/hwservicemanager" ] &&
+    [ -x "$hardware_manager" ] &&
     { [ -x "$system/apex/com.android.runtime/bin/linker64" ] ||
       [ -f "$system/apex/com.android.runtime.apex" ]; }
 }
@@ -106,11 +116,16 @@ else
 fi
 mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /apex
 mount_apex "$system/apex/com.android.runtime" /apex/com.android.runtime
+if [ "$modern" = 1 ]; then
+    mount_apex "$system/apex/com.android.i18n" /apex/com.android.i18n
+fi
 test -x /apex/com.android.runtime/bin/linker64
 test -d /apex/com.android.runtime/lib64/bionic
 vndk=com.android.vndk.current
 vndk_base="$system/apex"
-vndk_version=$(property_from ro.vndk.version /vendor/default.prop)
+vndk_props=/vendor/default.prop
+if [ ! -f "$vndk_props" ]; then vndk_props=/vendor/build.prop; fi
+vndk_version=$(property_from ro.vndk.version "$vndk_props")
 case "$vndk_version" in
     ''|*[!0-9]*) ;;
     *)
@@ -144,7 +159,7 @@ done
 
 ssd_node=$(losetup -r -s -f /dev/block/bootdevice/by-name/ssd)
 mkdir "$base/original-dev"
-mount --bind /dev "$base/original-dev"
+mount -o rbind /dev "$base/original-dev"
 ssd_node="$base/original-dev/block/${ssd_node##*/}"
 if [ -n "$system_node" ]; then system_node="$base/original-dev/block/${system_node##*/}"; fi
 mount -t tmpfs -o mode=0755 tmpfs /dev
@@ -195,6 +210,12 @@ mount -t tmpfs -o mode=0755,size=16m,nosuid,nodev,noexec tmpfs /data
 linker=/apex/com.android.runtime/bin/linker64
 system_lib=/apex/com.android.runtime/lib64/bionic:$system/lib64:$system/lib64/bootstrap
 vendor_lib=/apex/com.android.runtime/lib64/bionic:/vendor/lib64:$vndk_lib:$system/lib64:$system/lib64/bootstrap
+keymaster=/vendor/bin/hw/android.hardware.keymaster@4.0-service-qti
+if [ "$modern" = 1 ]; then
+    system_lib="$system_lib:/system_ext/lib64:/apex/com.android.i18n/lib64"
+    vendor_lib="$vendor_lib:/system_ext/lib64:/apex/com.android.i18n/lib64"
+    keymaster=/vendor/bin/hw/android.hardware.keymaster@4.1-service-qti
+fi
 start() {
     libraries=$1
     shift
@@ -204,7 +225,7 @@ start() {
     echo "Raphael Keymaster helper: $1 (pid $child)"
 }
 start "$system_lib" "$system/bin/servicemanager"
-start "$system_lib" "$system/bin/hwservicemanager"
+start "$system_lib" "$hardware_manager"
 start "$vendor_lib" /vendor/bin/vndservicemanager /dev/vndbinder
 sleep 1
 start "$vendor_lib" /vendor/bin/qseecomd
@@ -214,8 +235,15 @@ for second in 1 2 3 4 5 6 7 8; do
     sleep 1
 done
 test "$(getprop vendor.sys.listeners.registered)" = true
-start "$vendor_lib" /vendor/bin/hw/android.hardware.keymaster@4.0-service-qti
+start "$vendor_lib" "$keymaster"
+keymaster_pid=$child
 start "$vendor_lib" /vendor/bin/hw/android.hardware.gatekeeper@1.0-service-qti
+gatekeeper_pid=$child
+if [ "$modern" = 1 ]; then
+    mkdir -p /data/misc/keystore
+    start "$system_lib" "$system/bin/keystore2" /data/misc/keystore
+    keystore_pid=$child
+fi
 for child in $children; do
     if ! kill -0 "$child" 2>/dev/null; then
         status=0
@@ -224,4 +252,13 @@ for child in $children; do
         exit 1
     fi
 done
+if [ "$modern" = 1 ]; then
+    while kill -0 "$recovery_pid" 2>/dev/null; do
+        for child in "$keymaster_pid" "$gatekeeper_pid" "$keystore_pid"; do
+            kill -0 "$child" 2>/dev/null || exit 1
+        done
+        sleep 1
+    done
+    exit 0
+fi
 wait

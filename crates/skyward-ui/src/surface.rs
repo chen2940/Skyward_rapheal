@@ -1,6 +1,46 @@
 use crate::canvas::Canvas;
 use anyhow::Result;
 
+#[cfg(any(target_os = "android", test))]
+#[derive(Default)]
+struct DamageHistory {
+    viewport: Option<crate::geom::Rect>,
+    current: [bool; 3],
+}
+
+#[cfg(any(target_os = "android", test))]
+impl DamageHistory {
+    fn update(&mut self, slot: usize, damage: Option<crate::geom::Rect>) -> Option<crate::geom::Rect> {
+        if damage.is_none() || self.viewport != damage {
+            self.viewport = damage;
+            self.current = [false; 3];
+        }
+        let partial = self.current[slot];
+        self.current[slot] = true;
+        damage.filter(|_| partial)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn viewport_damage_requires_current_chrome_in_each_buffer() {
+    use crate::geom::Rect;
+    let mut history = DamageHistory::default();
+    let viewport = Some(Rect::new(10.0, 100.0, 300.0, 500.0));
+    for slot in 0..3 {
+        assert_eq!(history.update(slot, viewport), None);
+    }
+    for slot in 0..3 {
+        assert_eq!(history.update(slot, viewport), viewport);
+    }
+    assert_eq!(history.update(0, None), None);
+    assert_eq!(history.update(1, viewport), None);
+    let clipped = Some(Rect::new(10.0, 100.0, 300.0, 300.0));
+    assert_eq!(history.update(1, clipped), None);
+    assert_eq!(history.update(1, clipped), clipped);
+    assert_eq!(history.update(2, clipped), None);
+}
+
 /// A present target. The device backend scans out through KMS; the host
 /// preview backend encodes PNGs. Keeping the renderer behind this trait is
 /// what lets the whole UI be built and reviewed without the phone.
@@ -483,6 +523,7 @@ pub mod kms {
     pub struct KmsSurface {
         card: Card,
         bufs: [Buf; 3],
+        damage: DamageHistory,
         /// The buffer the next frame goes into.
         back: usize,
         /// A frame was committed whose flip has not come yet.
@@ -738,6 +779,7 @@ pub mod kms {
             let s = KmsSurface {
                 card,
                 bufs,
+                damage: DamageHistory::default(),
                 back: 1,
                 flipping: false,
                 synchronous,
@@ -864,17 +906,38 @@ pub mod kms {
         /// A display turned off comes on again with the frame, in the
         /// panel's preferred mode, as it first came up.
         fn present(&mut self, canvas: &Canvas) -> Result<()> {
+            self.present_damage(canvas, None)
+        }
+
+        fn settle(&mut self) -> Result<()> {
+            if self.flipping {
+                flipped(&self.card).context("flip")?;
+                self.flipping = false;
+            }
+            Ok(())
+        }
+    }
+
+    impl KmsSurface {
+        pub fn present_damage(&mut self, canvas: &Canvas, damage: Option<crate::geom::Rect>) -> Result<()> {
             if (canvas.w, canvas.h) != (self.w, self.h) {
                 return Err(anyhow!("canvas {}x{} does not match the display {}x{}", canvas.w, canvas.h, self.w, self.h));
             }
+            let damage = self.damage.update(self.back, damage.filter(|rect| self.power == Power::On && rect.w > 0.0 && rect.h > 0.0));
+            let (left, top, right, bottom) = damage.map_or((0, 0, self.w as usize, self.h as usize), |rect| (
+                (rect.x.round() as usize).min(self.w as usize),
+                (rect.y.round() as usize).min(self.h as usize),
+                ((rect.x + rect.w).round() as usize).min(self.w as usize),
+                ((rect.y + rect.h).round() as usize).min(self.h as usize),
+            ));
             let order = self.order;
             let buf = &self.bufs[self.back];
             let pitch = buffer::Buffer::pitch(&buf.db) as usize;
             let row = self.w as usize * 4;
             let dst = unsafe { std::slice::from_raw_parts_mut(buf.map, buf.len) };
-            for y in 0..self.h as usize {
-                let src = &canvas.data[y * row..(y + 1) * row];
-                let out = &mut dst[y * pitch..y * pitch + row];
+            for y in top..bottom {
+                let src = &canvas.data[y * row + left * 4..y * row + right * 4];
+                let out = &mut dst[y * pitch + left * 4..y * pitch + right * 4];
                 match order {
                     Order::Rgba => out.copy_from_slice(src),
                     Order::Bgra => {
@@ -919,12 +982,5 @@ pub mod kms {
             Ok(())
         }
 
-        fn settle(&mut self) -> Result<()> {
-            if self.flipping {
-                flipped(&self.card).context("flip")?;
-                self.flipping = false;
-            }
-            Ok(())
-        }
     }
 }

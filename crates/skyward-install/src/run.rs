@@ -9,7 +9,9 @@ use crate::asked::Asked;
 use crate::blockmap::BlockMap;
 use crate::ffs::{Endpoints, Shared, Usb};
 use crate::fuse::{self, Fault, LocalFile, Mount};
-use crate::image::{self, Image, ImageKind, Layout, Place, RaphaelImageRoute, Target};
+use crate::image::{self, Image, ImageKind, Layout, RaphaelImageRoute};
+#[cfg(feature = "ab")]
+use crate::image::{Place, Target};
 #[cfg(feature = "ab")]
 use crate::keep::Kept;
 #[cfg(feature = "ab")]
@@ -19,7 +21,6 @@ use crate::package::{self, Package, RetrofitScript};
 use crate::package::{Build, Phone, Update};
 use crate::script::{self, Bar, Request};
 use crate::script_stage::{ExecutableStage, InstallScratch};
-use crate::signature::{self, Verdict};
 use crate::{Command, Event, Failure, Options, Outcome, RaphaelSystem, Refusal, Stage, SCRIPT_LOG};
 #[cfg(feature = "ab")]
 use crate::{Reflash, ENGINE_LOG};
@@ -279,7 +280,7 @@ fn receive(ctx: &mut Context, mut conn: Connection<Endpoints>, offer: Offer, res
         }
     };
     let mount = mounted.serve(conn);
-    let done = install(ctx, &mount, offer.size, None).unwrap_or_else(Done::Error);
+    let done = install(ctx, &mount, None).unwrap_or_else(Done::Error);
     let (mut conn, served) = mount.unmount();
     let outcome = conclude(done, served, ctx.origin);
     finish(&mut conn, ending(&outcome));
@@ -322,7 +323,7 @@ fn serve_local<S: fuse::Source + Send + 'static>(ctx: &mut Context, source: S, o
         Err(e) => return failed(e),
     };
     let mount = mounted.serve(source);
-    let done = install(ctx, &mount, offer.size, file_name).unwrap_or_else(Done::Error);
+    let done = install(ctx, &mount, file_name).unwrap_or_else(Done::Error);
     let (_, served) = mount.unmount();
     conclude(done, served, ctx.origin)
 }
@@ -446,9 +447,9 @@ fn conclude(done: Done, served: Result<Option<Fault>>, origin: Origin) -> Outcom
     }
 }
 
-/// Install the package being served, `size` bytes; `file_name` is the name
+/// Install the package being served; `file_name` is the name
 /// of its file, where it is one on the phone.
-fn install<S>(ctx: &mut Context, _mount: &Mount<S>, size: u64, file_name: Option<&str>) -> Result<Done> {
+fn install<S>(ctx: &mut Context, _mount: &Mount<S>, file_name: Option<&str>) -> Result<Done> {
     let file = File::open(fuse::PACKAGE).context("open the package")?;
     let retrofit = ctx.options.prepare_raphael_system.is_some();
     let package = package::identify_for(BufReader::with_capacity(1 << 16, file), retrofit)?;
@@ -465,13 +466,13 @@ fn install<S>(ctx: &mut Context, _mount: &Mount<S>, size: u64, file_name: Option
         }))),
         Package::Image(image) => flash_image(ctx, &image, file_name),
         Package::Script => {
-            let script = if retrofit || ctx.options.check_raphael_static.is_some() {
+            let (dynamic, script) = if retrofit || ctx.options.check_raphael_static.is_some() {
                 let file = File::open(fuse::PACKAGE).context("open the script package")?;
-                package::retrofit_script(BufReader::with_capacity(1 << 16, file))?
+                package::raphael_script(BufReader::with_capacity(1 << 16, file))?
             } else {
-                RetrofitScript::Ordinary
+                (false, RetrofitScript::Ordinary)
             };
-            run_script(ctx, size, script)
+            run_script(ctx, dynamic, script)
         }
         #[cfg(feature = "ab")]
         Package::System(contents) => install_system(ctx, &contents),
@@ -848,10 +849,7 @@ fn lines(from: impl Read, mut each: impl FnMut(&str) -> io::Result<()>) -> io::R
 fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Result<Done> {
     let dynamic = ctx.options.prepare_raphael_system.is_some();
     if dynamic || ctx.options.check_raphael_static.is_some() {
-        let Some(route) = image::raphael_image_route(dynamic, image.kind, file_name.map(image::named)) else {
-            return Ok(Done::Decided(Outcome::Refused(Refusal::NoPartition)));
-        };
-        return flash_raphael_image(ctx, image, route);
+        return flash_raphael_image(ctx, image, dynamic, file_name.map(image::named));
     }
     #[cfg(not(feature = "ab"))]
     return Ok(Done::Decided(Outcome::Refused(Refusal::NoPartition)));
@@ -880,7 +878,7 @@ fn flash_slotted_image(ctx: &mut Context, image: &Image, file_name: Option<&str>
         return Ok(Done::Decided(Outcome::Refused(refusal)));
     }
     let layout = &image.layout;
-    ctx.send(Event::Image { kind: image.kind, size: layout.size, partitions: partitions.clone() });
+    ctx.send(Event::Image { kind: image.kind, size: layout.size, partitions: partitions.clone(), suggestion: Some(0) });
     let (partition, slots) = match ctx.commands.recv() {
         Ok(Command::Flash { partition, slots }) => (partition, slots),
         Ok(Command::Cancel) | Err(_) => return Ok(Done::Decided(Outcome::Cancelled)),
@@ -930,33 +928,46 @@ fn prepare_raphael_write(ctx: &Context) -> Result<()> {
     Ok(())
 }
 
-fn flash_raphael_image(ctx: &mut Context, image: &Image, route: RaphaelImageRoute) -> Result<Done> {
+fn flash_raphael_image(ctx: &mut Context, image: &Image, dynamic: bool, named: Option<&str>) -> Result<Done> {
     if let Some(refusal) = short_of_charge(ctx.origin)? {
         return Ok(Done::Decided(Outcome::Refused(refusal)));
     }
     let layout = &image.layout;
-    if route == RaphaelImageRoute::StandardFilesystem("system") {
-        ensure!(image::raphael_writes_standard_header(layout), "the system image does not replace the standard layout marker");
+    let mut available = Vec::new();
+    for route in image::raphael_image_routes(dynamic) {
+        if let ImageKind::Filesystem(filesystem) = image.kind && !route.accepts_filesystem(filesystem) {
+            continue;
+        }
+        if route == RaphaelImageRoute::StandardFilesystem("system") && !image::raphael_writes_standard_header(layout) {
+            continue;
+        }
+        match raphael_image_destination(&ctx.options, route, layout.size) {
+            Ok(Some(destination)) => available.push((route, route.target(), destination)),
+            Ok(None) => {}
+            Err(error) => {
+                let _ = kmsg(&format!("install: Raphael image target {} unavailable: {error:#}", route.target().name));
+            }
+        }
     }
-    let Some(destination) = raphael_image_destination(&ctx.options, route, layout.size)? else {
+    if available.is_empty() {
         return Ok(Done::Decided(Outcome::Refused(Refusal::NoPartition)));
-    };
-    use RaphaelImageRoute::*;
-    let (name, place) = match route {
-        Logical(name) => (name, Place::RetrofitLogical),
-        Physical(name) | StandardFilesystem(name) | IndependentFilesystem(name) => (name, Place::Single),
-    };
-    ctx.send(Event::Image { kind: image.kind, size: layout.size, partitions: vec![Target { name: name.into(), place }] });
+    }
+    let hint = image::raphael_image_route(dynamic, image.kind, named);
+    let suggestion = available.iter().position(|(route, _, _)| Some(*route) == hint);
+    let partitions = available.iter().map(|(_, target, _)| target.clone()).collect();
+    ctx.send(Event::Image { kind: image.kind, size: layout.size, partitions, suggestion });
     let (partition, slots) = match ctx.commands.recv() {
         Ok(Command::Flash { partition, slots }) => (partition, slots),
         Ok(Command::Cancel) | Err(_) => return Ok(Done::Decided(Outcome::Cancelled)),
         Ok(other) => bail!("an image waiting for its partition was told {other:?}"),
     };
-    ensure!(slots.is_empty() && partition == name, "invalid Raphael image target {partition}");
+    ensure!(slots.is_empty(), "Raphael image destinations do not take a slot");
+    let (route, _, destination) = available.into_iter().find(|(_, target, _)| target.name == partition)
+        .with_context(|| format!("invalid Raphael image target {partition}"))?;
     prepare_raphael_write(ctx)?;
     match route {
-        Logical(_) => detach_system(ctx)?,
-        StandardFilesystem("system" | "vendor") => {
+        RaphaelImageRoute::Logical(_) => detach_system(ctx)?,
+        RaphaelImageRoute::StandardFilesystem("system" | "vendor") => {
             ctx.options.prepare_raphael_static.context("no Raphael standard partition release handler")?()?;
         }
         _ => {}
@@ -1020,12 +1031,6 @@ fn raphael_image_destination(options: &Options, route: RaphaelImageRoute, size: 
         }
         StandardFilesystem(name) => {
             options.check_raphael_static.context("no Raphael standard layout check")?()?;
-            if name == "system" {
-                let (vendor, _) = raphael_image_device("vendor")?.context("missing physical Raphael vendor")?;
-                let capacity = skyward_block::size_bytes(&vendor)?;
-                let kind = image::open(&mut File::open(&vendor)?, capacity)?.kind;
-                ensure!(kind == ImageKind::Filesystem(image::Filesystem::Ext4), "flash the standard vendor image before system");
-            }
             name
         }
         Physical(name) | IndependentFilesystem(name) => name,
@@ -1054,7 +1059,8 @@ fn raphael_image_metadata() -> Result<(skyward_lp::Metadata, Vec<DeviceNumber>)>
         devices.push(number);
         capacities.push(skyward_block::size_bytes(&path)?);
     }
-    if !matches!(capacities.as_slice(), &[system, vendor] if raphael::is_empty_layout(&metadata, [system, vendor])) {
+    if !matches!(capacities.as_slice(), &[system, vendor] if raphael::is_empty_layout(&metadata, [system, vendor]))
+        && !raphael::is_empty_cust_pool(&metadata, &capacities) {
         raphael::validate_installed(&metadata, &capacities)?;
     }
     Ok((metadata, devices))
@@ -1145,34 +1151,29 @@ fn write_unmounted<R: Read + io::Seek>(ctx: &Context, file: &mut R, layout: &Lay
 /// user agrees, or at once where the system asked for it, as Android's
 /// recovery runs one, among what the recoveries such scripts are written
 /// for give them: their shell at /sbin and the phone's block devices.
-/// Where the screen asked for it, the zip is first checked to be signed
-/// with one of the phone's update keys.
-fn run_script(ctx: &mut Context, size: u64, script: RetrofitScript) -> Result<Done> {
+fn run_script(ctx: &mut Context, dynamic: bool, script: RetrofitScript) -> Result<Done> {
+    ensure!(!matches!(script, RetrofitScript::LegacyCustResize),
+        "this legacy CUST ZIP rewrites fixed GPT slots; use Partition Management > CUST expansion or restore instead (requires erasing Data)");
     if let Some(refusal) = short_of_charge(ctx.origin)? {
         return Ok(Done::Decided(Outcome::Refused(refusal)));
-    }
-    if ctx.options.signed {
-        match verify_signature(ctx, size)? {
-            Verdict::Signed => {}
-            Verdict::Unsigned => return Ok(Done::Decided(Outcome::Refused(Refusal::Unsigned))),
-            Verdict::Unverified => return Ok(Done::Decided(Outcome::Refused(Refusal::Unverified))),
-            Verdict::Stopped => return Ok(Done::Decided(Outcome::Cancelled)),
-        }
     }
     // The screen may have left the page before it heard the package came.
     if ctx.shared.cancelled() {
         return Ok(Done::Decided(Outcome::Cancelled));
     }
-    check_raphael_rom(&ctx.options, &script)?;
     // A script may write over any partition, so whoever is at the screen
     // agrees to it first; the system agreed to what it asked for.
-    if !matches!(ctx.origin, Origin::Asked { .. }) {
-        ctx.send(Event::Script);
+    let cust_pool = matches!(script, RetrofitScript::CustPool(_));
+    if cust_pool || !matches!(ctx.origin, Origin::Asked { .. }) {
+        ctx.send(Event::Script { dynamic, cust_pool });
         match ctx.commands.recv() {
             Ok(Command::Install) => {}
             Ok(Command::Cancel) | Err(_) => return Ok(Done::Decided(Outcome::Cancelled)),
             Ok(other) => bail!("a script waiting to be agreed to was told {other:?}"),
         }
+    }
+    if cust_pool {
+        ensure!(ctx.options.prepare_raphael_cust_pool.is_some(), "switch to the Raphael dynamic partition mode before installing this CUST pool ROM");
     }
     #[cfg(feature = "ab")]
     let slot = skyward_vab::current_slot()?;
@@ -1181,14 +1182,13 @@ fn run_script(ctx: &mut Context, size: u64, script: RetrofitScript) -> Result<Do
         ensure!(skyward_block::slot_suffix()?.is_none(), "this installer requires an unslotted device");
         None
     };
-    check_raphael_rom(&ctx.options, &script)?;
     if slot.is_none() {
         for dir in [skyward_block::BY_NAME, "/dev/block/bootdevice/by-name"] {
             ensure!(!Path::new(dir).join("super").try_exists()?, "cannot prepare dynamic partitions without a boot slot");
         }
     }
     let scratch = match &script {
-        RetrofitScript::Dynamic(plan) => plan.install_scratch.map(InstallScratch::data).transpose()?,
+        RetrofitScript::Dynamic(plan) if ctx.options.prepare_raphael_system.is_some() => plan.install_scratch.map(InstallScratch::data).transpose()?,
         _ => None,
     };
     extract_script()?;
@@ -1198,12 +1198,22 @@ fn run_script(ctx: &mut Context, size: u64, script: RetrofitScript) -> Result<Do
         ensure!(slot.is_none(), "Raphael retrofit requires an unslotted device");
         match script {
             RetrofitScript::Magisk => Some(prepare().context("prepare Raphael's logical system for Magisk")?),
-            RetrofitScript::Ordinary | RetrofitScript::Dynamic(_) | RetrofitScript::Static(_) => {
+            RetrofitScript::CustPool(ref template) => {
                 detach_system(ctx)?;
-                if matches!(script, RetrofitScript::Dynamic(_)) {
-                    let prepare_legacy_ota = ctx.options.prepare_raphael_legacy_ota.context("no Raphael dynamic OTA handler")?;
-                    prepare_legacy_ota().context("prepare Raphael LP backing sizes for the dynamic installer")?;
-                }
+                let prepare = ctx.options.prepare_raphael_cust_pool.context("no Raphael CUST pool handler")?;
+                prepare(template).context("prepare Raphael system/vendor/cust LP backing devices")?;
+                None
+            }
+            RetrofitScript::Dynamic(ref plan) => {
+                detach_system(ctx)?;
+                let prepare = ctx.options.prepare_raphael_legacy_ota.context("no Raphael dynamic OTA handler")?;
+                prepare(&crate::RaphaelLegacyPool { group: plan.group.clone(), limit: plan.limit,
+                    partitions: plan.partitions.clone(), cust_bytes: plan.cust_bytes })
+                    .context("prepare the Raphael system/vendor pool for the dynamic installer")?;
+                None
+            }
+            RetrofitScript::Ordinary | RetrofitScript::Static(_) | RetrofitScript::LegacyCustResize => {
+                detach_system(ctx)?;
                 None
             }
         }
@@ -1220,34 +1230,6 @@ fn run_script(ctx: &mut Context, size: u64, script: RetrofitScript) -> Result<Do
         _ => run_binary(ctx, true, system, matches!(script, RetrofitScript::Magisk), scratch.as_ref())?,
     };
     Ok(Done::Script { code, wipe_cache })
-}
-
-fn check_raphael_rom(options: &Options, script: &RetrofitScript) -> Result<()> {
-    script.check_waiting_for_rom(options.raphael_waiting_for_rom)?;
-    script.check_profile(
-        options.prepare_raphael_system.is_some() && options.check_raphael_dynamic.is_some() && options.prepare_raphael_legacy_ota.is_some(),
-        options.prepare_raphael_system.is_none() && options.check_raphael_static.is_some() && options.prepare_raphael_static.is_some(),
-    )?;
-    match script {
-        RetrofitScript::Dynamic(plan) => {
-            let check = options.check_raphael_dynamic.context("no Raphael dynamic OTA layout check")?;
-            ensure!(skyward_block::slot_suffix()?.is_none(), "Raphael retrofit requires an unslotted device");
-            let dir = Path::new(skyward_block::BY_NAME);
-            if let Some(required) = plan.cust_bytes {
-                let actual = skyward_block::size_bytes(dir.join("cust")).context("find physical CUST for the Raphael ROM")?;
-                ensure!(required <= actual, "Raphael ROM needs {required} bytes in physical CUST, but only {actual} are available; expand CUST first");
-            }
-            let capacities = check()?;
-            let current = skyward_lp::read(&dir.join("system"), 0).context("a dynamic ROM requires an existing Raphael LP table; switch the layout manually first")?;
-            plan.check(current, capacities)?;
-        }
-        RetrofitScript::Static(required) => {
-            let check = options.check_raphael_static.context("no Raphael static OTA layout check")?;
-            package::check_static(*required, check()?)?;
-        }
-        RetrofitScript::Ordinary | RetrofitScript::Magisk => {}
-    }
-    Ok(())
 }
 
 #[cfg(feature = "ab")]
@@ -1276,25 +1258,6 @@ fn run_slotted_script(ctx: &mut Context, slot: Slot) -> Result<(i32, bool)> {
         reflash(ctx, kept, skyward_vab::boot::next_slot().context("ask which slot starts next"));
     }
     ran
-}
-
-/// Check the zip being served, `size` bytes, was signed with one of the
-/// phone's update keys, telling the screen how much of it the check has
-/// read; the screen leaving the page stops it.
-fn verify_signature(ctx: &Context, size: u64) -> Result<Verdict> {
-    let certificates = File::open(signature::CERTIFICATES).with_context(|| format!("open {}", signature::CERTIFICATES))?;
-    let keys = signature::keys(BufReader::new(certificates)).with_context(|| format!("read {}", signature::CERTIFICATES))?;
-    let package = File::open(fuse::PACKAGE).context("open the package")?;
-    let mut told: Option<Instant> = None;
-    let verdict = signature::verify(package, size, &keys, |done, total| {
-        if done == total || told.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) {
-            ctx.send(Event::Progress(Stage::Signature { done, total }));
-            told = Some(Instant::now());
-        }
-        !ctx.shared.cancelled()
-    })?;
-    let _ = kmsg(&format!("install: the zip's signature: {verdict:?}"));
-    Ok(verdict)
 }
 
 /// Put the zip's install script where it runs from, for anyone to run.

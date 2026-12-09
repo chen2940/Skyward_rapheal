@@ -5,6 +5,7 @@ members = [
     "crates/skyward-config",
     "crates/skyward-binder",
     "crates/skyward-backup",
+    "crates/skyward-browser",
     "crates/skyward-block",
     "crates/skyward-vab",
     "crates/skyward-modules",
@@ -27,7 +28,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 license = "GPL-3.0-or-later"
 

@@ -193,6 +193,9 @@ impl App {
                 widgets::status_marks(out, &theme, f, &self.bar(clock, info), theme.pal.status);
                 out.text_center(&f.body, lang.among("向上滑动解锁", "向上滑動解鎖", "Swipe up to unlock"), center,
                     height * 0.78, theme.m.dp(16.0), theme.pal.text);
+            } else if let Some(frame) = self.movie_frame() {
+                frame.fill_video(out);
+                self.draw_movie_controls(out, f);
             } else {
                 self.compose_page(out, f, info, clock, now);
             }
@@ -203,14 +206,10 @@ impl App {
         out.dim(self.curtain.level(now));
     }
 
-    pub fn draw_startup(out: &mut Canvas, fonts: &Fonts, density: f32) {
-        let width = out.w as usize;
-        let height = out.h as usize;
-        let clock = GlowClock::new(&glow::DARK, 0);
-        let field = glow::sample(&clock, width, height, FIELD_CELL, 0.0, Rgba::rgb(9, 10, 20), 1.0);
-        glow::paint_band(out, &field, 0, &glow::Dither::new(width, height));
-        out.text_center(&fonts.display, "Skyward", width as f32 * 0.5, height as f32 * 0.47, density * 38.0,
-            Rgba::rgb(246, 245, 255));
+    pub fn draw_startup(out: &mut Canvas, _fonts: &Fonts, _density: f32) {
+        crate::media::Frame::decode(include_bytes!("../../../../assets/startup-r6.jpg"), (out.w, out.h))
+            .expect("decode the embedded startup poster")
+            .fill_video(out);
     }
 
     /// The charging screen, `level` of the way over the page drawn on `out`.
@@ -357,6 +356,12 @@ impl App {
         }
         self.shown = Some(view);
 
+        if slide.is_none() && let Some(track) = self.frame.as_ref().and_then(|frame| frame.decrypt_progress) {
+            let y = track.y - offset;
+            if y >= t.m.status_cy + t.m.status_px && y + track.h <= out.h as f32 {
+                widgets::indeterminate_bar(out, &t, Rect { y, ..track }, now);
+            }
+        }
         widgets::status_bar(out, &t, f, &self.bar(clock, info), t.pal.status);
         self.paint_clock_badges(out, &t, f);
         if let Some((text, _)) = &self.toast {
@@ -396,6 +401,8 @@ impl App {
         let backdrop = self.state.wallpaper.as_ref().filter(|_| frame.hero.is_none()).map(|(_, wallpaper)| {
             crate::wallpaper::Backdrop::get(&mut self.wallpaper_backdrop, wallpaper, out, frame.bg, t.dark)
         });
+        let strip = frame.pinned.as_ref().map(|pinned| (pinned, pinned_top(t, pinned, offset).round()));
+        let wallpaper_strip = strip.filter(|_| backdrop.is_some());
         let (_, big, small) = self.titles.as_mut().expect("a page's titles are drawn with it");
         // The row a finger holds darkens as part of the page, under what is
         // laid over the page.
@@ -431,9 +438,10 @@ impl App {
             // and the page colour past the ends; every pixel is written
             // once.
             let h = out.h as f32;
-            let span = frame.rows.as_ref().map(|r| ((r.edges[0] - offset).clamp(0.0, h), (r.bottom() - offset).clamp(0.0, h)));
+            let clip_top = wallpaper_strip.map_or(0.0, |(pinned, top)| (top + pinned.canvas.h as f32).clamp(0.0, h));
+            let span = frame.rows.as_ref().map(|rows| ((rows.edges[0] - offset).clamp(clip_top, h), (rows.bottom() - offset).clamp(clip_top, h)));
             let (list_top, list_end) = span.unwrap_or((h, h));
-            let first = (-offset).clamp(0.0, h) as usize;
+            let first = (-offset).clamp(clip_top, h) as usize;
             let last = (frame.canvas.h as f32 - offset).clamp(first as f32, list_top) as usize;
             if first < last {
                 let from = offset as i32 + first as i32;
@@ -450,7 +458,7 @@ impl App {
                 // a list view recycles its rows.
                 let near = rows.within(offset - h * NEAR_SCREENS, offset + h * (1.0 + NEAR_SCREENS));
                 self.spare.extend(self.drawn.extract_if(.., |(i, _)| !near.contains(i)).map(|(_, c)| c));
-                for i in rows.within(offset, offset + h) {
+                for i in rows.within(offset + clip_top, offset + h) {
                     let k = match self.drawn.iter().position(|(j, _)| *j == i) {
                         Some(k) => k,
                         None => {
@@ -463,7 +471,10 @@ impl App {
                             self.drawn.len() - 1
                         }
                     };
-                    out.put(&self.drawn[k].1, (rows.edges[i] - offset) as i32);
+                    let row = &self.drawn[k].1;
+                    let top = (rows.edges[i] - offset) as i32;
+                    let from = (clip_top as i32 - top).max(0);
+                    out.put_rows(row, from, row.h as i32, top + from);
                 }
             } else {
                 // Off a long list, its rows' canvases are not kept.
@@ -472,6 +483,15 @@ impl App {
             press_row(out);
             if let Some(backdrop) = backdrop {
                 backdrop.paint(out);
+            }
+            if screen == Screen::Aera
+                && let Some(browser) = &self.state.aera_browser
+                && !browser.manager
+                && let Some(pixels) = &browser.frame
+            {
+                let bounds = browser.viewport(t);
+                let clip = browser.visible_viewport(t);
+                pixels.draw(out, Rect { y: bounds.y - offset, ..bounds }, Rect { y: clip.y - offset, ..clip });
             }
             if let Some(fold) = &frame.fold {
                 let (_, words) = self.search_words.as_ref().expect("a folding search bar's words are made with its page");
@@ -495,14 +515,13 @@ impl App {
         if let Some(caret) = frame.caret.as_ref().filter(|_| view.caret) {
             out.lay(&caret.art, caret.x, caret.y - offset as i32, 1.0);
         }
-        let bar = view.bar;
-        let strip = frame.pinned.as_ref().map(|p| (p, pinned_top(t, p, offset)));
+        let bar = if screen == Screen::Aera && self.state.aera_browser.is_some() { 0.0 } else { view.bar };
         shine(out, Group::Page);
-        if bar > 0.0 {
+        if bar > 0.0 && wallpaper_strip.is_none() {
             match strip {
                 // The strip under the bar is veiled with it, and the list
                 // thins out below the strip.
-                Some((p, top)) => widgets::strip_mask(out, t, frame.bg, bar, top.round(), top.round() + p.canvas.h as f32),
+                Some((p, top)) => widgets::strip_mask(out, t, frame.bg, bar, top, top + p.canvas.h as f32),
                 None => {
                     let stops = if frame.hero.is_some() { &widgets::ABOUT_BAR_MASK[..] } else { &widgets::BAR_MASK[..] };
                     widgets::bar_mask(out, t, stops, frame.bg, bar);
@@ -510,10 +529,10 @@ impl App {
             }
         }
         if let Some((p, top)) = strip {
-            out.put(&p.canvas, top.round() as i32);
+            out.put(&p.canvas, top as i32);
             if let Some(backdrop) = backdrop {
-                let start = top.round().max(0.0) as u32;
-                let end = (top.round() + p.canvas.h as f32).clamp(0.0, out.h as f32) as u32;
+                let start = top.max(0.0) as u32;
+                let end = (top + p.canvas.h as f32).clamp(0.0, out.h as f32) as u32;
                 backdrop.paint_rows(out, start..end);
             }
             shine(out, Group::Strip);
@@ -545,6 +564,11 @@ impl App {
         }
         if frame.back || frame.button.is_some() {
             shine(out, Group::Fixed);
+        }
+        if screen == Screen::Media && let Some(media) = &self.state.media
+            && media.kind == crate::media::Kind::Image && let Some(frame) = &media.frame
+        {
+            media.photo.draw(frame, out, crate::media::Photo::viewport(t));
         }
         let level = view.title;
         let blur = if frame.hero.is_some() { 0.0 } else { (1.0 - level) * m.dp(TITLE_BLUR_DP) };
@@ -956,6 +980,48 @@ mod tests {
             app.wallpaper_applied(Ok(None), 6000);
             app.compose(&mut canvas, &fonts, &info, "12:00", 6000);
             assert_eq!(canvas.data, original);
+        }
+    }
+
+    #[test]
+    fn file_list_stays_out_of_wallpaper_header_when_scrolled() {
+        let (fonts, info) = (fonts(), info());
+        let (width, height, density) = (480, 1040, 1.25);
+        let wallpaper = crate::wallpaper::Wallpaper::decode(include_bytes!("../../../../assets/hero.jpg"), (width, height)).unwrap();
+        for dark in [false, true] {
+            let mut app = App::new(Screen::Files, width, height, density);
+            app.state.dark = dark;
+            app.state.file_location = FileLocation::Root;
+            app.set_files("/".into(), Ok((0..40).map(|index| entry(&format!("file-{index}.txt"), FileKind::File)).collect()), 0);
+            app.wallpaper_applied(Ok(Some(("photo.jpg".into(), wallpaper.clone()))), 0);
+            let theme = app.theme();
+            let mut bare = Canvas::filled(width, height, theme.pal.bg);
+            let backdrop = crate::wallpaper::Backdrop::get(&mut app.wallpaper_backdrop, &wallpaper, &bare, theme.pal.bg, dark);
+            backdrop.paint(&mut bare);
+            let mut canvas = Canvas::new(width, height);
+            app.compose(&mut canvas, &fonts, &info, "12:00", 1);
+            let strip = app.frame.as_ref().unwrap().pinned.as_ref().unwrap();
+            let at_rest = strip.top.round() as u32..strip.top.round() as u32 + strip.canvas.h;
+            let pinned_bottom = widgets::bar_bottom(&theme).round() as u32 + strip.canvas.h;
+
+            app.top_mut().1 = 400.0;
+            app.follow_scroll(100);
+            let mut scrolled = Canvas::new(width, height);
+            app.compose(&mut scrolled, &fonts, &info, "12:00", 500);
+            assert_eq!(app.bar.level(500), 1.0);
+            app.top_mut().1 = 428.0;
+            let mut further = Canvas::new(width, height);
+            app.compose(&mut further, &fonts, &info, "12:00", 500);
+            let boundary = (pinned_bottom * width * 4) as usize;
+            assert!(scrolled.data[..boundary] == further.data[..boundary], "file rows moved through the header (dark={dark})");
+            assert!(scrolled.data[boundary..] != further.data[boundary..], "the visible file rows should still scroll");
+
+            let index = |row: u32| (row * width + width - 1) as usize;
+            for row in at_rest {
+                assert_eq!(canvas.data.as_chunks::<4>().0[index(row)], bare.data.as_chunks::<4>().0[index(row)], "strip seam at row {row} (dark={dark})");
+            }
+            assert!(scrolled.data.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
+            assert!(canvas.data.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
         }
     }
 

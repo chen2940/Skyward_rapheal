@@ -2,6 +2,22 @@
 
 use super::*;
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AeraPage {
+    pub title: String,
+    pub body: String,
+    pub status: String,
+    pub buttons: Vec<(u32, String, bool)>,
+    pub metrics: Vec<(u32, String, String)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AeraCatalog {
+    pub plugins: Vec<(String, String)>,
+    pub rejected: usize,
+    pub truncated: bool,
+}
+
 impl State {
     pub(crate) fn layout_resize_mask(&self) -> usize {
         usize::from(self.layout_resize[0]) | (usize::from(self.layout_resize[1]) << 1)
@@ -43,6 +59,7 @@ pub struct State {
     /// How strongly the motor taps, from 0 at the slider's left end to 1
     /// at its right.
     pub vibration: f32,
+    pub media_volume: f32,
     /// A computer connected over USB is offered internal storage.
     pub file_transfer: bool,
     pub reboot: usize,
@@ -63,9 +80,6 @@ pub struct State {
     pub package_name: Option<String>,
     /// What the install script last run showed, its latest lines.
     pub script_output: Vec<String>,
-    /// A zip's install script runs only if the zip was signed with one of
-    /// the phone's update keys.
-    pub check_signature: bool,
     /// The phone keeps its recovery in a partition of each slot, which the
     /// install page then offers to keep Skyward in.
     pub recovery_partitions: bool,
@@ -171,6 +185,13 @@ pub struct State {
     pub new_name: String,
     /// The text file the editor page shows, as typed so far.
     pub editor: Option<Editor>,
+    pub aera: Option<AeraPage>,
+    pub aera_review: bool,
+    pub aera_browser_review: bool,
+    pub aera_browser: Option<AeraBrowser>,
+    pub aera_catalog: Option<Result<AeraCatalog, String>>,
+    pub media: Option<crate::media::View>,
+    pub(crate) audio: Option<audio::Audio>,
     /// Deleting the entry the file page shows, or the backup the restore
     /// page shows, was asked for; a swipe confirms it.
     pub asking_delete: bool,
@@ -243,6 +264,7 @@ impl Default for State {
             now: 0,
             vibrate: true,
             vibration: SLIDER_STEP,
+            media_volume: 1.0,
             file_transfer: false,
             reboot: 0,
             wipe: [false; WIPES.len()],
@@ -254,7 +276,6 @@ impl Default for State {
             source: Source::Computer,
             package_name: None,
             script_output: Vec::new(),
-            check_signature: false,
             recovery_partitions: false,
             keep_recovery: true,
             reflash: None,
@@ -312,6 +333,13 @@ impl Default for State {
             clip: None,
             new_name: String::new(),
             editor: None,
+            aera: None,
+            aera_review: false,
+            aera_browser_review: false,
+            aera_browser: None,
+            aera_catalog: None,
+            media: None,
+            audio: None,
             asking_delete: false,
             clash: None,
             job: None,

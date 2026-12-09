@@ -293,6 +293,80 @@ fn format_value(value: f64) -> String {
 mod tests {
     use super::*;
     use crate::app::{Action, Key, Touch, testing::*};
+
+    #[test]
+    fn file_manager_opens_usb_media_without_unlocking_data() {
+        use crate::app::manager::{FileKind, FileLocation, USB_DRIVE, UsbDrive};
+        use crate::media::Kind;
+        let mut app = App::new(Screen::Tools, W, H, PPD);
+        let (fonts, device) = (fonts(), info());
+        assert!(!app.state.data.storage_open());
+        let actions: Vec<_> = app.frame(&fonts, &device).hits.iter().map(|hit| hit.action).collect();
+        assert_eq!(actions, [Action::Open(Screen::Clock), Action::Open(Screen::Calculator), Action::Open(Screen::FilePlaces), Action::OpenAeraCatalog]);
+        assert!(tap(&mut app, &fonts, &device, Action::Open(Screen::FilePlaces)).is_empty());
+        assert_eq!(app.screen(), Screen::FilePlaces);
+        app.set_usb_drive(Some(UsbDrive::Shown));
+        assert_eq!(tap(&mut app, &fonts, &device, Action::BrowseFiles(FileLocation::Usb)), vec![Effect::ReadDir(USB_DRIVE.into())]);
+        app.set_files(USB_DRIVE.into(), Ok(vec![entry("clip.mp4", FileKind::File)]), LISTED);
+        assert_eq!(tap(&mut app, &fonts, &device, Action::OpenEntry(0)), vec![Effect::OpenMedia { path: format!("{USB_DRIVE}/clip.mp4"), kind: Kind::Video }]);
+        assert_eq!(app.screen(), Screen::Media);
+        assert!(!app.state.data.storage_open());
+    }
+
+    #[test]
+    fn aera_requires_a_separate_root_confirmation() {
+        use crate::app::{AeraCatalog, AeraPage, Data};
+        let mut app = App::new(Screen::Tools, W, H, PPD);
+        let (fonts, device) = (fonts(), info());
+        assert!(tap(&mut app, &fonts, &device, Action::OpenAeraCatalog).is_empty());
+        assert_eq!(app.screen(), Screen::AeraCatalog);
+        assert!(app.act(Action::ScanAera, 0).is_empty());
+        assert!(app.frame(&fonts, &device).hits.is_empty());
+        app.state.data = Data::Open;
+        assert_eq!(app.act(Action::ScanAera, 1), vec![Effect::ScanAera]);
+        app.set_aera_catalog(Ok(AeraCatalog { plugins: vec![("Example".into(), "1.0".into())], ..Default::default() }));
+        assert!(app.act(Action::SelectAera(1), 2).is_empty());
+        assert_eq!(tap(&mut app, &fonts, &device, Action::SelectAera(0)), vec![Effect::SelectAera(0)]);
+        assert_eq!(app.screen(), Screen::AeraCatalog);
+        app.aera_review("Example".into(), "1.0".into());
+        assert_eq!(app.act(Action::StartAera, 10), vec![Effect::StartAera]);
+        assert!(app.act(Action::AeraButton(42), 15).is_empty());
+        app.aera_page(AeraPage::default());
+        assert!(app.act(Action::StartAera, 20).is_empty());
+        assert_eq!(app.key(Key::Back, 30), vec![Effect::CloseAera]);
+        assert_eq!(app.screen(), Screen::AeraCatalog);
+    }
+
+    #[test]
+    fn aerap_in_files_is_not_a_launch_entry() {
+        use crate::app::FileKind;
+        let mut app = App::new(Screen::Files, W, H, PPD);
+        app.state.files.entries = Ok(vec![entry("example.AERAP", FileKind::File)]);
+        assert!(app.act(Action::OpenEntry(0), 0).is_empty());
+        assert_eq!(app.screen(), Screen::FileInfo);
+    }
+
+    #[test]
+    fn aera_metrics_extend_past_three_screens() {
+        use crate::app::AeraPage;
+        use crate::pages::{self, Band, Ctx};
+        let mut app = App::new(Screen::Files, W, H, PPD);
+        app.aera_review("Example".into(), "1.0".into());
+        app.aera_page(AeraPage {
+            metrics: (1..=64).map(|id| (id, format!("Metric {id}"), "Value".into())).collect(),
+            ..Default::default()
+        });
+        let (fonts, device) = (fonts(), info());
+        let height = app.frame(&fonts, &device).canvas.h;
+        assert!(height > H * 3);
+        let theme = app.theme();
+        let band = Band { rows: (height - H, height), cols: (0, W) };
+        let context = Ctx { t: &theme, f: &fonts, info: &device, state: &app.state, term: None, band: Some(band) };
+        let tail = pages::render(Screen::Aera, &context).canvas;
+        assert_eq!(tail.h, height);
+        assert_eq!(tail.held(), height - H..height);
+    }
+
     #[test]
     fn calculates_and_chains_four_operations() {
         let mut calc = Calculator::default();

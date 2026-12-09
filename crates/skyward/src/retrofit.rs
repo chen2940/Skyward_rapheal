@@ -47,7 +47,9 @@ mod android {
             capacities.push(size_bytes(&path)?);
             backings.push((path, number));
         }
-        raphael::validate_installed(metadata, &capacities)?;
+        if !raphael::is_empty_cust_pool(metadata, &capacities) {
+            raphael::validate_installed(metadata, &capacities)?;
+        }
         Ok(backings)
     }
 
@@ -91,6 +93,14 @@ mod android {
         if !crate::standalone::present("cust")? { return Ok(false); }
         let number = devnum(crate::raphael_parts::device("cust")?)?;
         Ok(!layout()?.devices.contains(&number))
+    }
+
+    pub(crate) fn is_pending_cust_pool(metadata: &Metadata) -> Result<bool> {
+        if raphael::installed_backing_names(metadata)?.len() != 3 {
+            return Ok(false);
+        }
+        installed_backings(metadata)?;
+        Ok(metadata.partitions.is_empty())
     }
 
     pub(crate) fn logical_images() -> Result<Vec<(&'static str, u64)>> {
@@ -170,6 +180,26 @@ mod android {
 
     pub fn physical_entries_without_fallback(name: &str) -> Result<Vec<skyward_block::fstab::Entry>> {
         physical_fstab_entries(name, false)
+    }
+
+    pub fn standard_cache_entries() -> Result<Vec<skyward_block::fstab::Entry>> {
+        let mut entries = physical_entries("cache")?;
+        if entries.is_empty() && crate::standalone::present("cache")? {
+            let path = crate::raphael_parts::device("cache")?;
+            entries.push(skyward_block::fstab::Entry {
+                device: path.to_str().context("Raphael cache path is not UTF-8")?.into(), mount_point: "/cache".into(),
+                filesystem: "ext4".into(), options: vec!["nosuid".into(), "nodev".into()], extras: vec!["formattable".into()],
+            });
+        }
+        if !entries.iter().any(|entry| entry.filesystem == "f2fs")
+            && let Some(ext4) = entries.iter().find(|entry| entry.filesystem == "ext4")
+        {
+            let mut f2fs = ext4.clone();
+            f2fs.filesystem = "f2fs".into();
+            f2fs.options = ["nosuid", "nodev", "noatime"].map(str::to_owned).to_vec();
+            entries.push(f2fs);
+        }
+        Ok(entries)
     }
 
     fn physical_fstab_entries(name: &str, recovery_fallback: bool) -> Result<Vec<skyward_block::fstab::Entry>> {
@@ -256,11 +286,8 @@ mod android {
         crate::standalone::physical_backup_devices(boot, system, efs)
     }
 
-    pub fn release_for_install(firmware: Option<&str>) -> Result<()> {
+    pub fn release_for_install() -> Result<()> {
         layout()?;
-        let mount_ids = mount::mount_ids()?;
-        let firmware = firmware.map(skyward_block::fstab::installed_partition).transpose()?.flatten();
-        let firmware_point = firmware.as_ref().map(|entry| Path::new(&entry.mount_point));
         let mut mappings = Vec::new();
         for (name, point) in POINTS {
             let point = Path::new(point);
@@ -278,44 +305,15 @@ mod android {
                 mappings.push((name, point, visible.is_some()));
             }
         }
-        // The modem filesystem can be mounted below /vendor, with a bind at /firmware.
-        // Refuse any other child mount before changing the recovery's mount table.
-        for (_, child) in &mount_ids {
-            if mappings.iter().any(|(_, point, mounted)| *mounted && child != point && child.starts_with(point)) {
-                ensure!(Some(child.as_path()) == firmware_point, "unexpected child mount at {}", child.display());
-            }
-        }
-        release_install_firmware(firmware.as_ref())?;
+        let points: Vec<_> = mappings.iter().filter_map(|(_, point, mounted)| mounted.then_some(*point)).collect();
+        crate::raphael_unmount::prepare_rom(&points)?;
         for (name, point, mounted) in mappings.into_iter().rev() {
             if mounted {
-                mount::umount(point)?;
+                crate::raphael_unmount::unmount(point)?;
             }
-            dm::remove(&name)?;
+            dm::remove(&name).with_context(|| format!("release Raphael mapping {name}"))?;
         }
         Ok(())
-    }
-
-    pub fn release_install_firmware(firmware: Option<&skyward_block::fstab::Entry>) -> Result<Option<PathBuf>> {
-        let mount_ids = mount::mount_ids()?;
-        if let Some(entry) = firmware
-            && let Some(visible) = mount::visible(Path::new(&entry.mount_point))?
-        {
-            let point = Path::new(&entry.mount_point);
-            let shown = Path::new(crate::FIRMWARE_SHOWN);
-            let modem_path = PathBuf::from(skyward_block::fstab::device(entry)?);
-            let modem = devnum(&modem_path)?;
-            ensure!(visible.device == modem && visible.root == Path::new("/"), "unexpected mount at {}", point.display());
-            for target in [point, shown] {
-                ensure!(mount_ids.iter().filter(|(_, path)| path == target).count() <= 1, "stacked mount at {}", target.display());
-            }
-            if shown != point && let Some(bind) = mount::visible(shown)? {
-                ensure!(bind.device == modem && bind.root == visible.root, "unexpected mount at {}", shown.display());
-                mount::umount(shown)?;
-            }
-            mount::umount(point)?;
-            return Ok(Some(modem_path));
-        }
-        Ok(None)
     }
 
     fn legacy_ota_devices() -> Result<([PathBuf; 2], [u64; 2])> {
@@ -341,17 +339,23 @@ mod android {
         raphael::expanded_legacy_ota_changes(&primary, &secondary, capacities)
     }
 
-    pub fn check_legacy_ota() -> Result<[u64; 2]> {
-        let ([system, _], capacities) = legacy_ota_devices()?;
-        if capacities == raphael::EXPANDED_CAPACITIES {
-            expanded_legacy_ota_changes(&File::open(system)?, capacities)
-                .context("validate existing Raphael LP tables for expanded dynamic installation")?;
-        }
-        Ok(capacities)
-    }
-
-    pub fn prepare_legacy_ota() -> Result<()> {
+    pub fn prepare_legacy_ota(plan: &skyward_install::RaphaelLegacyPool) -> Result<()> {
         let ([system, vendor], capacities) = legacy_ota_devices()?;
+        let cust = if let Some(required) = plan.cust_bytes {
+            let cust = crate::raphael_parts::device("cust")?;
+            ensure!(size_bytes(&cust)? >= required, "physical cust needs {required} bytes; use Partition Management to expand it before installing");
+            Some(cust)
+        } else {
+            None
+        };
+        let active = skyward_lp::read(&system, 0)?;
+        if active.block_devices.len() == 3 || skyward_lp::read(&system, 1).is_ok_and(|slot| slot.block_devices.len() == 3) {
+            let cust = match cust { Some(cust) => cust, None => crate::raphael_parts::device("cust")? };
+            return prepare_independent_cust([&system, &vendor, &cust], plan);
+        }
+        if let Some(cust) = cust.as_ref() {
+            let _claim = claim_free_backing(cust)?;
+        }
         if capacities == raphael::LEGACY_CAPACITIES {
             return Ok(());
         }
@@ -371,6 +375,85 @@ mod android {
             }
         }
         skyward_sys::kmsg("install: Raphael legacy OTA LP backing sizes match physical system and vendor")?;
+        Ok(())
+    }
+
+    fn claim_free_backing(path: &Path) -> Result<File> {
+        let number = devnum(path)?;
+        ensure!(mount::points_of(number)?.is_empty(), "{} is still mounted; unmount it before installing", path.display());
+        let holders = format!("/sys/dev/block/{}:{}/holders", number.0, number.1);
+        ensure!(std::fs::read_dir(holders)?.next().transpose()?.is_none(), "{} is held by another device", path.display());
+        crate::raphael_layout::claim(path)
+    }
+
+    fn prepare_independent_cust(paths: [&Path; 3], plan: &skyward_install::RaphaelLegacyPool) -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let [system, vendor, cust] = paths;
+        let numbers = paths.into_iter().map(devnum).collect::<Result<std::collections::BTreeSet<_>>>()?;
+        ensure!(numbers.len() == paths.len(), "Raphael LP backing devices alias each other");
+        let mut system_file = claim_free_backing(system)?;
+        let _vendor = claim_free_backing(vendor)?;
+        let cust_file = claim_free_backing(cust)?;
+        let capacities = [size_bytes(system)?, size_bytes(vendor)?, size_bytes(cust)?];
+        if let Some(required) = plan.cust_bytes {
+            ensure!(capacities[2] >= required, "physical CUST capacity changed during preparation");
+        }
+        let primary = skyward_lp::read_from(&system_file, 0)?;
+        let secondary = skyward_lp::read_from(&system_file, 1)?;
+        let changes = raphael::independent_cust_ota_changes([&primary, &secondary], capacities, &plan.group, plan.limit, &plan.partitions)?;
+        if changes.clear_cust_header {
+            let zeros = vec![0; raphael::BOOTSTRAP_BYTES];
+            cust_file.write_all_at(&zeros, 0).context("invalidate stale independent CUST filesystem after LP use")?;
+            cust_file.sync_all()?;
+            let mut readback = vec![0xff; zeros.len()];
+            cust_file.read_exact_at(&mut readback, 0)?;
+            ensure!(readback == zeros, "CUST header did not clear");
+        }
+        for (slot, change) in changes.tables.into_iter().enumerate().rev() {
+            if let Some(updated) = change {
+                skyward_lp::write_to(&mut system_file, &updated, &[slot as u32])?;
+            }
+        }
+        let _ = skyward_sys::kmsg("install: Raphael LP uses system and vendor; physical cust is independent");
+        Ok(())
+    }
+
+    pub fn prepare_cust_pool(template: &Metadata) -> Result<()> {
+        let ([system, vendor], [system_size, vendor_size]) = legacy_ota_devices()?;
+        for (name, path) in [("system", &system), ("vendor", &vendor)] {
+            ensure!(devnum(crate::raphael_parts::device(name)?)? == devnum(path)?, "Raphael {name} changed during pool preparation");
+        }
+        let cust = crate::raphael_parts::device("cust")?.canonicalize()?;
+        let capacities = [system_size, vendor_size, size_bytes(&cust)?];
+        if capacities[2] == raphael::EXPANDED_CUST_BYTES {
+            let (profile, _) = crate::raphael_resize::choices().context("verify expanded physical CUST GPT and kernel boundaries")?;
+            ensure!(profile.cust && !profile.system, "unsupported expanded Raphael profile for CUST pool");
+        }
+        let paths = [&system, &vendor, &cust];
+        let mut numbers = std::collections::BTreeSet::new();
+        for path in paths {
+            let number = devnum(path)?;
+            ensure!(numbers.insert(number), "{} aliases another Raphael LP backing device", path.display());
+            ensure!(mount::points_of(number)?.is_empty(), "{} is still mounted; unmount it before installing", path.display());
+            let holders = format!("/sys/dev/block/{}:{}/holders", number.0, number.1);
+            ensure!(std::fs::read_dir(holders)?.next().transpose()?.is_none(), "{} is held by another device", path.display());
+        }
+        let claim = |path: &Path| OpenOptions::new().read(true).write(true).custom_flags(libc::O_EXCL).open(path)
+            .with_context(|| format!("claim {} for the Raphael LP pool update", path.display()));
+        let mut system_file = claim(&system)?;
+        let _vendor = claim(&vendor)?;
+        let _cust = claim(&cust)?;
+        let primary = skyward_lp::read_from(&system_file, 0).context("read primary Raphael LP table")?;
+        let secondary = skyward_lp::read_from(&system_file, 1).context("read secondary Raphael LP table")?;
+        let changes = raphael::cust_pool_ota_changes(&primary, &secondary, template, capacities)?;
+        for (slot, change) in changes.into_iter().enumerate() {
+            if let Some(updated) = change {
+                let slot = slot as u32;
+                skyward_lp::write_to(&mut system_file, &updated, &[slot])?;
+                ensure!(skyward_lp::read_from(&system_file, slot)? == updated, "Raphael LP slot {slot} did not read back as written");
+            }
+        }
+        let _ = skyward_sys::kmsg("install: Raphael LP pool is ready on physical system, vendor and cust");
         Ok(())
     }
 
@@ -603,9 +686,9 @@ mod android {
 }
 
 #[cfg(target_os = "android")]
-pub use android::{backup_devices, change, check_legacy_ota, filesystem_rows, physical_entries, physical_entries_without_fallback, prepare_fstab_partitions, prepare_info_partitions, prepare_legacy_ota, prepare_script_system, release_for_install, release_install_firmware, rows};
+pub use android::{backup_devices, change, filesystem_rows, physical_entries, physical_entries_without_fallback, prepare_cust_pool, prepare_fstab_partitions, prepare_info_partitions, prepare_legacy_ota, prepare_script_system, release_for_install, rows, standard_cache_entries};
 #[cfg(target_os = "android")]
-pub(crate) use android::{installed_backings, require_two_backings};
+pub(crate) use android::{installed_backings, is_pending_cust_pool, require_two_backings};
 #[cfg(target_os = "android")]
 pub(crate) use android::{independent_cust, logical_images, with_logical, with_restore_logicals};
 

@@ -1,0 +1,149 @@
+diff --git a/drivers/scsi/ufs/ufshcd-crypto-qti.c b/drivers/scsi/ufs/ufshcd-crypto-qti.c
+--- a/drivers/scsi/ufs/ufshcd-crypto-qti.c
++++ b/drivers/scsi/ufs/ufshcd-crypto-qti.c
+@@ -84,7 +84,11 @@ int ufshcd_crypto_qti_prep_lrbp_crypto(struct ufs_hba *hba,
+ 
+ 	lrbp->crypto_enable = true;
+ 	lrbp->crypto_key_slot = bc->bc_keyslot;
+-	lrbp->data_unit_num = bc->bc_dun[0];
++	if (bc->is_ext4)
++		lrbp->data_unit_num = (u64)req->bio->bi_iter.bi_sector >>
++				     ICE_CRYPTO_DATA_UNIT_4_KB;
++	else
++		lrbp->data_unit_num = bc->bc_dun[0];
+ 
+ 	return 0;
+ }
+diff --git a/fs/crypto/inline_crypt.c b/fs/crypto/inline_crypt.c
+--- a/fs/crypto/inline_crypt.c
++++ b/fs/crypto/inline_crypt.c
+@@ -47,18 +47,20 @@
+ int fscrypt_find_storage_type(char **device)
+ {
+-	char boot[20] = {'\0'};
+-	char *match = (char *)strnstr(saved_command_line,
+-				      "androidboot.bootdevice=",
+-				      strlen(saved_command_line));
+-	if (match) {
+-		memcpy(boot, (match + strlen("androidboot.bootdevice=")),
+-			sizeof(boot) - 1);
++	static const char parameter[] = "androidboot.bootdevice=";
++	const char *boot = strstr(saved_command_line, parameter);
++	size_t len;
+ 
+-		if (strnstr(boot, "sdhci", strlen(boot)))
+-			*device = SDHCI;
++	if (!boot)
++		return -EINVAL;
+ 
+-		return 0;
+-	}
+-	return -EINVAL;
++	boot += sizeof(parameter) - 1;
++	len = strcspn(boot, " ");
++	if (strnstr(boot, SDHCI, len))
++		*device = SDHCI;
++	else if (strnstr(boot, "ufshc", len))
++		*device = "ufs";
++	else
++		return -EINVAL;
++	return 0;
+ }
+ EXPORT_SYMBOL(fscrypt_find_storage_type);
+@@ -110,6 +112,10 @@ int fscrypt_select_encryption_impl(struct fscrypt_info *ci,
+ 	if (!S_ISREG(inode->i_mode))
+ 		return 0;
+ 
++	if (ci->ci_policy.version == FSCRYPT_POLICY_V1 &&
++	    ci->ci_mode == &fscrypt_modes[FSCRYPT_MODE_PRIVATE])
++		is_hw_wrapped_key = true;
++
+ 	/* blk-crypto must implement the needed encryption algorithm */
+ 	if (crypto_mode == BLK_ENCRYPTION_MODE_INVALID)
+ 		return 0;
+diff --git a/fs/crypto/keysetup_v1.c b/fs/crypto/keysetup_v1.c
+--- a/fs/crypto/keysetup_v1.c
++++ b/fs/crypto/keysetup_v1.c
+@@ -255,7 +255,11 @@ fscrypt_get_direct_key(const struct fscrypt_info *ci, const u8 *raw_key)
+ {
+ 	struct fscrypt_direct_key *dk;
++	bool wrapped_ice = ci->ci_mode == &fscrypt_modes[FSCRYPT_MODE_PRIVATE];
+ 	int err;
+ 
++	if (wrapped_ice && !fscrypt_using_inline_encryption(ci))
++		return ERR_PTR(-EOPNOTSUPP);
++
+ 	/* Is there already a tfm for this key? */
+ 	dk = find_or_insert_direct_key(NULL, raw_key, ci);
+ 	if (dk)
+@@ -269,6 +273,6 @@ fscrypt_get_direct_key(const struct fscrypt_info *ci, const u8 *raw_key)
+ 	refcount_set(&dk->dk_refcount, 1);
+ 	dk->dk_mode = ci->ci_mode;
+ 	err = fscrypt_prepare_key(&dk->dk_key, raw_key, ci->ci_mode->keysize,
+-				  false /*is_hw_wrapped*/, ci);
++				  wrapped_ice, ci);
+ 	if (err)
+ 		goto err_free_dk;
+@@ -303,18 +307,9 @@ static int setup_v1_file_key_derived(struct fscrypt_info *ci,
+ {
+ 	u8 *derived_key;
+ 	int err;
+-	int i;
+-	union {
+-		u8 bytes[FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE];
+-		u32 words[FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE / sizeof(u32)];
+-	} key_new;
+-
+-	memset(key_new.bytes, 0, FSCRYPT_MAX_HW_WRAPPED_KEY_SIZE);
+ 
+ 	/*Support legacy ice based content encryption mode*/
+-	if ((fscrypt_policy_contents_mode(&ci->ci_policy) ==
+-					  FSCRYPT_MODE_PRIVATE) &&
+-					  fscrypt_using_inline_encryption(ci)) {
++	if (ci->ci_mode == &fscrypt_modes[FSCRYPT_MODE_PRIVATE]) {
+ 		if (ci->ci_policy.v1.flags &
+ 		    FSCRYPT_POLICY_FLAG_IV_INO_LBLK_32) {
+ 			union {
+@@ -333,13 +328,6 @@ static int setup_v1_file_key_derived(struct fscrypt_info *ci,
+ 			ci->ci_hashed_ino = siphash_1u64(ci->ci_inode->i_ino,
+ 							 &ino_hash_key.k);
+ 		}
+-		memcpy(key_new.bytes, raw_master_key, ci->ci_mode->keysize);
+-
+-		for (i = 0; i < ARRAY_SIZE(key_new.words); i++)
+-			__cpu_to_be32s(&key_new.words[i]);
+-
+-		err = setup_v1_file_key_direct(ci, key_new.bytes);
+-
+-		return err;
++		return setup_v1_file_key_direct(ci, raw_master_key);
+ 	}
+ 	/*
+diff --git a/fs/crypto/policy.c b/fs/crypto/policy.c
+--- a/fs/crypto/policy.c
++++ b/fs/crypto/policy.c
+@@ -653,11 +653,10 @@ static int fscrypt_update_context(union fscrypt_context *ctx)
+ 	char *boot = "ufs";
+ 
+ 	if (!fscrypt_find_storage_type(&boot)) {
+-		if (!strcmp(boot, SDHCI)) {
++		if (!strcmp(boot, SDHCI))
+ 			ctx->v1.flags |= FSCRYPT_POLICY_FLAG_IV_INO_LBLK_32;
+-			return 0;
+-		}
++		return 0;
+ 	}
+ 	return -EINVAL;
+ }
+ 
+diff --git a/include/linux/bio-crypt-ctx.h b/include/linux/bio-crypt-ctx.h
+--- a/include/linux/bio-crypt-ctx.h
++++ b/include/linux/bio-crypt-ctx.h
+@@ -131,6 +131,7 @@ static inline void bio_crypt_set_ctx(struct bio *bio,
+ 	memcpy(bc->bc_dun, dun, sizeof(bc->bc_dun));
+ 	bc->bc_ksm = NULL;
+ 	bc->bc_keyslot = -1;
++	bc->is_ext4 = false;
+ 
+ 	bio->bi_crypt_context = bc;
+ }

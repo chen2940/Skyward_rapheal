@@ -45,6 +45,7 @@ impl Resolver for Lookup {
 pub fn agent(servers: Servers) -> ureq::Agent {
     let config = ureq::Agent::config_builder()
         .proxy(None)
+        .accept_encoding("identity")
         .timeout_connect(Some(CONNECT))
         .timeout_per_read(Some(STALL))
         .timeout_per_write(Some(STALL))

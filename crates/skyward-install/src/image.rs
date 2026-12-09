@@ -43,10 +43,13 @@ const EXT4_MAGIC: (usize, &[u8]) = (1080, &[0x53, 0xef]);
 const SUPER: &str = "super";
 
 /// How a ramdisk is packed, by its first bytes: LZ4 in the legacy framing
-/// Android uses or the standard one, gzip, or a bare newc archive.
+/// Android uses or the standard one, gzip, LZMA-alone, or a bare newc archive.
 const LZ4_LEGACY: &[u8] = &[0x02, 0x21, 0x4c, 0x18];
 const LZ4_FRAME: &[u8] = &[0x04, 0x22, 0x4d, 0x18];
 const GZIP: &[u8] = &[0x1f, 0x8b];
+const LZMA: &[u8] = &[0x5d, 0x00];
+const LZMA_MEMORY_LIMIT: u64 = 64 << 20;
+const LZMA_OUTPUT_LIMIT: u64 = 256 << 20;
 const NEWC: &[u8] = b"070701";
 
 /// Where a recovery's ramdisk keeps its program, now and in older layouts.
@@ -305,11 +308,23 @@ pub struct Image {
 
 /// What the file `file` of `len` bytes is as an image.
 pub fn open<R: Read + Seek>(file: &mut R, len: u64) -> Result<Image> {
+    open_with_detection(file, len, false)
+}
+
+pub(crate) fn open_for_install<R: Read + Seek>(file: &mut R, len: u64) -> Result<Image> {
+    open_with_detection(file, len, true)
+}
+
+fn open_with_detection<R: Read + Seek>(file: &mut R, len: u64, advisory: bool) -> Result<Image> {
     let layout = Layout::read(file, len)?;
     let mut image = Expanded::new(file, &layout);
     let mut head = Vec::with_capacity(HEAD);
     (&mut image).take(HEAD as u64).read_to_end(&mut head).context("read the image's first bytes")?;
-    let kind = detect(&mut image, &head)?;
+    let kind = match detect(&mut image, &head) {
+        Ok(kind) => kind,
+        Err(_) if advisory => ImageKind::Other,
+        Err(error) => return Err(error),
+    };
     Ok(Image { kind, layout })
 }
 
@@ -418,6 +433,9 @@ fn find<T>(packed: impl Read, wanted: impl Fn(&str) -> bool, take: impl FnOnce(&
         Box::new(lz4_flex::frame::FrameDecoder::new(packed))
     } else if start.starts_with(GZIP) {
         Box::new(flate2::bufread::MultiGzDecoder::new(packed))
+    } else if start.starts_with(LZMA) {
+        let stream = liblzma::stream::Stream::new_lzma_decoder(LZMA_MEMORY_LIMIT).context("start LZMA decoder")?;
+        Box::new(liblzma::bufread::XzDecoder::new_stream(packed, stream).take(LZMA_OUTPUT_LIMIT))
     } else if start.starts_with(NEWC) {
         Box::new(packed)
     } else {
@@ -457,7 +475,7 @@ pub fn device_config<R: Read + Seek>(file: &mut R) -> Result<Option<Vec<u8>>> {
     file.seek(SeekFrom::Start(header.ramdisk_position() as u64)).context("seek to the ramdisk")?;
     let mut ramdisk = BufReader::new(file.take(u64::from(header.ramdisk_size())));
     let start = ramdisk.fill_buf().context("read the ramdisk's first bytes")?;
-    if ![LZ4_LEGACY, LZ4_FRAME, GZIP, NEWC].iter().any(|magic| start.starts_with(magic)) {
+    if ![LZ4_LEGACY, LZ4_FRAME, GZIP, LZMA, NEWC].iter().any(|magic| start.starts_with(magic)) {
         return Ok(None);
     }
     let read = |entry: &mut dyn Read| {
@@ -566,6 +584,40 @@ pub(crate) enum RaphaelImageRoute {
 }
 
 #[cfg(any(target_os = "android", test))]
+impl RaphaelImageRoute {
+    pub(crate) fn target(self) -> Target {
+        let (name, place) = match self {
+            Self::Logical(name) => (name, Place::RetrofitLogical),
+            Self::Physical(name) | Self::StandardFilesystem(name) | Self::IndependentFilesystem(name) => (name, Place::Single),
+        };
+        Target { name: name.into(), place }
+    }
+
+    pub(crate) fn accepts_filesystem(self, fs: Filesystem) -> bool {
+        match self {
+            Self::StandardFilesystem("system" | "vendor" | "cust") => true,
+            Self::StandardFilesystem("cache") => fs != Filesystem::Erofs,
+            Self::Logical(_) => matches!(fs, Filesystem::Ext4 | Filesystem::Erofs),
+            Self::IndependentFilesystem(_) => fs == Filesystem::Ext4,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn raphael_image_routes(dynamic: bool) -> Vec<RaphaelImageRoute> {
+    use RaphaelImageRoute::*;
+    let mut routes: Vec<_> = ["boot", "recovery", "dtbo", "vbmeta", "logo"].into_iter().map(Physical).collect();
+    if dynamic {
+        routes.extend(["system", "vendor", "product", "odm", "system_ext"].into_iter().map(Logical));
+        routes.extend(["cust", "cache"].into_iter().map(IndependentFilesystem));
+    } else {
+        routes.extend(["system", "vendor", "cust", "cache"].into_iter().map(StandardFilesystem));
+    }
+    routes
+}
+
+#[cfg(any(target_os = "android", test))]
 pub(crate) fn raphael_image_route(dynamic: bool, kind: ImageKind, named: Option<&str>) -> Option<RaphaelImageRoute> {
     use RaphaelImageRoute::*;
     Some(match kind {
@@ -574,17 +626,10 @@ pub(crate) fn raphael_image_route(dynamic: bool, kind: ImageKind, named: Option<
         ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Generic | Ramdisk::None } if named != Some("recovery") => Physical("boot"),
         ImageKind::Dtbo => Physical("dtbo"),
         ImageKind::Vbmeta if !matches!(named, Some("vbmeta_system" | "vbmeta_vendor")) => Physical("vbmeta"),
-        ImageKind::Filesystem(filesystem @ (Filesystem::Ext4 | Filesystem::Erofs)) => {
+        ImageKind::Filesystem(filesystem) => {
             let named = named?;
-            if filesystem == Filesystem::Ext4 && let Some(name) = ["cust", "cache"].into_iter().find(|&name| name == named) {
-                if dynamic { IndependentFilesystem(name) } else { StandardFilesystem(name) }
-            } else if dynamic {
-                Logical(["system", "vendor", "product", "odm", "system_ext"].into_iter().find(|&name| name == named)?)
-            } else if filesystem == Filesystem::Ext4 {
-                StandardFilesystem(["system", "vendor"].into_iter().find(|&name| name == named)?)
-            } else {
-                return None;
-            }
+            return raphael_image_routes(dynamic).into_iter().find(|route| route.accepts_filesystem(filesystem)
+                && matches!(*route, StandardFilesystem(name) | IndependentFilesystem(name) | Logical(name) if name == named));
         }
         _ => return None,
     })
@@ -811,6 +856,7 @@ mod tests {
         logo[header + 8..header + 12].copy_from_slice(&5u32.to_le_bytes());
         logo[header + 12..header + 16].copy_from_slice(&1u32.to_le_bytes());
         assert!(kind_of(&logo).is_err(), "the magic alone is not enough");
+        assert_eq!(open_for_install(&mut Cursor::new(&logo), logo.len() as u64).unwrap().kind, ImageKind::Other);
         logo[picture..picture + 2].copy_from_slice(b"BM");
         logo[picture + 2..picture + 6].copy_from_slice(&58u32.to_le_bytes());
         logo[picture + 10..picture + 14].copy_from_slice(&54u32.to_le_bytes());
@@ -819,6 +865,31 @@ mod tests {
         assert!(kind_of(&logo[..picture + 57]).is_err(), "truncated bitmap");
         logo[header + 16..header + 24].copy_from_slice(&[5, 0, 0, 0, 1, 0, 0, 0]);
         assert!(kind_of(&logo).is_err(), "overlapping entries");
+    }
+
+    #[test]
+    fn unsupported_ramdisk_encoding_is_flashable_as_raw_but_broken_sparse_is_not() {
+        let boot = samples::boot_image(4096, b"unknown ramdisk encoding");
+        assert!(kind_of(&boot).is_err());
+        let image = open_for_install(&mut Cursor::new(&boot), boot.len() as u64).unwrap();
+        assert_eq!(image, Image { kind: ImageKind::Other, layout: Layout::whole(boot.len() as u64) });
+        let malformed = sparse(&[(ChunkType::Raw, 1, &[])]);
+        assert!(open_for_install(&mut Cursor::new(&malformed), malformed.len() as u64).is_err());
+    }
+
+    #[test]
+    fn manual_raphael_targets_never_offer_dynamic_backings_as_physical_system_or_vendor() {
+        for dynamic in [false, true] {
+            let targets: Vec<_> = raphael_image_routes(dynamic).into_iter().map(RaphaelImageRoute::target).collect();
+            let expected = if dynamic { Place::RetrofitLogical } else { Place::Single };
+            for name in ["system", "vendor"] {
+                assert_eq!(targets.iter().filter(|part| part.name == name).map(|part| part.place).collect::<Vec<_>>(), [expected]);
+            }
+            for name in ["boot", "recovery", "logo"] {
+                assert!(targets.iter().any(|part| part.name == name && part.place == Place::Single));
+            }
+            assert!(!targets.iter().any(|part| matches!(&*part.name, "super" | "userdata" | "modem" | "persist")));
+        }
     }
 
     #[test]
@@ -909,6 +980,33 @@ mod tests {
         assert_eq!(config, b"[device]\ncodename = \"ishtar\"\n");
         assert!(is_skyward(&mut Cursor::new(skyward_for("ishtar"))).unwrap());
         assert_eq!(device_config(&mut Cursor::new(recovery(false))).unwrap(), None);
+    }
+
+    #[test]
+    fn lzma_recovery_is_classified_and_its_device_configuration_is_read() {
+        use liblzma::stream::{LzmaOptions, Stream};
+        let mut archive = skyward_bootimg::Ramdisk { entries: Vec::new() };
+        let config = b"[device]\ncodename = \"raphael\"\n";
+        archive.add(RECOVERY_PROGRAMS[0], 0o755, Vec::new()).unwrap();
+        archive.add(skyward_config::ramdisk::CONFIG, 0o644, config.to_vec()).unwrap();
+        let options = LzmaOptions::new_preset(6).unwrap();
+        let stream = Stream::new_lzma_encoder(&options).unwrap();
+        let mut encoder = liblzma::write::XzEncoder::new_stream(Vec::new(), stream);
+        std::io::Write::write_all(&mut encoder, &archive.archive().unwrap()).unwrap();
+        let mut packed = encoder.finish().unwrap();
+        assert!(packed.starts_with(LZMA));
+        let image = boot_image(5000, &packed);
+        let kind = kind_of(&image).unwrap();
+        assert_eq!(kind, ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Recovery });
+        for dynamic in [false, true] {
+            assert_eq!(raphael_image_route(dynamic, kind, Some("recovery")), Some(RaphaelImageRoute::Physical("recovery")));
+        }
+        assert_eq!(device_config(&mut Cursor::new(image)).unwrap().as_deref(), Some(config.as_slice()));
+
+        packed[1..5].copy_from_slice(&(128u32 << 20).to_le_bytes());
+        assert!(kind_of(&boot_image(5000, &packed)).is_err(), "oversized dictionary");
+        packed.truncate(4);
+        assert!(kind_of(&boot_image(5000, &packed)).is_err(), "truncated stream");
     }
 
     #[test]
@@ -1085,6 +1183,7 @@ mod tests {
         let boot = ImageKind::Boot { kernel: true, ramdisk: Ramdisk::Generic };
         let ext4 = ImageKind::Filesystem(Filesystem::Ext4);
         let erofs = ImageKind::Filesystem(Filesystem::Erofs);
+        let f2fs = ImageKind::Filesystem(Filesystem::F2fs);
         for dynamic in [false, true] {
             for (kind, target) in [(recovery, "recovery"), (boot, "boot"), (ImageKind::Logo, "logo"),
                 (ImageKind::Dtbo, "dtbo"), (ImageKind::Vbmeta, "vbmeta")]
@@ -1093,8 +1192,9 @@ mod tests {
             }
             for filesystem in [ext4, erofs] {
                 for name in ["system", "vendor"] {
-                    let route = if dynamic { Some(Logical(name)) } else { (filesystem == ext4).then_some(StandardFilesystem(name)) };
-                    assert_eq!(raphael_image_route(dynamic, filesystem, Some(name)), route);
+                    let route = if dynamic { Logical(name) } else { StandardFilesystem(name) };
+                    assert_eq!(raphael_image_route(dynamic, filesystem, Some(name)), Some(route));
+                    assert_eq!(raphael_image_route(dynamic, f2fs, Some(name)), (!dynamic).then_some(StandardFilesystem(name)));
                 }
                 for name in ["odm", "product", "system_ext"] {
                     assert_eq!(raphael_image_route(dynamic, filesystem, Some(name)), dynamic.then_some(Logical(name)));
@@ -1103,13 +1203,14 @@ mod tests {
             for name in ["cust", "cache"] {
                 let route = if dynamic { IndependentFilesystem(name) } else { StandardFilesystem(name) };
                 assert_eq!(raphael_image_route(dynamic, ext4, Some(name)), Some(route));
-                assert_eq!(raphael_image_route(dynamic, erofs, Some(name)), None);
+                assert_eq!(raphael_image_route(dynamic, erofs, Some(name)), (!dynamic && name == "cust").then_some(route));
+                assert_eq!(raphael_image_route(dynamic, f2fs, Some(name)), (!dynamic).then_some(route));
             }
             assert_eq!(raphael_image_route(dynamic, recovery, Some("boot")), None);
             assert_eq!(raphael_image_route(dynamic, boot, Some("recovery")), None);
             assert_eq!(raphael_image_route(dynamic, ImageKind::Vbmeta, Some("vbmeta_vendor")), None);
             for (kind, name) in [(ImageKind::Super, "super"), (ImageKind::Other, "system"),
-                (ImageKind::VendorBoot, "vendor_boot"), (ImageKind::Filesystem(Filesystem::F2fs), "system")]
+                (ImageKind::VendorBoot, "vendor_boot")]
             {
                 assert_eq!(raphael_image_route(dynamic, kind, Some(name)), None);
             }

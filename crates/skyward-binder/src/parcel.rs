@@ -73,10 +73,18 @@ impl Parcel {
     /// A call to `interface`, opened with the header libbinder reads before
     /// it looks at anything the method itself takes.
     pub fn call(interface: &str) -> Parcel {
+        Self::call_with_header(interface, HEADER)
+    }
+
+    pub fn system_call(interface: &str) -> Parcel {
+        Self::call_with_header(interface, i32::from_be_bytes(*b"SYST"))
+    }
+
+    fn call_with_header(interface: &str, header: i32) -> Parcel {
         let mut p = Parcel::default();
         p.i32(STRICT_MODE_PENALTY_GATHER);
         p.i32(UNSET_WORK_SOURCE);
-        p.i32(HEADER);
+        p.i32(header);
         p.string(interface);
         p
     }

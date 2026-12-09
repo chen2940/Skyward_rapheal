@@ -277,7 +277,7 @@ impl Decryptor for Keymaster<'_> {
     }
 }
 
-fn legacy_hardware_blob(blob: &[u8]) -> Result<&[u8]> {
+pub(crate) fn legacy_hardware_blob(blob: &[u8]) -> Result<&[u8]> {
     match blob.strip_prefix(b"pKMblob") {
         Some([0, inner @ ..]) if !inner.is_empty() => Ok(inner),
         Some([1, ..]) => bail!("a software-emulated keystore2 blob cannot be opened with hardware Keymaster"),

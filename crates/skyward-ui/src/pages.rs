@@ -64,6 +64,8 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::Decrypt => decrypt(cx),
         Screen::Home => home(cx),
         Screen::Tools => tools(cx),
+        Screen::Aera => aera(cx),
+        Screen::AeraCatalog => aera_catalog(cx),
         Screen::Clock => clock(cx),
         Screen::Calculator => calculator(cx),
         Screen::FilePlaces => file_places(cx),
@@ -88,6 +90,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::RestorePassword => backup_password(cx, false),
         Screen::Advanced => advanced(cx),
         Screen::Files => files(cx),
+        Screen::Media => media(cx),
         Screen::FileInfo => file_info(cx),
         Screen::Permissions => permissions(cx),
         Screen::Editor => editor(cx),
@@ -223,7 +226,7 @@ pub fn home(cx: &Ctx) -> Frame {
     let fold = Fold { bar, hint: l.pick(texts::search::HINT), span: cards_top - bar.y };
     out.push(Hit { rect: bar, action: Action::Open(Screen::Search) });
 
-    let sub = match &i.os_version {
+    let sub = match &i.os_display_version {
         Some(v) => format!("{} · {v}", i.codename),
         None => i.codename.clone(),
     };
@@ -320,15 +323,285 @@ pub fn home(cx: &Ctx) -> Frame {
 
 pub fn tools(cx: &Ctx) -> Frame {
     let (t, f, l) = (cx.t, cx.f, cx.state.lang);
-    let mut c = page(cx);
+    let mut c = long_page(cx);
     let top = t.m.content_top;
-    let list = widgets::list(&mut c, t, f, top, &[
+    let rows = [
         Row::new(l.pick(CLOCK_TITLE)).icon(ORANGE, Icon::Clock),
         Row::new(l.pick(CALCULATOR_TITLE)).icon(BLUE, Icon::More),
         Row::new(l.pick(texts::page::FILES)).icon(BLUE, Icon::Folder),
-    ]);
-    let out = hits(&list.rows, &[Action::Open(Screen::Clock), Action::Open(Screen::Calculator), Action::Open(Screen::FilePlaces)]);
-    Frame::new(t, c, out, l.pick(TOOLS_TITLE), top)
+        Row::new(l.among("AERA 插件", "AERA 外掛", "AERA plugins")).icon(BLUE, Icon::More),
+    ];
+    let list = widgets::list(&mut c, t, f, top, &rows);
+    let out = hits(&list.rows, &[Action::Open(Screen::Clock), Action::Open(Screen::Calculator), Action::Open(Screen::FilePlaces), Action::OpenAeraCatalog]);
+    let bottom = widgets::paragraph(&mut c, t, f, list.bottom, aera_risk(l));
+    Frame::new(t, fit(c, t, bottom), out, l.pick(TOOLS_TITLE), top)
+}
+
+fn aera_risk(lang: Lang) -> &'static str {
+    lang.among(
+        "以 root 启动的插件可读写 Recovery 数据和分区。签名只验证来源，请仅运行你信任的插件。",
+        "以 root 啟動的外掛可讀寫 Recovery 資料及分割區。簽章僅驗證來源，請只執行你信任的外掛。",
+        "Plugins launched as root can modify Recovery data and partitions. A signature verifies the source only. Run only plugins you trust.",
+    )
+}
+
+fn aera_catalog(cx: &Ctx) -> Frame {
+    let theme = cx.t;
+    let mut measure = Canvas::band(theme.m.w, theme.m.h, 0..0, 0..0, theme.pal.bg);
+    let (bottom, _) = draw_aera_catalog(cx, &mut measure);
+    let mut canvas = sheet(cx, fitted(theme, bottom), theme.pal.bg);
+    let (_, hits) = draw_aera_catalog(cx, &mut canvas);
+    let title = cx.state.lang.among("AERA 插件", "AERA 外掛", "AERA plugins");
+    Frame::new(theme, canvas, hits, title, theme.m.content_top)
+}
+
+fn draw_aera_catalog(cx: &Ctx, canvas: &mut Canvas) -> (f32, Vec<Hit>) {
+    let (theme, fonts, lang) = (cx.t, cx.f, cx.state.lang);
+    let mut bottom = widgets::paragraph(canvas, theme, fonts, theme.m.content_top, aera_risk(lang));
+    bottom = widgets::paragraph(canvas, theme, fonts, bottom, lang.among(
+        "将官方签名的 .aerap 文件放入 /sdcard/Skyward/plugin 后重新扫描。",
+        "將官方簽署的 .aerap 檔案放入 /sdcard/Skyward/plugin 後重新掃描。",
+        "Place official signed .aerap files in /sdcard/Skyward/plugin, then rescan.",
+    ));
+    if !cx.state.data.storage_open() {
+        bottom = widgets::paragraph(canvas, theme, fonts, bottom, lang.among(
+            "请先解锁并挂载内部存储。", "請先解鎖並掛載內部儲存空間。", "Unlock and mount internal storage first.",
+        ));
+        return (bottom, Vec::new());
+    }
+
+    let rect = widgets::button(canvas, theme, fonts, bottom + theme.m.dp(12.0), lang.among("重新扫描", "重新掃描", "Rescan"));
+    let mut out = vec![Hit { rect, action: Action::ScanAera }];
+    bottom = rect.y + rect.h + theme.m.dp(12.0);
+    match &cx.state.aera_catalog {
+        Some(Ok(catalog)) => {
+            if catalog.plugins.is_empty() {
+                bottom = widgets::paragraph(canvas, theme, fonts, bottom, lang.among(
+                    "未找到兼容且签名有效的插件。", "找不到相容且簽章有效的外掛。", "No compatible signed plugins found.",
+                ));
+            }
+            if catalog.rejected > 0 {
+                let label = lang.among("已跳过无效或不兼容的包：", "已略過無效或不相容的套件：", "Invalid or incompatible packages skipped: ");
+                bottom = widgets::paragraph(canvas, theme, fonts, bottom, &format!("{label}{}", catalog.rejected));
+            }
+            if catalog.truncated {
+                bottom = widgets::paragraph(canvas, theme, fonts, bottom, lang.among(
+                    "目录超出扫描上限，部分包未检查。", "目錄超出掃描上限，部分套件未檢查。", "Scan limit reached. Some packages were not checked.",
+                ));
+            }
+            if !catalog.plugins.is_empty() {
+                let rows: Vec<_> = catalog.plugins.iter().map(|(name, details)| Row::new(name).subtitle(details)).collect();
+                let list = widgets::list(canvas, theme, fonts, bottom, &rows);
+                out.extend(list.rows.into_iter().enumerate().map(|(index, rect)| Hit { rect, action: Action::SelectAera(index) }));
+                bottom = list.bottom;
+            }
+        }
+        Some(Err(error)) => bottom = widgets::paragraph(canvas, theme, fonts, bottom, error),
+        None => (),
+    }
+    (bottom, out)
+}
+
+fn aera(cx: &Ctx) -> Frame {
+    if let Some(browser) = &cx.state.aera_browser { return aera_browser(cx, browser); }
+    let theme = cx.t;
+    let mut measure = Canvas::band(theme.m.w, theme.m.h, 0..0, 0..0, theme.pal.bg);
+    let (bottom, _) = draw_aera(cx, &mut measure);
+    let mut canvas = sheet(cx, fitted(theme, bottom), theme.pal.bg);
+    let (_, hits) = draw_aera(cx, &mut canvas);
+    Frame::new(theme, canvas, hits, "AERA", theme.m.content_top)
+}
+
+fn aera_browser(cx: &Ctx, browser: &crate::app::AeraBrowser) -> Frame {
+    use crate::app::{AERA_BROWSER_MAX_ZOOM, AERA_BROWSER_MIN_ZOOM, AeraBrowser, BrowserAction};
+    let (theme, fonts, lang) = (cx.t, cx.f, cx.state.lang);
+    let metrics = &theme.m;
+    let toolbar = AeraBrowser::toolbar(theme);
+    let top = toolbar.y + toolbar.h + metrics.dp(4.0);
+    let mut canvas = page(cx);
+    let mut actions = Vec::new();
+    let mut caret = None;
+    let running = browser.frame.is_some();
+    let gap = metrics.dp(5.0);
+    let inset = metrics.dp(8.0);
+    let size = metrics.dp(42.0).min((toolbar.w - 2.0 * inset - 6.0 * gap) / 7.0);
+    let (zoom_down, zoom_up) = (browser.zoom > AERA_BROWSER_MIN_ZOOM, browser.zoom < AERA_BROWSER_MAX_ZOOM);
+    let controls = [
+        ("×", BrowserAction::Close, true), ("‹", BrowserAction::Back, running),
+        ("›", BrowserAction::Forward, running), ("R", BrowserAction::Reload, running),
+        ("−", BrowserAction::ZoomOut, zoom_down), ("+", BrowserAction::ZoomIn, zoom_up),
+        (lang.among("任务", "任務", "Tasks"), BrowserAction::Manager, true),
+    ];
+    for (index, (label, action, enabled)) in controls.into_iter().enumerate() {
+        if (!running || browser.manager) && !matches!(action, BrowserAction::Close | BrowserAction::Manager) { continue; }
+        let x = if index < 4 { inset + index as f32 * (size + gap) }
+            else { toolbar.w - inset - (7 - index) as f32 * size - (6 - index) as f32 * gap };
+        let rect = Rect::new(x, toolbar.y, size, toolbar.h);
+        let (centre_x, centre_y) = rect.centre();
+        canvas.fill_round_rect(rect.x, rect.y, rect.w, rect.h, metrics.dp(9.0), theme.pal.card);
+        let manager = action == BrowserAction::Manager;
+        let ink = if manager && (browser.manager || browser.downloads.iter().any(|(_, status)| status.active())) { theme.pal.accent }
+            else if enabled { theme.pal.text } else { theme.pal.placeholder };
+        canvas.text_center_in(&fonts.heading, label, centre_x, centre_y, metrics.dp(if manager { 12.0 } else { 19.0 }), ink, rect.w);
+        if enabled { actions.push(Hit { rect, action: Action::Browser(action) }); }
+    }
+    if browser.manager {
+        aera_load_manager(cx, browser, &mut canvas, &mut actions, top);
+        return Frame { back: false, header: false, ..Frame::new(theme, canvas, actions, "", top) };
+    }
+    if browser.frame.is_some() {
+        let row = browser.address_row(theme);
+        let key_size = metrics.dp(44.0);
+        let key = Rect::new(row.w - inset - key_size, row.y, key_size, row.h);
+        let field = widgets::address_field(&mut canvas, theme, fonts, Rect::new(inset, row.y, key.x - gap - inset, row.h),
+            &browser.address, browser.draft.as_deref(),
+            lang.among("输入网址", "輸入網址", "Enter address"));
+        actions.push(Hit { rect: field.field, action: Action::Browser(BrowserAction::Address) });
+        if let Some(rect) = field.clear { actions.push(Hit { rect, action: Action::Browser(BrowserAction::ClearAddress) }); }
+        if browser.draft.is_some() { caret = Some(field.caret); }
+        let (key_x, key_y) = key.centre();
+        canvas.fill_round_rect(key.x, key.y, key.w, key.h, metrics.dp(9.0), theme.pal.card);
+        let ink = if browser.keyboard { theme.pal.accent } else { theme.pal.text };
+        canvas.text_center_in(&fonts.heading, lang.among("键盘", "鍵盤", "Keys"), key_x, key_y, metrics.dp(12.0), ink, key.w);
+        actions.push(Hit { rect: key, action: Action::Browser(BrowserAction::Keyboard) });
+        for (index, text) in browser.footer_statuses().enumerate() {
+            canvas.text_vc(&fonts.heading, text, inset, row.y - metrics.dp(12.0 + index as f32 * 20.0),
+                metrics.dp(12.0), theme.pal.accent, Some(row.w - 2.0 * inset));
+        }
+        if browser.keyboard {
+            let enter = if browser.draft.is_some() { lang.among("前往", "前往", "Go") } else { lang.among("回车", "換行", "Enter") };
+            keyboard_hits(&mut canvas, theme, fonts, cx.state, enter, &mut actions);
+        }
+    } else {
+        let mut bottom = widgets::paragraph(&mut canvas, theme, fonts, top, &browser.notice);
+        if !browser.download_status.is_empty() {
+            bottom = widgets::paragraph(&mut canvas, theme, fonts, bottom, &browser.download_status);
+        }
+        if browser.stopped {
+            let rect = widgets::button(&mut canvas, theme, fonts, bottom + metrics.dp(12.0),
+                lang.among("重试浏览器", "重試瀏覽器", "Retry browser"));
+            actions.push(Hit { rect, action: Action::Browser(BrowserAction::Reload) });
+            if !browser.address.is_empty() {
+                canvas.text_vc(&fonts.heading, &browser.address, metrics.margin, rect.y + rect.h + metrics.dp(24.0),
+                    metrics.dp(16.0), theme.pal.placeholder, Some(metrics.w as f32 - 2.0 * metrics.margin));
+            }
+        }
+    }
+    Frame { caret, back: false, header: false, ..Frame::new(theme, canvas, actions, "", top) }
+}
+
+fn aera_load_manager(cx: &Ctx, browser: &crate::app::AeraBrowser, canvas: &mut Canvas, actions: &mut Vec<Hit>, top: f32) {
+    use crate::app::BrowserAction;
+    let (theme, fonts, lang) = (cx.t, cx.f, cx.state.lang);
+    let metrics = theme.m;
+    let inset = metrics.dp(12.0);
+    let width = metrics.w as f32 - inset * 2.0;
+    let button_width = metrics.dp(76.0).min(width * 0.32);
+    let line = |canvas: &mut Canvas, text: &str, y, size, ink, available| {
+        canvas.text_vc(&fonts.heading, text, inset, y, metrics.dp(size), ink, Some(available));
+    };
+    let button = |canvas: &mut Canvas, actions: &mut Vec<Hit>, rect: Rect, text, action| {
+        let (x, y) = rect.centre();
+        canvas.fill_round_rect(rect.x, rect.y, rect.w, rect.h, metrics.dp(8.0), theme.pal.card);
+        canvas.text_center_in(&fonts.heading, text, x, y, metrics.dp(13.0), theme.pal.accent, rect.w);
+        actions.push(Hit { rect, action: Action::Browser(action) });
+    };
+    line(canvas, lang.among("加载管理器", "載入管理員", "Load manager"), top + metrics.dp(17.0), 21.0, theme.pal.text, width);
+    let loading = browser.page_progress.is_some_and(|(loading, _)| loading) && !browser.stopped;
+    let page = match browser.page_progress {
+        Some((true, percent)) => format!("{} {percent}%", lang.among("网页加载中", "網頁載入中", "Loading page")),
+        Some((false, 100)) if browser.notice.is_empty() => lang.among("网页已加载", "網頁已載入", "Page loaded").into(),
+        _ => lang.among("网页未在加载", "網頁未在載入", "No page loading").into(),
+    };
+    let page_y = top + metrics.dp(54.0);
+    line(canvas, &page, page_y, 17.0, theme.pal.text, width - if loading { button_width } else { 0.0 });
+    if loading {
+        let height = metrics.dp(35.0);
+        button(canvas, actions, Rect::new(inset + width - button_width, page_y - height / 2.0, button_width, height),
+            lang.among("停止", "停止", "Stop"), BrowserAction::Stop);
+    }
+    line(canvas, &browser.address, top + metrics.dp(76.0), 13.0, theme.pal.placeholder, width);
+    line(canvas, &browser.notice, top + metrics.dp(97.0), 13.0, theme.pal.accent, width);
+    line(canvas, lang.among("文件下载", "檔案下載", "File downloads"), top + metrics.dp(127.0), 17.0, theme.pal.text, width);
+    let entries_y = top + metrics.dp(145.0);
+    let row = metrics.dp(47.0);
+    let per_page = (((metrics.h as f32 - entries_y - metrics.dp(56.0)) / row) as usize).max(1);
+    let pages = browser.downloads.len().div_ceil(per_page).max(1);
+    let page = browser.download_page.min(pages - 1);
+    if browser.downloads.is_empty() {
+        line(canvas, lang.among("本次会话还没有下载任务", "這次工作階段尚無下載任務", "No downloads in this session"),
+            entries_y + row * 0.5, 14.0, theme.pal.placeholder, width);
+    }
+    for (index, (id, status)) in browser.downloads.iter().skip(page * per_page).take(per_page).enumerate() {
+        let y = entries_y + index as f32 * row;
+        let label = format!("#{id}  {}", status.label(lang));
+        let active = status.active();
+        line(canvas, &label, y + row * 0.5, 14.0, theme.pal.text, width - if active { button_width + inset } else { 0.0 });
+        if active {
+            button(canvas, actions, Rect::new(inset + width - button_width, y + metrics.dp(4.0), button_width, row - metrics.dp(8.0)),
+                lang.among("取消", "取消", "Cancel"), BrowserAction::CancelDownload(*id));
+        }
+    }
+    if pages > 1 {
+        let y = metrics.h as f32 - metrics.dp(47.0);
+        let height = metrics.dp(36.0);
+        if page > 0 {
+            button(canvas, actions, Rect::new(inset, y, button_width, height),
+                lang.among("上一页", "上一頁", "Prev"), BrowserAction::DownloadPage(page - 1));
+        }
+        if page + 1 < pages {
+            button(canvas, actions, Rect::new(inset + width - button_width, y, button_width, height),
+                lang.among("下一页", "下一頁", "Next"), BrowserAction::DownloadPage(page + 1));
+        }
+        canvas.text_center_in(&fonts.heading, &format!("{}/{pages}", page + 1), inset + width * 0.5, y + height * 0.5,
+            metrics.dp(14.0), theme.pal.placeholder, width - button_width * 2.0);
+    }
+}
+
+fn draw_aera(cx: &Ctx, canvas: &mut Canvas) -> (f32, Vec<Hit>) {
+    let (t, f, l) = (cx.t, cx.f, cx.state.lang);
+    let mut y = t.m.content_top;
+    let mut out = Vec::new();
+    if let Some(plugin) = &cx.state.aera {
+        y = widgets::paragraph(canvas, t, f, y, &plugin.title);
+        if !plugin.body.is_empty() { y = widgets::paragraph(canvas, t, f, y, &plugin.body); }
+        if cx.state.aera_review && cx.state.aera_browser_review {
+            y = widgets::paragraph(canvas, t, f, y, l.among(
+                "官方签名已验证。浏览器以隔离的低权限账户运行，可联网并使用 GPU。支持下载的版本会将文件存入 /sdcard/Skyward/Download。请勿在 Recovery 中输入敏感信息。",
+                "官方簽章已驗證。瀏覽器以隔離的低權限帳戶執行，可連線並使用 GPU，支援下載的版本會將檔案儲存至 /sdcard/Skyward/Download。請勿在 Recovery 中輸入敏感資料。",
+                "Official signature verified. The browser runs with restricted network and GPU access. Versions supporting downloads save files to /sdcard/Skyward/Download. Avoid entering sensitive information in Recovery."));
+            let rect = widgets::button(canvas, t, f, y, l.among("隔离启动浏览器", "隔離啟動瀏覽器", "Run isolated browser"));
+            y = rect.y + rect.h;
+            out.push(Hit { rect, action: Action::StartAera });
+        } else if cx.state.aera_review {
+            y = widgets::paragraph(canvas, t, f, y, l.among(
+                "官方签名已验证。启动后此插件拥有 Recovery 的完整 root 权限，可读取或修改数据及分区。仅在信任此插件时继续。",
+                "官方簽章已驗證。啟動後此外掛擁有 Recovery 的完整 root 權限，可讀取或修改資料及分割區。僅在信任此外掛時繼續。",
+                "Official signature verified. This plugin runs with full Recovery root access and can read or modify data and partitions. Continue only if you trust it."));
+            let rect = widgets::button(canvas, t, f, y, l.among("以 root 启动", "以 root 啟動", "Run as root"));
+            y = rect.y + rect.h;
+            out.push(Hit { rect, action: Action::StartAera });
+        } else {
+            for (id, label, disabled) in &plugin.buttons {
+                if *disabled { continue }
+                let rect = widgets::button(canvas, t, f, y, label);
+                y = rect.y + rect.h + t.m.dp(8.0);
+                out.push(Hit { rect, action: Action::AeraButton(*id) });
+            }
+            if !plugin.status.is_empty() { y = widgets::paragraph(canvas, t, f, y, &plugin.status); }
+            let mut rows = Vec::new();
+            for (id, name, value) in &plugin.metrics {
+                if *id == 0 {
+                    if !rows.is_empty() { y = widgets::list(canvas, t, f, y, &rows).bottom; rows.clear(); }
+                    y = widgets::paragraph(canvas, t, f, y, name);
+                } else {
+                    rows.push(Row::new(name).trail(Trail::Value(value)));
+                }
+            }
+            if !rows.is_empty() { y = widgets::list(canvas, t, f, y, &rows).bottom; }
+        }
+    }
+    (y, out)
 }
 
 pub fn clock(cx: &Ctx) -> Frame {
@@ -506,7 +779,13 @@ pub fn settings(cx: &Ctx) -> Frame {
     if let Some(r) = vibration.below {
         out.push(Hit { rect: r, action: Action::Toggle(Switch::Vibrate) });
     }
-    y = widgets::section(&mut c, t, f, vibration.bottom, l.pick(texts::settings::GENERAL));
+    let after_sound = if s.raphael_layout.is_some() {
+        let volume = widgets::slider_card(&mut c, t, f, vibration.bottom + t.m.card_gap, Caption::Volume,
+            l.among("媒体音量", "媒體音量", "Media volume"), s.media_volume, None);
+        out.push(Hit { rect: volume.track, action: Action::Slider(Slider::MediaVolume) });
+        volume.bottom
+    } else { vibration.bottom };
+    y = widgets::section(&mut c, t, f, after_sound, l.pick(texts::settings::GENERAL));
     let general = widgets::list(&mut c, t, f, y, &[
         Row::new(wallpaper_title(l)).icon(PURPLE, Icon::Wallpaper).trail(Trail::Value(if s.wallpaper.is_some() {
             l.among("已应用", "已套用", "Applied")
@@ -771,7 +1050,7 @@ fn about_cards(cx: &Ctx, c: &mut Canvas) -> (Vec<Hit>, f32, f32) {
         Fact { title: l.pick(texts::specs::MODEL), value: model_label(l, i).into(), link: false },
         Fact { title: l.pick(texts::specs::STORAGE), value: storage, link: true },
     ];
-    if let Some(v) = &i.os_version {
+    if let Some(v) = &i.os_display_version {
         facts.push(Fact { title: l.pick(texts::specs::OS_VERSION), value: v.clone(), link: false });
     }
     if let Some(r) = &i.android {
@@ -836,7 +1115,7 @@ pub fn specs(cx: &Ctx) -> Frame {
     grid.push(Spec { icon: Outline::Tag, label: l.pick(texts::specs::CODENAME), value: i.codename.clone() });
     let mut y = widgets::spec_grid(&mut c, t, f, top, &grid);
 
-    if let Some(v) = &i.os_version {
+    if let Some(v) = &i.os_display_version {
         y = widgets::info_card(&mut c, t, f, y + gap, &[(l.pick(texts::specs::OS_VERSION), v.clone())]);
     }
     if let Some(r) = &i.android {
@@ -898,7 +1177,7 @@ pub fn specs(cx: &Ctx) -> Frame {
 /// a user whose files wait on one is asked with the control that lock is
 /// answered with, from the start.
 pub fn decrypt(cx: &Ctx) -> Frame {
-    let (c, l) = (page(cx), cx.state.lang);
+    let (c, l) = (long_page(cx), cx.state.lang);
     match &cx.state.data {
         Data::Locked { user, keys, checking } => code(cx, c, *user, *keys, *checking),
         Data::Closed => data_status(cx, c, Icon::Lock,
@@ -937,28 +1216,40 @@ fn data_status(cx: &Ctx, mut c: Canvas, icon: Icon, title: &str, note: Option<&s
     let (t, f, l) = (cx.t, cx.f, cx.state.lang);
     let m = &t.m;
     let x = m.w as f32 / 2.0;
-    let sign_cy = m.dp(150.0);
+    let sign_cy = m.dp(120.0);
     c.fill_circle(x, sign_cy, m.dp(30.0), t.pal.card);
     icons::glyph(&mut c, icon, x, sign_cy, m.dp(40.0), t.pal.accent);
     // What stands under the title moves down by the lines the title takes.
     let room = m.w as f32 - m.title_x * 2.0;
-    let more = widgets::centred(&mut c, &f.heading, title, x, sign_cy + m.dp(64.0), m.dp(24.0), m.dp(TITLE_PITCH), t.pal.text, room);
-    if let Some(note) = note {
-        widgets::centred(&mut c, &f.body, note, x, sign_cy + m.dp(98.0) + more, m.sub_px, m.sub_pitch, t.pal.subtitle, room);
-    }
+    let title_cy = sign_cy + m.dp(54.0);
+    let more = widgets::centred(&mut c, &f.heading, title, x, title_cy, m.dp(24.0), m.dp(TITLE_PITCH), t.pal.text, room);
     let mut out = Vec::new();
-    if let Some(why) = why {
-        widgets::paragraph(&mut c, t, f, sign_cy + m.dp(88.0) + more, why);
+    let mut bottom = decrypt_options(cx, &mut c, &mut out, title_cy + more + m.dp(24.0));
+    if let Some(note) = note {
+        bottom += m.dp(23.0);
+        bottom += widgets::centred(&mut c, &f.body, note, x, bottom, m.sub_px, m.sub_pitch, t.pal.subtitle, room) + m.sub_px;
     }
-    let leave_cy = m.h as f32 - m.dp(64.0);
-    decrypt_options(cx, &mut c, &mut out, leave_cy - m.dp(152.0));
+    if let Some(why) = why {
+        bottom = widgets::paragraph(&mut c, t, f, bottom + m.dp(16.0), why);
+    }
+    let decrypt_progress = (cx.state.data == Data::Opening).then(|| decrypt_track(&mut c, t, bottom + m.dp(12.0)));
+    let leave_cy = (m.h as f32 - m.dp(64.0)).max(bottom + m.dp(56.0));
     let leave = l.pick(if matches!(cx.state.data, Data::Open | Data::Mounted | Data::Erased) { texts::common::DONE } else { texts::decrypt::NOT_NOW });
     c.text_center(&f.heading, leave, x, leave_cy, m.row_title_px, t.pal.accent);
     out.push(Hit { rect: Rect::new(x - m.dp(80.0), leave_cy - m.dp(24.0), m.dp(160.0), m.dp(48.0)), action: Action::Skip });
-    Frame { header: false, ..Frame::new(t, c, out, l.pick(texts::page::DECRYPT), 0.0) }
+    let height = (leave_cy + m.dp(48.0)).ceil() as u32;
+    Frame { header: false, decrypt_progress, ..Frame::new(t, c.crop_height(height.max(m.h)), out, l.pick(texts::page::DECRYPT), 0.0) }
 }
 
-fn decrypt_options(cx: &Ctx, canvas: &mut Canvas, hits: &mut Vec<Hit>, top: f32) {
+fn decrypt_track(canvas: &mut Canvas, theme: &Theme, y: f32) -> Rect {
+    let metrics = &theme.m;
+    let width = metrics.dp(192.0).min(metrics.w as f32 - 2.0 * metrics.margin);
+    let track = Rect::new((metrics.w as f32 - width) / 2.0, y, width, metrics.dp(5.0));
+    canvas.fill_round_rect(track.x, track.y, track.w, track.h, track.h / 2.0, theme.pal.track);
+    track
+}
+
+fn decrypt_options(cx: &Ctx, canvas: &mut Canvas, hits: &mut Vec<Hit>, top: f32) -> f32 {
     let (theme, fonts, state) = (cx.t, cx.f, cx.state);
     let lang = state.lang;
     let mount = Row::new(lang.among("挂载 Data", "掛載 Data", "Mount Data"))
@@ -975,6 +1266,7 @@ fn decrypt_options(cx: &Ctx, canvas: &mut Canvas, hits: &mut Vec<Hit>, top: f32)
     if let Some(&rect) = card.rows.get(1) {
         hits.push(Hit { rect, action: Action::Toggle(Switch::RememberCredential) });
     }
+    card.bottom
 }
 
 /// A user's own files wait on their screen lock: the control it is
@@ -992,21 +1284,31 @@ fn code(cx: &Ctx, mut c: Canvas, user: u32, keys: Keys, checking: bool) -> Frame
     };
     let note = l.pick(if checking { texts::decrypt::CHECKING } else { texts::decrypt::TO_SEE_FILES });
     let room = m.w as f32 - m.title_x * 2.0;
-    let more = widgets::centred(&mut c, &f.heading, &title, x, m.dp(130.0), m.dp(24.0), m.dp(TITLE_PITCH), t.pal.text, room);
-    widgets::centred(&mut c, &f.body, note, x, m.dp(166.0) + more, m.sub_px, m.sub_pitch, t.pal.subtitle, room);
+    let title_cy = m.dp(104.0);
+    let more = widgets::centred(&mut c, &f.heading, &title, x, title_cy, m.dp(24.0), m.dp(TITLE_PITCH), t.pal.text, room);
+    let note_cy = decrypt_options(cx, &mut c, &mut out, title_cy + more + m.dp(24.0)) + m.dp(22.0);
+    let note_end = note_cy + widgets::centred(&mut c, &f.body, note, x, note_cy, m.sub_px, m.sub_pitch, t.pal.subtitle, room);
+    let decrypt_progress = checking.then(|| decrypt_track(&mut c, t, note_end + m.dp(16.0)));
+    let input_top = note_end + m.dp(29.0);
+    let panel_height = match keys {
+        Keys::Letters => widgets::keyboard_height(t),
+        Keys::Digits => widgets::keypad_height(t),
+        Keys::Pattern => m.dp(26.0),
+    };
+    let input_room = if keys == Keys::Pattern { m.dp(218.0) } else { m.dp(112.0) };
+    let page_height = (m.h as f32).max((input_top + input_room + panel_height).ceil());
+    let panel_top = page_height - panel_height;
     let mut pattern = None;
-    let bottom = match keys {
+    match keys {
         Keys::Letters => {
-            let top = m.h as f32 - widgets::keyboard_height(t);
-            let caps = widgets::keyboard(&mut c, t, f, l, top, s.layer, s.key_held(), l.pick(texts::page::DECRYPT));
+            let caps = widgets::keyboard(&mut c, t, f, l, panel_top, s.layer, s.key_held(), l.pick(texts::page::DECRYPT));
             if !checking {
                 out.extend(caps.into_iter().map(|(rect, cap)| Hit { rect, action: Action::Type(cap) }));
             }
-            top
         }
         Keys::Pattern => {
-            let controls_top = m.h as f32 - m.dp(246.0);
-            let grid_top = m.dp(215.0) + more;
+            let controls_top = panel_top - m.dp(66.0);
+            let grid_top = input_top;
             let reach = m.dp(widgets::PATTERN_REACH_DP);
             let span = m.dp(300.0).min((controls_top - grid_top - 2.0 * reach).max(m.dp(1.0)));
             let cy = grid_top + (controls_top - grid_top) / 2.0;
@@ -1016,27 +1318,23 @@ fn code(cx: &Ctx, mut c: Canvas, user: u32, keys: Keys, checking: bool) -> Frame
                 out.push(Hit { rect: Rect::new(x - radius, cy - radius, radius * 2.0, radius * 2.0), action: Action::Pattern });
                 pattern = Some((x, cy, span));
             }
-            m.h as f32 - m.dp(26.0)
         }
         Keys::Digits => {
-            let top = m.h as f32 - widgets::keypad_height(t);
-            let caps = widgets::keypad(&mut c, t, f, l, top, s.key_held());
+            let caps = widgets::keypad(&mut c, t, f, l, panel_top, s.key_held());
             if !checking {
                 out.extend(caps.into_iter().map(|(rect, cap)| Hit { rect, action: Action::Type(cap) }));
             }
-            top
         }
-    };
+    }
     // The dots sit just above whatever types into them; a pattern is its
     // own showing of what has been drawn.
     if keys != Keys::Pattern {
-        widgets::code_dots(&mut c, t, x, bottom - m.dp(92.0), s.code.chars().count());
+        widgets::code_dots(&mut c, t, x, panel_top - m.dp(92.0), s.code.chars().count());
     }
-    decrypt_options(cx, &mut c, &mut out, bottom - m.dp(220.0));
-    let skip_cy = bottom - m.dp(34.0);
+    let skip_cy = panel_top - m.dp(34.0);
     c.text_center(&f.heading, l.pick(texts::decrypt::NOT_NOW), x, skip_cy, m.row_title_px, t.pal.accent);
     out.push(Hit { rect: Rect::new(x - m.dp(80.0), skip_cy - m.dp(24.0), m.dp(160.0), m.dp(48.0)), action: Action::Skip });
-    Frame { header: false, pattern, ..Frame::new(t, c, out, l.pick(texts::page::DECRYPT), 0.0) }
+    Frame { header: false, pattern, decrypt_progress, ..Frame::new(t, c.crop_height(page_height as u32), out, l.pick(texts::page::DECRYPT), 0.0) }
 }
 
 /// Reboot target picker with a swipe-to-confirm control.
@@ -1154,7 +1452,7 @@ pub fn install(cx: &Ctx) -> Frame {
     let mut c = long_page(cx);
     let top = t.m.content_top;
     let mut facts = Vec::new();
-    if let Some(v) = &i.os_version {
+    if let Some(v) = &i.os_display_version {
         facts.push((l.pick(texts::install::CURRENT_SYSTEM), v.clone()));
     }
     if let Some(p) = &i.security_patch {
@@ -1200,13 +1498,9 @@ pub fn install(cx: &Ctx) -> Frame {
     let from_usb = Action::Open(Screen::Choose(Place::UsbDrive));
     let mut out = hits(&methods.rows[methods.rows.len() - 3..], &[from_storage, from_usb, Action::Sideload]);
     // A phone that can hold a second system installs one from here too.
-    let y = widgets::footnote(&mut c, t, f, methods.bottom, install_description(cx.state));
-    let y = widgets::section(&mut c, t, f, y, l.pick(texts::common::OPTIONS));
-    let check = Row::new(l.pick(texts::install::VERIFY_SIGNATURES)).trail(Trail::Switch(cx.state.check_signature));
-    let signature = widgets::list(&mut c, t, f, y, &[check]);
-    out.extend(hits(&signature.rows, &[Action::Toggle(Switch::Signature)]));
-    let mut y = widgets::footnote(&mut c, t, f, signature.bottom, l.pick(texts::install::VERIFY_SIGNATURES_NOTE));
+    let mut y = widgets::footnote(&mut c, t, f, methods.bottom, install_description(cx.state));
     if cfg!(feature = "ab") && cx.state.recovery_partitions {
+        y = widgets::section(&mut c, t, f, y, l.pick(texts::common::OPTIONS));
         let row = Row::new(l.pick(texts::install::FLASH_SKYWARD_AGAIN)).trail(Trail::Switch(cx.state.keep_recovery));
         let options = widgets::list(&mut c, t, f, y + t.m.card_gap, &[row]);
         out.extend(hits(&options.rows, &[Action::Toggle(Switch::KeepRecovery)]));
@@ -1451,7 +1745,7 @@ pub fn installing(cx: &Ctx) -> Frame {
                 .partitions
                 .iter()
                 .enumerate()
-                .map(|(k, p)| Row::new(&p.name).subtitle(fmt::partition_role(l, p)).trail(Trail::Check(k == choice.partition)))
+                .map(|(k, p)| Row::new(&p.name).subtitle(fmt::partition_role(l, p)).trail(Trail::Check(Some(k) == choice.partition)))
                 .collect();
             let parts = widgets::list(&mut c, t, f, y, &rows);
             let choose: Vec<Action> = (0..choice.partitions.len()).map(Action::FlashPartition).collect();
@@ -1459,7 +1753,12 @@ pub fn installing(cx: &Ctx) -> Frame {
             // A partition the phone has in each slot goes to the slots
             // picked, and a logical one to the slot the phone runs from,
             // which is shown with nothing to pick; super is in no slot.
-            let bottom = match choice.partitions[choice.partition].place {
+            let Some(partition) = choice.partition else {
+                let note = l.among("请选择镜像对应的分区。Skyward 不判断镜像是否适配。", "請選擇映像對應的分割區。Skyward 不判斷映像是否相容。", "Choose the partition for this image. Skyward does not check image compatibility.");
+                let bottom = widgets::footnote(&mut c, t, f, parts.bottom, note);
+                return Frame::new(t, fit(c, t, bottom), out, install_title(l, s.source), top);
+            };
+            let bottom = match choice.partitions[partition].place {
                 FlashPlace::Slotted => {
                     let y = widgets::section(&mut c, t, f, parts.bottom, l.pick(texts::slot::TITLE));
                     let titles = Pick::ALL.map(|p| pick_title(l, p, i.slot));
@@ -1580,10 +1879,27 @@ pub fn installing(cx: &Ctx) -> Frame {
             let y = widgets::progress_card(&mut c, t, f, top, &texts::installing::named(l, name), &detail, done);
             widgets::footnote(&mut c, t, f, y, until_installed(l, s.source))
         }
-        Install::ConfirmingScript => {
+        Install::ConfirmingScript { dynamic, cust_pool } => {
             let name = s.package_name.as_deref().unwrap_or(l.pick(texts::installing::FLASHABLE_ZIP));
             let detail = l.pick(texts::installing::SCRIPT_WARNING);
             let mut y = widgets::list(&mut c, t, f, top, &[standing(name, ORANGE, Icon::Install, detail)]).bottom;
+            let responsibility = l.among("请自行确认包的来源、机型与分区布局。Skyward 不验证兼容性。", "請自行確認套件的來源、機型與分割區配置。Skyward 不驗證相容性。", "Confirm the package source, device and partition layout. Skyward does not check compatibility.");
+            y = widgets::footnote(&mut c, t, f, y, responsibility);
+            if *dynamic {
+                let note = l.among("检测到 dynamic_partitions_op_list：这是动态分区包。", "偵測到 dynamic_partitions_op_list：這是動態分割區套件。", "Dynamic partition package: contains dynamic_partitions_op_list.");
+                y = widgets::footnote(&mut c, t, f, y, note);
+                if !s.raphael_retrofit {
+                    let note = l.among("当前未处于动态分区模式，Skyward 不会代为切换布局。", "目前未處於動態分割區模式，Skyward 不會代為切換配置。", "The current layout is not dynamic. Skyward will not switch it for you.");
+                    y = widgets::footnote(&mut c, t, f, y, note);
+                }
+            }
+            if *cust_pool {
+                let note = l.among("此包将使用 cust 作为动态池的一部分，原 cust 内容可能被覆盖。", "此套件將使用 cust 作為動態池的一部分，原 cust 內容可能被覆寫。", "This ZIP uses cust as pool storage. Its existing contents may be overwritten.");
+                y = widgets::footnote(&mut c, t, f, y, note);
+            } else if *dynamic && s.raphael_retrofit {
+                let note = l.among("若从三承载池切回独立 cust，正在使用的旧 ROM 布局可能被清除。请完成全量 ROM 安装。", "若從三承載池切回獨立 cust，正在使用的舊 ROM 配置可能被清除。請完成完整 ROM 安裝。", "Leaving a three-device pool can invalidate the existing ROM. Finish installing the full ROM before rebooting.");
+                y = widgets::footnote(&mut c, t, f, y, note);
+            }
             if let Some(note) = fmt::snapshot_script_note(l, &i.snapshot) {
                 y = widgets::footnote(&mut c, t, f, y, note);
             }
@@ -3295,6 +3611,42 @@ fn file_location_name(lang: Lang, location: FileLocation) -> &'static str {
     }
 }
 
+pub fn media(cx: &Ctx) -> Frame {
+    let (theme, fonts, lang) = (cx.t, cx.f, cx.state.lang);
+    let mut canvas = page(cx);
+    let mut controls = Vec::new();
+    if let Some(view) = &cx.state.media {
+        let margin = theme.m.margin;
+        let center = theme.m.w as f32 / 2.0;
+        canvas.text_center_in(&fonts.heading, &view.name, center, widgets::bar_bottom(theme) + theme.m.dp(20.0),
+            theme.m.row_title_px, theme.pal.text, theme.m.w as f32 - 2.0 * margin);
+        if let Some(audio) = &cx.state.audio {
+            controls.extend(crate::app::audio::draw(&mut canvas, theme, fonts, lang, audio, view));
+        } else if let Some(status) = &view.status {
+            widgets::footnote(&mut canvas, theme, fonts, theme.m.h as f32 - theme.m.dp(108.0), status);
+        } else if view.frame.is_none() {
+            let loading = lang.among("正在打开…", "正在開啟…", "Opening…");
+            canvas.text_center(&fonts.heading, loading, center, theme.m.h as f32 / 2.0, theme.m.row_title_px, theme.pal.text);
+        }
+        if view.kind == crate::media::Kind::Image && view.frame.is_some() {
+            use crate::media::Zoom;
+            let width = theme.m.dp(60.0).min(theme.m.w as f32 / 4.0);
+            let height = theme.m.dp(44.0);
+            let top = theme.m.h as f32 - theme.m.dp(64.0);
+            let labels = [(Zoom::Out, "−".to_owned()), (Zoom::Fit, format!("{}%", view.photo.percent())), (Zoom::In, "+".to_owned())];
+            for (index, (zoom, label)) in labels.into_iter().enumerate() {
+                let x = center + (index as f32 - 1.0) * (width + theme.m.dp(8.0));
+                let rect = Rect::new(x - width * 0.5, top, width, height);
+                let enabled = view.photo.can_zoom(zoom);
+                canvas.fill_round_rect(rect.x, rect.y, rect.w, rect.h, height * 0.5, theme.pal.text.with_alpha(20));
+                canvas.text_center(&fonts.heading, &label, x, top + height * 0.5, theme.m.dp(16.0), theme.pal.text.with_alpha(if enabled { 255 } else { 120 }));
+                if enabled { controls.push(Hit { rect, action: Action::MediaZoom(zoom) }); }
+            }
+        }
+    }
+    Frame { header: false, ..Frame::new(theme, canvas, controls, lang.among("媒体查看器", "媒體檢視器", "Media viewer"), theme.m.content_top) }
+}
+
 pub fn file_places(cx: &Ctx) -> Frame {
     let (theme, fonts, state) = (cx.t, cx.f, cx.state);
     let mut canvas = page(cx);
@@ -3318,7 +3670,7 @@ pub fn files(cx: &Ctx) -> Frame {
             FileOp::Copy => texts::files::COPY_HERE,
             FileOp::Move => texts::files::MOVE_HERE,
         });
-        let (canvas, rects) = widgets::dock_bar(t, f, files::page(t), &[l.pick(texts::common::CANCEL), go]);
+        let (canvas, rects) = widgets::dock_bar(t, f, files::overlay(t), &[l.pick(texts::common::CANCEL), go]);
         Dock { canvas, hits: hits(&rects, &[Action::Unpick, Action::Paste]) }
     });
     let button = available.then_some((widgets::Glyph::Terminal, Action::TerminalHere));
@@ -3643,7 +3995,8 @@ pub fn editor(cx: &Ctx) -> Frame {
     let keys = term::keys(&mut c, t, f, &l, &editor::EDITOR_KEYS, false);
     out.extend(keys.into_iter().map(|(rect, key)| Hit { rect, action: Action::TermKey(key) }));
     let button = ed.changed.then_some((widgets::Glyph::Done, Action::SaveText));
-    Frame { scrollback: Some((l.card, l.pitch)), caret, button, ..Frame::new(t, c, out, s.lang.pick(texts::files::EDIT), t.m.content_top) }
+    let title = s.lang.pick(texts::files::EDIT);
+    Frame { scrollback: Some((l.card, l.pitch)), caret, button, ..Frame::new(t, c, out, title, t.m.content_top) }
 }
 
 /// The languages the pages speak, each named in itself, to speak another.

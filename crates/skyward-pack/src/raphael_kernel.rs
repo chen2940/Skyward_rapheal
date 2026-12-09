@@ -3,7 +3,7 @@ use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use skyward_bootimg::BootImage;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Cursor, Write};
 use std::path::Path;
 
 const PARTITION_SIZE: usize = 64 * 1024 * 1024;
@@ -20,11 +20,12 @@ pub(super) fn pack(reference: &Path, artifacts: &Path, out: &Path) -> Result<()>
     let reference_bytes = fs::read(reference)?;
     ensure!(format!("{:x}", Sha256::digest(&reference_bytes)) == REFERENCE_SHA256,
         "reference is not the known Skyward Raphael test33 image");
+    let rollback_index = avb::stock_rollback_index(Cursor::new(&reference_bytes), PARTITION_SIZE)?;
     let mut image = BootImage::parse_recovery(&reference_bytes)?;
     drop(reference_bytes);
     replace_payload(&mut image, artifacts)?;
     let payload = image.to_bytes()?;
-    let bytes = avb::footed(&payload, "recovery", PARTITION_SIZE, &Sha256::digest(&payload), &[])?;
+    let bytes = avb::footed(&payload, "recovery", PARTITION_SIZE, &Sha256::digest(&payload), &[], rollback_index)?;
     let mut output = File::create_new(out).with_context(|| format!("create {}", out.display()))?;
     output.write_all(&bytes)?;
     output.sync_all()?;

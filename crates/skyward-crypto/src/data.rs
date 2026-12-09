@@ -7,7 +7,6 @@
 //! is, which opens with no key and no key service.
 
 use crate::encryption::{self, key_dir, target, Encryption};
-use crate::gatekeeper::Gatekeeper;
 use crate::keymint::KeyMint;
 use crate::keystore::{StoredKey, Unwrap};
 use crate::shared_storage::{direct_directory, prepare_shared_dirs, raphael_media_directory};
@@ -40,7 +39,28 @@ const OWNER: u32 = 0;
 /// storage hardware the form of it that lasts until the phone is started
 /// again.
 pub fn storage_key(service: &KeyMint, entry: &Entry, encryption: &Encryption) -> Result<Vec<u8>> {
-    hardware_key(service, &key_dir(entry)?, encryption.wrapped)
+    let directory = key_dir(entry)?;
+    let metadata = Path::new("/metadata");
+    let Ok(relative) = directory.strip_prefix(metadata) else {
+        return hardware_key(service, &directory, encryption.wrapped);
+    };
+    if mount::is_mount_point(metadata)? {
+        return hardware_key(service, &directory, encryption.wrapped);
+    }
+    let entry = skyward_block::fstab::read("/metadata")?.into_iter()
+        .find(|entry| entry.filesystem == "ext4")
+        .context("the phone's table does not describe an ext4 /metadata partition")?;
+    let device = skyward_block::fstab::device(&entry)?;
+    let temporary = Path::new("/skyward/run/data-key-metadata");
+    std::fs::create_dir_all(temporary)?;
+    mount::mount(Path::new(&device), temporary, "ext4", &[
+        "ro".into(), "noload".into(), "nosuid".into(), "nodev".into(), "noexec".into(),
+    ])?;
+    let result = hardware_key(service, &temporary.join(relative), encryption.wrapped);
+    match mount::umount(temporary) {
+        Ok(()) => result,
+        Err(cleanup) => result.and(Err(cleanup)).context("unmount the temporary metadata view"),
+    }
 }
 
 /// The key a directory holds, in the form the storage hardware takes for
@@ -597,8 +617,7 @@ fn open_user_files(service: &KeyMint, user: u32, credential: Option<&[u8]>, owne
         // so the secure world has to be shown the credential itself before
         // it will use that key.
         (Bound::Secdiscardable(secdiscardable), Some(lock)) => {
-            let (binder, hardware) = (Binder::open()?, Binder::hardware()?);
-            let note = Gatekeeper::open(&binder, &hardware)?.verify(
+            let note = service.verify_credential(
                 TYPED_SLOT + user,
                 &lock.enrolled,
                 &crate::user::gatekeeper_password(&stretched),
@@ -627,7 +646,7 @@ fn open_user_files(service: &KeyMint, user: u32, credential: Option<&[u8]>, owne
     if user == OWNER {
         show_owner_storage()?;
     }
-    secret_note(user, version, &synthetic_password)
+    secret_note(service, user, version, &synthetic_password)
 }
 
 /// What the secure world wrote for a user's own secret, which is what the
@@ -644,16 +663,14 @@ struct Note {
 
 /// Have the secure world check the user's own secret, so the keys the
 /// phone keeps for that user can be used.
-fn secret_note(user: u32, version: crate::user::PasswordVersion, synthetic_password: &[u8]) -> Result<Note> {
+fn secret_note(service: &KeyMint, user: u32, version: crate::user::PasswordVersion, synthetic_password: &[u8]) -> Result<Note> {
     let handle = blobs(user).join(SECRET_HANDLE);
     if !handle.is_file() {
         return Ok(Note::default());
     }
     let enrolled = std::fs::read(&handle).with_context(|| format!("read {}", handle.display()))?;
-    let (binder, hardware) = (Binder::open()?, Binder::hardware()?);
     let password = crate::user::secret_gatekeeper_password(version, synthetic_password);
-    let asked = Gatekeeper::open(&binder, &hardware)
-        .and_then(|gatekeeper| gatekeeper.verify(user, &enrolled, &password))
+    let asked = service.verify_credential(user, &enrolled, &password)
         .with_context(|| format!("have the secure world check the secret behind user {user}'s credential"));
     Ok(match asked {
         Ok(token) => Note { token: Some(token), refused: None },

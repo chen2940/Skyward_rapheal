@@ -687,8 +687,6 @@ sideload = "パソコンで adb sideload を実行"
 what_raphael_retrofit = "Raphael の動的パーティション用 ZIP と互換性のあるスクリプト付き ZIP をインストールできます。対応する物理パーティション用イメージと、system、system_ext、vendor、odm、product 用の ext4 または EROFS イメージを書き込めます。公式更新パッケージと A/B OTA には対応していません。"
 what_with_second_system = "A/B フル OTA パッケージ、インストールスクリプト付きのフラッシュ用 zip、セカンドシステムのパッケージをインストールでき、パーティションイメージをフラッシュできます。sparse 形式にも対応しており、boot、init_boot、vendor_boot、recovery、dtbo、vbmeta、super と super 内の論理パーティションのイメージのほか、ファイル名がパーティション名と同じイメージ（例: modem.img）も扱えます。システムアップデートはもう一方のスロットにインストールされ、再起動後にそのスロットから起動します。セカンドシステムは data パーティションにインストールされ、「デュアルブート」で切り替えられます。ファイルの選択時には、フォルダと .zip、.img ファイルのみが表示されます。"
 what = "A/B フル OTA パッケージとインストールスクリプト付きのフラッシュ用 zip をインストールでき、パーティションイメージをフラッシュできます。sparse 形式にも対応しており、boot、init_boot、vendor_boot、recovery、dtbo、vbmeta、super と super 内の論理パーティションのイメージのほか、ファイル名がパーティション名と同じイメージ（例: modem.img）も扱えます。システムアップデートはもう一方のスロットにインストールされ、再起動後にそのスロットから起動します。ファイルの選択時には、フォルダと .zip、.img ファイルのみが表示されます。"
-verify_signatures = "zip の署名を検証"
-verify_signatures_note = "オンにすると、このデバイスの公式の鍵で署名された zip のみをインストールします。"
 flash_skyward_again = "Skyward を再フラッシュ"
 flash_skyward_again_note = "オンにすると、システムアップデートやフラッシュ用 zip で上書きされた recovery パーティションに、Skyward をもう一度フラッシュします。"
 

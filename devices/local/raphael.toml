@@ -17,6 +17,8 @@ diagonal = 6.39
 # The stock panel DTBO lacks the later Xiaomi normal-maximum properties.
 stock_backlight_range = true
 synchronous_kms = true
+# Raphael display drivers can leave the panel black after a DRM power cycle.
+keep_kms_active = true
 # Software composition misses the 60 Hz frame budget on the four efficiency cores.
 render_cpus = [4, 5, 6, 7]
 

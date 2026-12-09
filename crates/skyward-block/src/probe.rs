@@ -16,6 +16,7 @@ const BLKID: &str = "blkid";
 
 const EROFS_SUPER_OFFSET: u64 = 1024;
 const EROFS_SUPER_MAGIC: [u8; 4] = [0xe2, 0xe1, 0xf5, 0xe0];
+const F2FS_SUPER_MAGIC: [u8; 4] = [0x10, 0x20, 0xf5, 0xf2];
 
 /// The filesystem on `device`; none where it holds nothing known, which is
 /// how a partition reads after it has been discarded.
@@ -25,16 +26,20 @@ pub fn filesystem(device: &Path) -> Result<Option<String>> {
         return Ok(Some(named));
     }
     let file = File::open(device).with_context(|| format!("open {}", device.display()))?;
-    let erofs = has_erofs_signature(file).with_context(|| format!("read the EROFS signature on {}", device.display()))?;
-    Ok(erofs.then(|| "erofs".to_string()))
+    let signature = primary_signature(file).with_context(|| format!("read the filesystem signature on {}", device.display()))?;
+    Ok(signature.map(str::to_owned))
 }
 
-fn has_erofs_signature(mut device: impl Read + Seek) -> io::Result<bool> {
+fn primary_signature(mut device: impl Read + Seek) -> io::Result<Option<&'static str>> {
     device.seek(SeekFrom::Start(EROFS_SUPER_OFFSET))?;
     let mut signature = [0; EROFS_SUPER_MAGIC.len()];
     match device.read_exact(&mut signature) {
-        Ok(()) => Ok(signature == EROFS_SUPER_MAGIC),
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Ok(()) => Ok(match signature {
+            EROFS_SUPER_MAGIC => Some("erofs"),
+            F2FS_SUPER_MAGIC => Some("f2fs"),
+            _ => None,
+        }),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -95,6 +100,18 @@ pub fn erofs_size_from_superblock(sb: &[u8; 1024]) -> Result<Option<u64>> {
     Ok(Some(bytes))
 }
 
+pub fn f2fs_size_from_superblock(sb: &[u8; 3072]) -> Result<Option<u64>> {
+    if sb[..4] != F2FS_SUPER_MAGIC {
+        return Ok(None);
+    }
+    let block_shift = u32::from_le_bytes(sb[0x10..0x14].try_into()?);
+    ensure!(block_shift == 12, "unsupported F2FS block size shift {block_shift}");
+    let blocks = u64::from_le_bytes(sb[0x24..0x2c].try_into()?);
+    ensure!(blocks > 2, "invalid F2FS block count {blocks}");
+    ensure!(sb[2185] == 0, "F2FS names external backing devices");
+    Ok(Some(blocks.checked_mul(4096).context("F2FS filesystem size overflow")?))
+}
+
 /// The filesystem blkid names in a line such as
 /// `/dev/block/dm-8: LABEL="data" UUID="…" TYPE="f2fs"`.
 fn named(said: &str) -> Option<String> {
@@ -138,10 +155,12 @@ mod tests {
     #[test]
     fn erofs_probe_distinguishes_discarded_devices_and_truncated_signatures() {
         let mut image = [0; 4096];
-        assert!(!has_erofs_signature(io::Cursor::new(image)).unwrap());
+        assert_eq!(primary_signature(io::Cursor::new(image)).unwrap(), None);
         image[1024..1028].copy_from_slice(&[0xe2, 0xe1, 0xf5, 0xe0]);
-        assert!(has_erofs_signature(io::Cursor::new(image)).unwrap());
-        assert!(!has_erofs_signature(io::Cursor::new(&image[..1027])).unwrap());
+        assert_eq!(primary_signature(io::Cursor::new(image)).unwrap(), Some("erofs"));
+        assert_eq!(primary_signature(io::Cursor::new(&image[..1027])).unwrap(), None);
+        image[1024..1028].copy_from_slice(&F2FS_SUPER_MAGIC);
+        assert_eq!(primary_signature(io::Cursor::new(image)).unwrap(), Some("f2fs"));
     }
 
     #[test]

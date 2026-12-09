@@ -24,11 +24,11 @@ const RELEASE: &[u8] = b"skyward-pack";
 /// `image` grown to fill a `partition_size`-byte partition named
 /// `partition`: the image, its vbmeta image from the next block on, and the
 /// footer locating that in the partition's last bytes, zeros between.
-pub fn footed(image: &[u8], partition: &str, partition_size: usize, salt: &[u8], build_properties: &[u8]) -> Result<Vec<u8>> {
+pub fn footed(image: &[u8], partition: &str, partition_size: usize, salt: &[u8], build_properties: &[u8], rollback_index: u64) -> Result<Vec<u8>> {
     let digest = Sha256::new().chain_update(salt).chain_update(image).finalize();
     let mut descriptors = hash_descriptor(image.len() as u64, partition, salt, &digest);
     descriptors.extend_from_slice(build_properties);
-    let vbmeta = vbmeta(&descriptors);
+    let vbmeta = vbmeta(&descriptors, rollback_index);
     let offset = image.len().next_multiple_of(BLOCK);
     let end = offset + vbmeta.len().next_multiple_of(BLOCK);
     ensure!(
@@ -51,9 +51,7 @@ pub fn footed(image: &[u8], partition: &str, partition_size: usize, salt: &[u8],
     Ok(out)
 }
 
-/// Copy the stock boot version and full patch date into the new recovery's
-/// own vbmeta. The other descriptors and authentication data describe stock.
-pub fn stock_boot_properties(mut stock: impl Read + Seek, partition_size: usize) -> Result<Vec<u8>> {
+fn stock_vbmeta(mut stock: impl Read + Seek, partition_size: usize) -> Result<Vec<u8>> {
     let footer_at = partition_size.checked_sub(FOOTER_LEN).context("truncated AVB footer")?;
     stock.seek(SeekFrom::Start(footer_at as u64))?;
     let mut footer = [0; FOOTER_LEN];
@@ -71,6 +69,18 @@ pub fn stock_boot_properties(mut stock: impl Read + Seek, partition_size: usize)
     let mut raw = vec![0; size];
     stock.read_exact(&mut raw)?;
     ensure!(&raw[..4] == b"AVB0", "missing stock vbmeta header");
+    Ok(raw)
+}
+
+pub fn stock_rollback_index(stock: impl Read + Seek, partition_size: usize) -> Result<u64> {
+    let raw = stock_vbmeta(stock, partition_size)?;
+    Ok(u64::from_be_bytes(raw[112..120].try_into().expect("checked vbmeta header size")))
+}
+
+/// Copy the stock boot version and full patch date into the new recovery's
+/// own vbmeta. The other descriptors and authentication data describe stock.
+pub fn stock_boot_properties(stock: impl Read + Seek, partition_size: usize) -> Result<Vec<u8>> {
+    let raw = stock_vbmeta(stock, partition_size)?;
     let aux_at = HEADER_LEN.checked_add(number(&raw, 12)?).context("oversized AVB authentication block")?;
     let aux = region(&raw, aux_at, number(&raw, 20)?)?;
     let mut descriptors = region(aux, number(&raw, 96)?, number(&raw, 104)?)?;
@@ -147,7 +157,7 @@ fn hash_descriptor(image_size: u64, partition: &str, salt: &[u8], digest: &[u8])
 
 /// An unsigned vbmeta image holding `descriptors`: its header, an empty
 /// authentication block and the descriptors as its auxiliary block.
-fn vbmeta(descriptors: &[u8]) -> Vec<u8> {
+fn vbmeta(descriptors: &[u8], rollback_index: u64) -> Vec<u8> {
     let aux = descriptors.len().next_multiple_of(64);
     let mut v = Vec::with_capacity(HEADER_LEN + aux);
     v.extend_from_slice(b"AVB0");
@@ -160,9 +170,9 @@ fn vbmeta(descriptors: &[u8]) -> Vec<u8> {
     v.extend_from_slice(&0u32.to_be_bytes());
     // The offsets and sizes of the hash, the signature, the public key, its
     // metadata and the descriptors, then the rollback index.
-    let n = descriptors.len();
-    for field in [0, 0, 0, 0, n, 0, n, 0, 0, n, 0] {
-        v.extend_from_slice(&(field as u64).to_be_bytes());
+    let len = descriptors.len() as u64;
+    for field in [0, 0, 0, 0, len, 0, len, 0, 0, len, rollback_index] {
+        v.extend_from_slice(&field.to_be_bytes());
     }
     // The flags and the rollback index location.
     v.extend_from_slice(&0u32.to_be_bytes());
@@ -194,7 +204,7 @@ mod tests {
     #[test]
     fn the_footer_is_avbtools_byte_for_byte() {
         for len in [4096, 1000] {
-            let got = footed(&vec![b'S'; len], "recovery", 81920, &SALT, &[]).unwrap();
+            let got = footed(&vec![b'S'; len], "recovery", 81920, &SALT, &[], 0).unwrap();
             assert!(got == avbtool(len), "a {len}-byte image");
         }
     }
@@ -218,18 +228,34 @@ mod tests {
         let expected = [property(BOOT_VERSION, b"11"), property(BOOT_PATCH, b"2021-10-01")].concat();
         let original = [expected.clone(), property(b"com.android.build.recovery.fingerprint", b"stock"), property(BOOT_PATCH, b"2021-10-01")].concat();
         let size = 16384;
-        let stock = footed(b"stock", "recovery", size, &SALT, &original).unwrap();
+        let stock = footed(b"stock", "recovery", size, &SALT, &original, 7).unwrap();
+        assert_eq!(stock_rollback_index(std::io::Cursor::new(&stock), size).unwrap(), 7);
         assert_eq!(stock_boot_properties(std::io::Cursor::new(&stock), size).unwrap(), expected);
         assert!(stock_boot_properties(std::io::Cursor::new(&stock[..size - 1]), size).is_err());
         let conflicting = [expected, property(BOOT_PATCH, b"2021-10-02")].concat();
-        let stock = footed(b"stock", "recovery", size, &SALT, &conflicting).unwrap();
+        let stock = footed(b"stock", "recovery", size, &SALT, &conflicting, 0).unwrap();
         assert!(stock_boot_properties(std::io::Cursor::new(stock), size).is_err());
     }
 
     #[test]
     fn an_image_that_leaves_no_room_for_its_vbmeta_and_footer_is_refused() {
         let image = vec![b'S'; 8192];
-        assert!(footed(&image, "recovery", 16384, &SALT, &[]).is_ok(), "a block each for the vbmeta image and the footer");
-        assert!(footed(&image, "recovery", 12288, &SALT, &[]).is_err());
+        assert!(footed(&image, "recovery", 16384, &SALT, &[], 0).is_ok(), "a block each for the vbmeta image and the footer");
+        assert!(footed(&image, "recovery", 12288, &SALT, &[], 0).is_err());
+    }
+
+    #[test]
+    fn rollback_index_comes_from_the_stock_footer_and_rejects_invalid_offsets() {
+        let mut stock = avbtool(4096).to_vec();
+        let size = stock.len();
+        let footer = size - FOOTER_LEN;
+        let vbmeta_offset = number(&stock, footer + 20).unwrap();
+        let index = u64::from(u32::MAX) + 1;
+        stock[vbmeta_offset + 112..vbmeta_offset + 120].copy_from_slice(&index.to_be_bytes());
+        let index = stock_rollback_index(std::io::Cursor::new(&stock), size).unwrap();
+        let output = footed(b"recovery", "recovery", size, &SALT, &[], index).unwrap();
+        assert_eq!(stock_rollback_index(std::io::Cursor::new(output), size).unwrap(), u64::from(u32::MAX) + 1);
+        stock[footer + 20..footer + 28].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert!(stock_rollback_index(std::io::Cursor::new(stock), size).is_err());
     }
 }

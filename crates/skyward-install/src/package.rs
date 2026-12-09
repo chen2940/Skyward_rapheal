@@ -22,10 +22,10 @@ use zip::ZipArchive;
 mod raphael;
 #[cfg(any(target_os = "android", test))]
 pub(crate) use raphael::RetrofitScript;
-#[cfg(target_os = "android")]
-pub(crate) use raphael::check_static;
 
+#[cfg(any(feature = "ab", test))]
 const PAYLOAD: &str = "payload.bin";
+#[cfg(any(feature = "ab", test))]
 const PROPERTIES: &str = "payload_properties.txt";
 #[cfg(any(feature = "ab", target_os = "android", test))]
 const METADATA: &str = "META-INF/com/android/metadata";
@@ -36,10 +36,24 @@ const UPDATER_SCRIPT: &str = "META-INF/com/google/android/updater-script";
 #[cfg(any(target_os = "android", test))]
 const MAX_UPDATER_SCRIPT: u64 = 1 << 20;
 
-#[cfg(any(target_os = "android", test))]
+#[cfg(test)]
 pub(crate) fn retrofit_script<R: Read + Seek>(file: R) -> Result<RetrofitScript> {
     let mut zip = open_zip(file).context("read the installer ZIP directory")?;
     raphael::identify(&mut zip)
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn raphael_script<R: Read + Seek>(file: R) -> Result<(bool, RetrofitScript)> {
+    let mut zip = open_zip(file).context("read the installer ZIP directory")?;
+    let dynamic = raphael::has_dynamic_ops(&zip);
+    if let Some(template) = raphael::cust_pool(&mut zip).context("prepare Raphael system/vendor/cust pool from the ZIP")? {
+        return Ok((true, RetrofitScript::CustPool(template)));
+    }
+    let hints = raphael::identify(&mut zip).unwrap_or_else(|error| {
+        let _ = skyward_sys::kmsg(&format!("install: optional Raphael ZIP preparation not recognized: {error:#}"));
+        RetrofitScript::Ordinary
+    });
+    Ok((dynamic, hints))
 }
 
 /// What a zip starts with.
@@ -158,15 +172,11 @@ pub(crate) fn identify_for<R: Read + Seek>(mut file: R, retrofit: bool) -> Resul
     (&mut file).take(ZIP_MAGIC.len() as u64).read_to_end(&mut head).context("read the package's first bytes")?;
     if head != ZIP_MAGIC {
         let len = file.seek(SeekFrom::End(0)).context("find the package's size")?;
-        return image::open(&mut file, len).map(Package::Image);
+        return image::open_for_install(&mut file, len).map(Package::Image);
     }
     file.seek(SeekFrom::Start(0)).context("rewind the package")?;
     let mut zip = open_zip(file).context("read the zip directory")?;
     if retrofit || !cfg!(feature = "ab") {
-        if !cfg!(feature = "ab") && (zip.index_for_name("system.toml").is_some()
-            || (zip.index_for_name(PAYLOAD).is_some() && zip.index_for_name(PROPERTIES).is_some())) {
-            return Ok(Package::Unknown);
-        }
         return if zip.index_for_name(UPDATE_BINARY).is_some() {
             let entry = zip.by_name(UPDATE_BINARY).context("open the install script")?;
             anyhow::ensure!(entry.is_file() && !entry.is_symlink() && entry.size() > 0, "invalid {UPDATE_BINARY}");
@@ -430,6 +440,24 @@ METADATA_SIZE=1024
             (vec![binary, module], RetrofitScript::Ordinary),
         ] {
             assert_eq!(retrofit_script(Cursor::new(zip_with(&entries))).unwrap(), expected);
+            assert_eq!(raphael_script(Cursor::new(zip_with(&entries))).unwrap(), (false, expected));
+        }
+    }
+
+    #[test]
+    fn dynamic_ops_name_is_required_and_sufficient_for_the_dynamic_label() {
+        let stored = CompressionMethod::Stored;
+        let binary = (UPDATE_BINARY, &b"#!/sbin/sh\nexit 0\n"[..], stored);
+        let helper = ("install/bin/flash_super_dummy.sh", &b"custom helper"[..], stored);
+        for (name, expected) in [
+            ("dynamic_partitions_op_list", true),
+            ("arbitrary/nested/dynamic_partitions_op_list", true),
+            ("arbitrary/dynamic_partitions_op_list.bak", false),
+            ("arbitrary/dynamic_partitions_op_list/", false),
+        ] {
+            let bytes = zip_with(&[binary, helper, (name, b"unrecognized operations", stored)]);
+            assert_eq!(identify_for(Cursor::new(&bytes), true).unwrap(), Package::Script);
+            assert_eq!(raphael_script(Cursor::new(&bytes)).unwrap(), (expected, RetrofitScript::Ordinary));
         }
     }
 
@@ -528,7 +556,7 @@ METADATA_SIZE=1024
 
     #[cfg(not(feature = "ab"))]
     #[test]
-    fn raphael_never_treats_slotted_packages_as_install_scripts() {
+    fn raphael_runs_the_installer_even_with_incidental_payload_or_system_metadata() {
         let stored = CompressionMethod::Stored;
         let script = (UPDATE_BINARY, &b"#!/sbin/sh\n"[..], stored);
         for entries in [
@@ -537,7 +565,7 @@ METADATA_SIZE=1024
         ] {
             let bytes = zip_with(&entries);
             for retrofit in [false, true] {
-                assert_eq!(identify_for(Cursor::new(&bytes), retrofit).unwrap(), Package::Unknown);
+                assert_eq!(identify_for(Cursor::new(&bytes), retrofit).unwrap(), Package::Script);
             }
         }
     }

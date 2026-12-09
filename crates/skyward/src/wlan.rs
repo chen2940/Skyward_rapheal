@@ -43,6 +43,7 @@ const WIFI: u32 = 1010;
 /// How long the driver may take to make its interface, the chip's firmware
 /// loading meanwhile.
 const INTERFACE_WAIT: Duration = Duration::from_secs(20);
+const INTERFACE_POLL: Duration = Duration::from_millis(100);
 
 /// How long the supplicant may take to open its control socket.
 const SOCKET_WAIT: Duration = Duration::from_secs(10);
@@ -466,7 +467,7 @@ impl Station {
         } else {
             bring_up(&self.cfg, self.raphael_ramdisk, &self.modules)?
         };
-        iface::set_up(&self.cfg.interface, true)?;
+        raise_interface(&self.cfg.interface)?;
         let mut child = start_supplicant(&self.cfg, self.libraries.as_deref())?;
         let socket = Path::new(HOME).join("sockets").join(&self.cfg.interface);
         let connected = (|| -> Result<(Control, Control)> {
@@ -846,13 +847,26 @@ fn bring_up(cfg: &Config, raphael_ramdisk: bool, modules: &[PathBuf]) -> Result<
                 .and_then(|mut control| control.write_all(w.value.as_bytes()))
                 .with_context(|| format!("write {:?} to {}", w.value, path.display()))?;
         }
-        let until = Instant::now() + INTERFACE_WAIT;
-        while !net.exists() {
-            ensure!(Instant::now() < until, "the driver made no {} in {} seconds", cfg.interface, INTERFACE_WAIT.as_secs());
-            thread::sleep(Duration::from_millis(100));
-        }
+    }
+    let until = Instant::now() + INTERFACE_WAIT;
+    while !net.exists() {
+        ensure!(Instant::now() < until, "the driver made no {} in {} seconds", cfg.interface, INTERFACE_WAIT.as_secs());
+        thread::sleep(INTERFACE_POLL);
     }
     Ok(radio)
+}
+
+fn raise_interface(interface: &str) -> Result<()> {
+    let until = Instant::now() + INTERFACE_WAIT;
+    loop {
+        match iface::set_up(interface, true) {
+            Ok(()) => return Ok(()),
+            Err(error) if Instant::now() < until && error.chain().any(|cause| {
+                cause.downcast_ref::<std::io::Error>().and_then(std::io::Error::raw_os_error) == Some(libc::EBUSY)
+            }) => thread::sleep(INTERFACE_POLL),
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Put a file the driver asks for where the firmware loader looks. One the

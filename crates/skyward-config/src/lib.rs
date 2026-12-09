@@ -618,7 +618,7 @@ impl DeviceConfig {
             let path = Path::new(log);
             let plain = path.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)));
             ensure!(
-                path.is_absolute() && plain && path.starts_with(DATA) && path != Path::new(DATA),
+                path.has_root() && plain && path.starts_with(DATA) && path != Path::new(DATA),
                 "[wipe] logs: {log} is not a folder inside {DATA}"
             );
         }
@@ -661,7 +661,7 @@ impl DeviceConfig {
                     "[haptics] qti_waveform cannot be combined with resonance, click or scale_samples");
             } else {
                 let file = haptics.resonance.as_deref().context("[haptics] resonance or qti_waveform is required")?;
-                ensure!(Path::new(file).is_absolute(), "[haptics] resonance: {file} is not an absolute path");
+            ensure!(Path::new(file).has_root(), "[haptics] resonance: {file} is not an absolute path");
             }
             let Strength { lightest, strongest } = haptics.strength;
             ensure!(
@@ -673,7 +673,7 @@ impl DeviceConfig {
             for library in &logd.libraries {
                 let path = Path::new(library);
                 let plain = path.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)));
-                ensure!(path.is_absolute() && plain && path.file_name().is_some(), "[logd] libraries: {library} is not an absolute path to a file");
+                ensure!(path.has_root() && plain && path.file_name().is_some(), "[logd] libraries: {library} is not an absolute path to a file");
             }
         }
         for owners in &cfg.owners {
@@ -685,7 +685,7 @@ impl DeviceConfig {
             for file in &owners.paths {
                 let path = Path::new(file);
                 let plain = path.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)));
-                ensure!(path.is_absolute() && plain && path.file_name().is_some(), "[[owners]] paths: {file} is not an absolute path to a file");
+                ensure!(path.has_root() && plain && path.file_name().is_some(), "[[owners]] paths: {file} is not an absolute path to a file");
             }
         }
         if let Some(stock) = &cfg.stock {
@@ -725,7 +725,7 @@ impl DeviceConfig {
                         );
                         ensure!(plain && !file.path.is_empty(), "[wlan] firmware: {} is not a path from the top of {partition}", file.path);
                     }
-                    None => ensure!(path.is_absolute(), "[wlan] firmware: {} is not an absolute path", file.path),
+                    None => ensure!(path.has_root(), "[wlan] firmware: {} is not an absolute path", file.path),
                 }
             }
         }
@@ -1041,6 +1041,7 @@ mod tests {
     #[test]
     fn raphael_sends_the_stock_enable_command_after_loading_wlan() {
         let cfg = DeviceConfig::parse(include_str!("../../../devices/local/raphael.toml")).unwrap();
+        assert!(cfg.display.keep_kms_active);
         assert!(!cfg.uses_raphael_ramdisk_for_wlan());
         let wlan = cfg.wlan.unwrap();
         assert_eq!(cfg.modules.sources, ["vendor"]);
@@ -1052,7 +1053,9 @@ mod tests {
     #[test]
     fn raphael_dual_keeps_the_same_wlan_runtime_in_both_layouts() {
         let profile = include_str!("../../../devices/local/raphael-dynamic.toml");
-        assert!(DeviceConfig::parse(profile).unwrap().uses_raphael_ramdisk_for_wlan());
+        let profile_cfg = DeviceConfig::parse(profile).unwrap();
+        assert!(profile_cfg.display.keep_kms_active);
+        assert!(profile_cfg.uses_raphael_ramdisk_for_wlan());
         let mut cfg = DeviceConfig::parse(&format!("raphael_dual_layout = true\n{profile}")).unwrap();
         assert!(cfg.uses_raphael_ramdisk_for_wlan());
         cfg.raphael_retrofit = false;

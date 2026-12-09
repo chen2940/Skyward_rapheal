@@ -3,6 +3,7 @@
 //! what a user enters at their screen lock is checked slowly on purpose.
 
 use anyhow::Result;
+use crate::remembered::Credentials;
 use skyward_binder::driver::Binder;
 use skyward_crypto::data::{self, Closed, Opening};
 use skyward_crypto::keymint::KeyMint;
@@ -11,7 +12,7 @@ use std::os::fd::RawFd;
 
 pub enum Job {
     /// Open the partition as far as it opens with nothing a user knows.
-    Open { allow_old_userdata: bool, raphael_retrofit: bool, raphael_dual_layout: bool },
+    Open { allow_old_userdata: bool, raphael_retrofit: bool, raphael_dual_layout: bool, read_remembered: bool },
     /// Open the own files of `user` with what they entered at their screen
     /// lock; `closed` are the users whose own files are still closed.
     Unlock { closed: Vec<Closed>, user: u32, credential: Vec<u8> },
@@ -19,7 +20,7 @@ pub enum Job {
 
 /// How a job ended: what it opened, or why it did not.
 pub enum Ended {
-    Opened(Result<Opening, String>),
+    Opened(Result<Opening, String>, Option<Result<(Credentials, bool), String>>),
     Unlocked(Result<Vec<Closed>, String>),
 }
 
@@ -34,8 +35,11 @@ impl Decryptor {
     pub fn start(job: Job) -> Result<Decryptor> {
         let worker = Worker::start("decrypt", move |tell| {
             tell.tell(match job {
-                Job::Open { allow_old_userdata, raphael_retrofit, raphael_dual_layout } => {
-                    Ended::Opened(open_data(allow_old_userdata, raphael_retrofit, raphael_dual_layout))
+                Job::Open { allow_old_userdata, raphael_retrofit, raphael_dual_layout, read_remembered } => {
+                    let opening = open_data(allow_old_userdata, raphael_retrofit, raphael_dual_layout);
+                    let remembered = (opening.is_ok() && read_remembered)
+                        .then(|| crate::settings::read_credentials().map_err(|error| format!("{error:#}")));
+                    Ended::Opened(opening, remembered)
                 }
                 Job::Unlock { closed, user, credential } => {
                     Ended::Unlocked(unlock_data(&closed, user, &credential))
@@ -59,6 +63,9 @@ impl Decryptor {
 /// Do `work` with the phone's key service, reached afresh for it, and say
 /// why it failed in words for the page.
 pub fn with_key_service<T>(work: impl FnOnce(&KeyMint) -> Result<T>) -> Result<T, String> {
+    if let Some(sdk) = crate::raphael_keys::modern_key_sdk()? {
+        return crate::raphael_keys::with_modern_keys(sdk, work);
+    }
     let done = (|| {
         let binder = Binder::open()?;
         let service = KeyMint::open(&binder)?;
@@ -73,15 +80,10 @@ pub fn with_key_service<T>(work: impl FnOnce(&KeyMint) -> Result<T>) -> Result<T
 /// kept as the plain filesystem it is opens on a phone whose key service
 /// does not start. Says why it failed in words for the page.
 pub fn with_data_keys<T>(work: impl FnOnce(Option<&KeyMint>) -> Result<T>) -> Result<T, String> {
-    let done = (|| {
-        if !data::keyed()? {
-            return work(None);
-        }
-        let binder = Binder::open()?;
-        let service = KeyMint::open(&binder)?;
-        work(Some(&service))
-    })();
-    done.map_err(|e| format!("{e:#}"))
+    if data::keyed().map_err(|error| format!("{error:#}"))? {
+        return with_key_service(|service| work(Some(service)));
+    }
+    work(None).map_err(|error| format!("{error:#}"))
 }
 
 fn legacy_ice() -> Result<bool, String> {

@@ -687,8 +687,6 @@ sideload = "在電腦上執行 adb sideload"
 what_raphael_retrofit = "支援 Raphael 動態分割區刷機包和相容的指令碼刷機包。可刷入支援的實體分割區映像檔，以及 system、system_ext、vendor、odm 和 product 的 ext4 或 EROFS 映像檔。此配置不支援官方系統更新檔或 A/B OTA。"
 what_with_second_system = "支援安裝 A/B 完整更新檔、帶有安裝指令碼的刷機包和第二系統的安裝檔，以及刷入分割區映像檔，包括 sparse 格式的映像檔：boot、init_boot、vendor_boot、recovery、dtbo、vbmeta、super 和 super 中邏輯分割區的映像檔，其他映像檔需以分割區名稱命名，例如 modem.img。系統更新將安裝到另一個槽位，重新啟動後從該槽位啟動；第二系統安裝在 data 分割區中，可在「雙系統」中切換。選擇檔案時僅列出資料夾以及 .zip、.img 檔案。"
 what = "支援安裝 A/B 完整更新檔和帶有安裝指令碼的刷機包，以及刷入分割區映像檔，包括 sparse 格式的映像檔：boot、init_boot、vendor_boot、recovery、dtbo、vbmeta、super 和 super 中邏輯分割區的映像檔，其他映像檔需以分割區名稱命名，例如 modem.img。系統更新將安裝到另一個槽位，重新啟動後從該槽位啟動。選擇檔案時僅列出資料夾以及 .zip、.img 檔案。"
-verify_signatures = "驗證刷機包簽章"
-verify_signatures_note = "開啟後，僅安裝帶有本機官方簽章的刷機包。"
 flash_skyward_again = "自動重新刷入 Skyward"
 flash_skyward_again_note = "開啟後，安裝系統更新或刷機包時被覆寫的 recovery 分割區將重新刷入 Skyward。"
 

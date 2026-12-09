@@ -438,7 +438,7 @@ fn backup(t: BackupTask, tell: &dyn Fn(Event), cancel: &AtomicBool) -> Result<Pa
     let slot: Option<Slot> = if t.layout.only_a() {
         if t.remount.is_none() {
             ensure!(t.layout.raphael_internal(), "Only-A backups require USB OTG");
-            let root = require_internal_backup_storage(&t.device, t.layout)?;
+            let root = require_internal_backup_storage(&t.device)?;
             crate::usb_output::direct_dirs_on_volume(root, &t.into, true)?;
         }
         None
@@ -683,7 +683,7 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool, guard: &Mu
     if t.layout.only_a() {
         let usb = Path::new(skyward_ui::app::USB_DRIVE);
         if internal {
-            require_internal_backup_source(&t.device, t.layout, &t.folder)?;
+            require_internal_backup_source(&t.device, &t.folder)?;
         } else {
             crate::usb_output::check(usb, &t.folder)?;
         }
@@ -735,7 +735,7 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool, guard: &Mu
     items.sort_by_key(|i| RESTORE_ORDER.iter().position(|&p| p == i.part));
     let restore_files = items.iter().any(|item| matches!(item.part, Part::Data | Part::Media));
     if t.layout.only_a() && restore_files {
-        require_writable_userdata(&t.device, t.layout)?;
+        require_writable_userdata(&t.device)?;
     }
     // All that can be seen before anything is written.
     let system = items.iter().any(|i| i.part == Part::System);
@@ -813,9 +813,9 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool, guard: &Mu
         check(&t.folder, &item.stored, key, cancel, &mut telling).with_context(|| format!("check {}", item.name))?;
     }
     if internal {
-        require_internal_backup_source(&t.device, t.layout, &t.folder)?;
+        require_internal_backup_source(&t.device, &t.folder)?;
     } else if t.layout.only_a() && restore_files {
-        require_writable_userdata(&t.device, t.layout)?;
+        require_writable_userdata(&t.device)?;
     }
     for item in items.iter().filter(|i| !t.layout.only_a() && matches!(i.part, Part::Boot | Part::Efs)) {
         let device = target(item, slot.context("no A/B slot for partition restore")?);
@@ -1012,31 +1012,35 @@ fn check_retrofit_system(folder: &Path, items: &[&Item], key: Option<&BackupKey>
 }
 
 /// The shared-storage path must reach the mounted physical userdata.
-fn require_internal_backup_storage(device: &str, layout: Layout) -> Result<&'static Path> {
-    require_writable_userdata(device, layout)?;
-    let data = mount::visible(Path::new(DATA))?.context("userdata is not mounted")?;
+fn require_internal_backup_storage(device: &str) -> Result<&'static Path> {
+    let data = require_writable_userdata(device)?;
     let sdcard = mount::visible(Path::new(SDCARD))?.context("open internal storage first")?;
     ensure!(sdcard.device == data.device && sdcard.root == Path::new("/media/0") && !sdcard.read_only,
         "internal storage does not reach writable userdata");
     Ok(Path::new(SDCARD))
 }
 
-fn require_internal_backup_source(device: &str, layout: Layout, path: &Path) -> Result<()> {
-    let root = require_internal_backup_storage(device, layout)?;
+fn require_internal_backup_source(device: &str, path: &Path) -> Result<()> {
+    let root = require_internal_backup_storage(device)?;
     ensure!(path.parent() == Some(root.join(FOLDER).as_path()), "restore source is outside the internal backup directory");
     crate::usb_output::direct_dirs_on_volume(root, path, false)
 }
 
 /// Check the destination before archive verification and again before writing.
-fn require_writable_userdata(device: &str, layout: Layout) -> Result<()> {
-    let visible = mount::visible(Path::new(DATA))?.context("decrypt userdata before restoring files")?;
+fn require_writable_userdata(device: &str) -> Result<mount::Visible> {
+    let visible = mount::visible(Path::new(DATA))?.context("open userdata first")?;
+    let physical = if device == "raphael" { Some(skyward_block::devnum(partition("userdata"))?) } else { None };
+    check_writable_userdata(&visible, physical)?;
+    Ok(visible)
+}
+
+fn check_writable_userdata(visible: &mount::Visible, physical: Option<(u32, u32)>) -> Result<()> {
     ensure!(!visible.read_only && visible.root == Path::new("/"),
-        "restoring files requires an initialized, writable userdata filesystem");
-    if device == "raphael" {
-        let physical = skyward_block::devnum(partition("userdata"))?;
-        let filesystem = visible.filesystem.as_str();
-        let supported = filesystem == "ext4" || (layout == Layout::RaphaelRetrofit && filesystem == "f2fs");
-        ensure!(visible.device == physical && supported, "restore requires the current physical userdata partition");
+        "userdata must be mounted writable from its filesystem root");
+    if let Some(physical) = physical {
+        ensure!(visible.device == physical, "userdata is not mounted from the current physical partition");
+        ensure!(matches!(visible.filesystem.as_str(), "ext4" | "f2fs"),
+            "unsupported userdata filesystem: {} (expected ext4 or f2fs)", visible.filesystem);
     }
     Ok(())
 }
@@ -1179,6 +1183,27 @@ fn write_and_verify(file: &mut File, device: &Path, folder: &Path, stored: &Stor
 mod tests {
     use super::*;
     use skyward_crypto::fscrypt::{self, NAME_BYTES};
+
+    #[test]
+    fn raphael_backup_and_restore_require_writable_physical_ext4_or_f2fs_userdata() -> Result<()> {
+        let physical = Some((259, 15));
+        let mut visible = mount::Visible {
+            device: (259, 15), filesystem: "f2fs".into(), read_only: false, root: "/".into(),
+        };
+        check_writable_userdata(&visible, physical)?;
+        visible.filesystem = "ext4".into();
+        check_writable_userdata(&visible, physical)?;
+        visible.filesystem = "erofs".into();
+        assert!(check_writable_userdata(&visible, physical).is_err());
+        visible.filesystem = "f2fs".into();
+        assert!(check_writable_userdata(&visible, Some((259, 16))).is_err());
+        visible.root = "/media/0".into();
+        assert!(check_writable_userdata(&visible, physical).is_err());
+        visible.root = "/".into();
+        visible.read_only = true;
+        assert!(check_writable_userdata(&visible, physical).is_err());
+        Ok(())
+    }
 
     #[test]
     fn raphael_custom_image_restores_to_scratch_with_readback() -> Result<()> {
@@ -1419,7 +1444,7 @@ mod tests {
     #[test]
     #[ignore = "run on Raphael retrofit with writable internal storage and space for a system backup"]
     fn live_raphael_first_internal_system_backup() -> Result<()> {
-        let root = require_internal_backup_storage("raphael", Layout::RaphaelRetrofit)?;
+        let root = require_internal_backup_storage("raphael")?;
         let scratch = tempfile::Builder::new().prefix("skyward-backup-test-").tempdir_in(root)?;
         let into = scratch.path().join(FOLDER);
         assert!(!into.exists());

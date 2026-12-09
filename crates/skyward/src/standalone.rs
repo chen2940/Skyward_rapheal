@@ -21,6 +21,8 @@ const REQUIRED: [&str; 5] = ["boot", "recovery", "system", "vendor", "cache"];
 const OPTIONS: [&str; 4] = ["ro", "noload", "nodev", "nosuid"];
 #[cfg(any(target_os = "android", test))]
 const EROFS_OPTIONS: [&str; 3] = ["ro", "nodev", "nosuid"];
+#[cfg(any(target_os = "android", test))]
+const F2FS_OPTIONS: [&str; 4] = ["ro", "norecovery", "nodev", "nosuid"];
 
 pub(crate) fn rom_allows_power(waiting: bool, target: skyward_sys::Power) -> bool {
     !waiting || target != skyward_sys::Power::System
@@ -143,25 +145,44 @@ fn has_lp_geometry(mut input: impl Read + Seek) -> Result<bool> {
 
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn allows_physical_filesystem(raphael: bool, name: &str, filesystem: &str) -> bool {
-    filesystem == "ext4" || (raphael && name == "cust" && filesystem == "erofs")
+    filesystem == "ext4" || raphael && match filesystem {
+        "erofs" => matches!(name, "system" | "vendor" | "cust" | "odm"),
+        "f2fs" => matches!(name, "system" | "vendor" | "cust" | "odm" | "cache"),
+        _ => false,
+    }
 }
 
 #[cfg(any(target_os = "android", test))]
-pub(crate) fn physical_mount(raphael: bool, name: &str, mut input: impl Read + Seek, capacity: u64) -> Result<(&'static str, &'static [&'static str])> {
-    use skyward_block::probe::{erofs_size_from_superblock, ext4_size_from_superblock};
+fn physical_filesystem(name: &str, mut input: impl Read + Seek) -> Result<Option<(&'static str, u64)>> {
+    use skyward_block::probe::{erofs_size_from_superblock, ext4_size_from_superblock, f2fs_size_from_superblock};
     ensure!(!has_lp_geometry(&mut input)?, "physical {name} holds dynamic partition metadata; refusing a direct mount");
-    let mut sb = [0; 1024];
+    let mut sb = [0; 3072];
     input.seek(SeekFrom::Start(1024))?;
     input.read_exact(&mut sb)?;
-    let (filesystem, bytes, options) = match (ext4_size_from_superblock(&sb)?, erofs_size_from_superblock(&sb)?) {
-        (Some(_), Some(_)) => anyhow::bail!("{name} has conflicting ext4 and EROFS signatures"),
-        (Some(size), None) => ("ext4", size, OPTIONS.as_slice()),
-        (None, Some(size)) => ("erofs", size, EROFS_OPTIONS.as_slice()),
-        (None, None) => anyhow::bail!("{name} has no supported filesystem to mount"),
-    };
+    let primary = sb[..1024].try_into()?;
+    match (ext4_size_from_superblock(primary)?, erofs_size_from_superblock(primary)?, f2fs_size_from_superblock(&sb)?) {
+        (Some(size), None, None) => Ok(Some(("ext4", size))),
+        (None, Some(size), None) => Ok(Some(("erofs", size))),
+        (None, None, Some(size)) => Ok(Some(("f2fs", size))),
+        (None, None, None) => Ok(None),
+        _ => anyhow::bail!("{name} has conflicting filesystem signatures"),
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn physical_mount(raphael: bool, name: &str, input: impl Read + Seek, capacity: u64) -> Result<(&'static str, &'static [&'static str])> {
+    let (filesystem, bytes) = physical_filesystem(name, input)?
+        .ok_or_else(|| anyhow::anyhow!("{name} has no supported filesystem to mount"))?;
     ensure!(allows_physical_filesystem(raphael, name, filesystem), "{filesystem} is not supported for standard {name}");
     ensure!(bytes <= capacity, "{name} {filesystem} needs {bytes} bytes but the partition only has {capacity}; install a matching ROM image");
-    Ok((filesystem, options))
+    Ok((filesystem, match filesystem { "erofs" => &EROFS_OPTIONS, "f2fs" => &F2FS_OPTIONS, _ => &OPTIONS }))
+}
+
+#[cfg(target_os = "android")]
+fn direct_raphael_rom(name: &str, input: impl Read + Seek, capacity: u64) -> Result<bool> {
+    Ok(physical_filesystem(name, input)?.is_some_and(|(filesystem, bytes)| {
+        allows_physical_filesystem(true, name, filesystem) && bytes <= capacity
+    }))
 }
 
 #[cfg(any(test, target_os = "android"))]
@@ -261,7 +282,10 @@ fn probe_raphael_layout_for_recovery(allow_unavailable_rom: bool) -> Result<(boo
     let retrofit = detect_raphael_layout(has_lp_geometry(&mut input)?, || {
         let metadata = skyward_lp::read_from(&input, 0).context("read dynamic Raphael layout")?;
         if skyward_lp::raphael::is_empty_layout(&metadata, capacities) {
-            crate::raphael_layout::verify_pending_dynamic(&input, capacities)?;
+            crate::raphael_layout::verify_pending_dynamic(&input, capacities)
+                .or_else(|_| skyward_lp::verify_copies(&input, &metadata))?;
+            staged_dynamic = true;
+        } else if metadata.partitions.is_empty() && crate::retrofit::is_pending_cust_pool(&metadata)? {
             staged_dynamic = true;
         } else {
             let backing = crate::retrofit::installed_backings(&metadata)?.into_iter()
@@ -278,13 +302,12 @@ fn probe_raphael_layout_for_recovery(allow_unavailable_rom: bool) -> Result<(boo
         if staged_standard {
             return Ok(());
         }
+        let available = standard_rom_available(
+            || direct_raphael_rom("vendor", File::open(&vendor)?, capacities[1]),
+            || direct_raphael_rom("system", &input, capacities[0]),
+            || Ok(capacities == EXPANDED_CAPACITIES && old_system_needed(&system)?),
+        );
         if allow_unavailable_rom {
-            use skyward_block::probe::ext4_size;
-            let available = standard_rom_available(
-                || Ok(direct_ext4(File::open(&vendor)?)? && ext4_size(&vendor, 0)?.is_some_and(|size| size <= capacities[1])),
-                || Ok(direct_ext4(&input)? && ext4_size(&system, 0)?.is_some_and(|size| size <= capacities[0])),
-                || Ok(capacities == EXPANDED_CAPACITIES && old_system_needed(&system)?),
-            );
             incomplete_standard = !matches!(available, Ok(true));
             if incomplete_standard {
                 match available {
@@ -295,9 +318,7 @@ fn probe_raphael_layout_for_recovery(allow_unavailable_rom: bool) -> Result<(boo
             }
             return Ok(());
         }
-        ensure!(direct_ext4(File::open(&vendor)?)?, "unrecognized standard Raphael vendor filesystem");
-        ensure!(direct_ext4(&input)? || (capacities == EXPANDED_CAPACITIES && old_system_needed(&system)?),
-            "unrecognized standard Raphael system filesystem");
+        ensure!(available?, "unrecognized standard Raphael system or vendor filesystem");
         Ok(())
     })?;
     let waiting = staged_standard || staged_dynamic;
@@ -309,7 +330,7 @@ fn probe_raphael_layout_for_recovery(allow_unavailable_rom: bool) -> Result<(boo
 
 #[cfg(target_os = "android")]
 pub fn rom_ready(cfg: &skyward_config::DeviceConfig) -> Result<bool> {
-    if !cfg.raphael_waiting_for_rom {
+    if !cfg.raphael_waiting_for_rom && !cfg.raphael_retrofit {
         return Ok(true);
     }
     let (retrofit, waiting) = probe_raphael_layout_for_recovery(standalone_wlan(cfg))?;
@@ -318,20 +339,33 @@ pub fn rom_ready(cfg: &skyward_config::DeviceConfig) -> Result<bool> {
 }
 
 #[cfg(target_os = "android")]
-fn check_layout(raphael: bool) -> Result<()> {
+fn static_devices() -> Result<Vec<(&'static str, PathBuf)>> {
     let slot = skyward_block::slot_suffix()?;
     names_are_static(slot.as_deref(), present)?;
     let mut seen = Vec::new();
+    let mut devices = Vec::new();
     let cust = present("cust")?.then_some("cust");
     for name in REQUIRED.into_iter().chain(cust) {
         let path = device(name)?;
         let number = devnum(&path)?;
         ensure!(!seen.contains(&number), "two stock partition names reach the same device: {name}");
         seen.push(number);
+        devices.push((name, path));
+    }
+    Ok(devices)
+}
+
+#[cfg(target_os = "android")]
+fn check_layout(raphael: bool) -> Result<()> {
+    for (name, path) in static_devices()? {
         if matches!(name, "system" | "vendor") {
-            let direct = direct_ext4(File::open(&path)?)?;
+            let direct = if raphael {
+                direct_raphael_rom(name, File::open(&path)?, skyward_block::size_bytes(&path)?)?
+            } else {
+                direct_ext4(File::open(&path)?)?
+            };
             let expanded = name == "system" && raphael && crate::raphael_keys::is_expanded_layout()?;
-            ensure!(direct || expanded, "{name} does not contain a direct ext4 filesystem; retrofit is not supported");
+            ensure!(direct || expanded, "{name} does not contain a supported direct filesystem; retrofit is not supported");
         }
     }
     Ok(())
@@ -341,14 +375,8 @@ fn check_layout(raphael: bool) -> Result<()> {
 pub fn check_raphael_static_install() -> Result<[u64; 2]> {
     let system = device("system")?;
     let vendor = device("vendor")?;
-    let input = File::open(&system)?;
-    ensure!(!has_lp_geometry(&input)?, "physical system still holds Raphael LP metadata; switch to standard layout first");
-    if !crate::raphael_layout::standard_waiting(&input)? {
-        check_layout(true)?;
-    } else {
-        names_are_static(skyward_block::slot_suffix()?.as_deref(), present)?;
-        ensure!(devnum(&system)? != devnum(&vendor)?, "Raphael system and vendor lead to the same device");
-    }
+    ensure!(!has_lp_geometry(&File::open(&system)?)?, "physical system still holds Raphael LP metadata; switch to standard layout first");
+    static_devices()?;
     ensure!(crate::raphael_keys::old_userdata_targets()?.is_none(), "a static ROM would overwrite the original userdata span");
     let capacities = [skyward_block::size_bytes(&system)?, skyward_block::size_bytes(&vendor)?];
     ensure!(capacities == skyward_lp::raphael::LEGACY_CAPACITIES
@@ -380,17 +408,11 @@ pub fn release_for_install() -> Result<()> {
         }
         devices.push((path, point, visible.is_some(), old));
     }
-    let firmware = if mount::is_mount_point(Path::new("/vendor"))? {
-        fstab::installed_partition("modem")?
-    } else {
-        None
-    };
-    crate::raphael_keys::Services::stop()?;
-    crate::raphael_keys::stop_recovery_hal()?;
-    let modem = crate::retrofit::release_install_firmware(firmware.as_ref())?;
+    let points: Vec<_> = devices.iter().filter_map(|(_, point, mounted, _)| mounted.then_some(*point)).collect();
+    let modem = crate::raphael_unmount::prepare_rom(&points)?;
     for (_, point, mounted, old) in &devices {
         if *mounted {
-            mount::umount(point)?;
+            crate::raphael_unmount::unmount(point)?;
             if let Some(old) = old {
                 detach_old_system(old)?;
             }
@@ -495,9 +517,8 @@ pub fn change(raphael: bool, name: &str, mounting: bool) -> Result<()> {
 /// image at the current GPT location.
 #[cfg(target_os = "android")]
 pub fn old_system_needed(system: &Path) -> Result<bool> {
-    use skyward_block::probe::ext4_size;
     let capacity = skyward_block::size_bytes(system)?;
-    Ok(!ext4_size(system, 0)?.is_some_and(|bytes| bytes <= capacity)
+    Ok(!direct_raphael_rom("system", File::open(system)?, capacity)?
         && crate::raphael_keys::resized_system_available()?)
 }
 
@@ -691,7 +712,7 @@ mod tests {
     }
 
     #[test]
-    fn retained_erofs_mounts_only_as_standard_raphael_cust_and_only_if_it_fits() {
+    fn standard_raphael_erofs_mounts_only_on_supported_partitions_and_if_it_fits() {
         let mut image = [0; 12288];
         image[1024..1028].copy_from_slice(&[0xe2, 0xe1, 0xf5, 0xe0]);
         image[1024 + 0x0c] = 12;
@@ -699,7 +720,9 @@ mod tests {
         let probe = |raphael, name, capacity| physical_mount(raphael, name, std::io::Cursor::new(&image), capacity);
         assert_eq!(probe(true, "cust", 1 << 30).unwrap(), ("erofs", EROFS_OPTIONS.as_slice()));
         assert!(probe(true, "cust", 250_124 * 4096 - 1).unwrap_err().to_string().contains("only has"));
-        assert!(probe(true, "vendor", 1 << 30).is_err());
+        assert_eq!(probe(true, "vendor", 1 << 30).unwrap(), ("erofs", EROFS_OPTIONS.as_slice()));
+        assert_eq!(probe(true, "system", 1 << 30).unwrap(), ("erofs", EROFS_OPTIONS.as_slice()));
+        assert!(probe(true, "cache", 1 << 30).is_err());
         assert!(probe(false, "cust", 1 << 30).is_err());
         image[1024 + 0x50] = 8;
         image[1024 + 0x56] = 1;
@@ -724,6 +747,23 @@ mod tests {
             lp[offset..offset + 4].copy_from_slice(&0x616c_4467u32.to_le_bytes());
             assert!(physical_mount(true, "cust", std::io::Cursor::new(lp), 1 << 30).unwrap_err().to_string().contains("dynamic partition metadata"));
         }
+    }
+
+    #[test]
+    fn direct_f2fs_mount_validates_size_and_disables_recovery() {
+        let mut image = [0; 12288];
+        image[1024..1028].copy_from_slice(&[0x10, 0x20, 0xf5, 0xf2]);
+        image[1040..1044].copy_from_slice(&12u32.to_le_bytes());
+        image[1060..1068].copy_from_slice(&4096u64.to_le_bytes());
+        let probe = |raphael, name, capacity| physical_mount(raphael, name, std::io::Cursor::new(&image), capacity);
+        for name in ["system", "vendor", "cust", "odm", "cache"] {
+            assert_eq!(probe(true, name, 16 << 20).unwrap(), ("f2fs", F2FS_OPTIONS.as_slice()));
+        }
+        assert!(probe(false, "system", 16 << 20).is_err());
+        assert!(probe(true, "persist", 16 << 20).is_err());
+        assert!(probe(true, "vendor", (16 << 20) - 1).unwrap_err().to_string().contains("only has"));
+        image[1024 + 2185] = b'/';
+        assert!(physical_mount(true, "vendor", std::io::Cursor::new(image), 16 << 20).is_err());
     }
 
     #[test]

@@ -26,6 +26,7 @@ pub struct Frame {
     pub hero: Option<HeroArt>,
     /// Centre and span of the pattern grid, on the unlock page.
     pub pattern: Option<(f32, f32, f32)>,
+    pub decrypt_progress: Option<Rect>,
     /// The colour of the page itself, past the canvas and under the bar.
     pub bg: Rgba,
     /// A list too long to draw whole: its rows are drawn as they scroll
@@ -203,6 +204,7 @@ impl Frame {
             content_top,
             hero: None,
             pattern: None,
+            decrypt_progress: None,
             bg: t.pal.bg,
             rows: None,
             pinned: None,

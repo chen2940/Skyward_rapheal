@@ -43,13 +43,27 @@ impl App {
         }
         self.stir(now);
         let t = self.theme();
+        if let Some(effects) = self.aera_browser_touch(ev, &t) { return effects; }
         let m = t.m;
         let (slop, edge) = (m.dp(8.0), m.dp(20.0));
+        if self.movie_frame().is_some() {
+            return self.movie_touch(ev, &t, now);
+        }
+        if let Some(effects) = self.audio_touch(ev, &t) {
+            return effects;
+        }
         let scroll = self.top().1;
         let mut fx = Vec::new();
         let pressing = self.pressing();
         match ev {
             Touch::Down(x, y) => {
+                if self.screen() == Screen::Media && x >= edge && x <= m.w as f32 - edge
+                    && crate::media::Photo::viewport(&t).contains(x, y)
+                    && self.state.media.as_ref().is_some_and(|view| view.kind == crate::media::Kind::Image && view.frame.is_some() && view.photo.percent() > 100)
+                {
+                    self.drag = Drag::PhotoPan { x, y };
+                    return fx;
+                }
                 self.tracker.clear();
                 self.tracker.add(now, y);
                 let side = if x < edge {
@@ -103,7 +117,7 @@ impl App {
                     d.hits.iter().find(|h| h.rect.contains(x, y - top)).map(|h| (h.action, Rect { y: h.rect.y + top, ..h.rect }))
                 } else if let Some((p, top)) = on_strip {
                     p.hits.iter().find(|h| h.rect.contains(x, y - top)).map(|h| (h.action, Rect { y: h.rect.y + top, ..h.rect }))
-                } else if self.bar.on && y < widgets::bar_bottom(&t) {
+                } else if self.bar.on && self.state.aera_browser.is_none() && y < widgets::bar_bottom(&t) {
                     None
                 } else {
                     // A search bar folding away answers only on what is
@@ -176,6 +190,14 @@ impl App {
                     self.drag_by(last - y);
                     self.drag = Drag::Scroll { last: y };
                 }
+                Drag::PhotoPan { x: last_x, y: last_y } => {
+                    if let Some(view) = &mut self.state.media && let Some(frame) = &view.frame {
+                        view.photo.translate(x - last_x, y - last_y, frame.size(), crate::media::Photo::viewport(&t));
+                        self.layer = None;
+                        self.redraw();
+                    }
+                    self.drag = Drag::PhotoPan { x, y };
+                }
                 Drag::Edge { start, from_left, armed, cy, .. } => {
                     let travel = if from_left { x - start } else { start - x };
                     let ready = travel > m.dp(BACK_SWIPE_DP);
@@ -206,6 +228,7 @@ impl App {
                     self.drag = self.scroll_history(last, y, carry, pitch);
                 }
                 Drag::Waking => self.drag = Drag::Waking,
+                Drag::Movie(_) | Drag::AudioSeek => self.drag = Drag::Idle,
                 Drag::Held => self.drag = Drag::Held,
                 Drag::Idle => {}
             },

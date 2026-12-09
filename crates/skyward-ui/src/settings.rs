@@ -53,6 +53,7 @@ pub struct Settings {
     pub vibrate: bool,
     /// The vibration slider's place, from 0 at its left end to 1.
     pub vibration: f32,
+    pub media_volume: f32,
     /// Keep data unlock credentials across Recovery starts.
     pub remember_credential: bool,
     pub install: Install,
@@ -64,9 +65,6 @@ pub struct Settings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Install {
-    /// A zip's install script runs only if the zip was signed with one of
-    /// the phone's update keys.
-    pub check_signature: bool,
     /// Skyward goes back into the recovery partitions an install writes
     /// over.
     pub keep_recovery: bool,
@@ -133,8 +131,9 @@ impl Settings {
             system_time_zone: state.system_zone.as_ref().map(|zone| zone.name.clone()),
             vibrate: state.vibrate,
             vibration: state.vibration,
+            media_volume: state.media_volume,
             remember_credential: state.remember_credential,
-            install: Install { check_signature: state.check_signature, keep_recovery: state.keep_recovery },
+            install: Install { keep_recovery: state.keep_recovery },
             backup: Backup {
                 parts: names(&state.backup, &PARTS),
                 to: match state.backup_to {
@@ -195,8 +194,10 @@ impl Settings {
         if (0.0..=1.0).contains(&self.vibration) {
             state.vibration = self.vibration;
         }
+        if (0.0..=1.0).contains(&self.media_volume) {
+            state.media_volume = self.media_volume;
+        }
         state.remember_credential = self.remember_credential;
-        state.check_signature = self.install.check_signature;
         state.keep_recovery = self.install.keep_recovery;
         state.backup = picked(&self.backup.parts, &PARTS);
         match self.backup.to.as_str() {
@@ -327,8 +328,8 @@ mod tests {
             system_zone: Some(SystemZone::named("Asia/Kabul").unwrap()),
             vibrate: false,
             vibration: 0.4,
+            media_volume: 0.65,
             remember_credential: true,
-            check_signature: true,
             keep_recovery: false,
             backup: [false, true, true, true, false],
             backup_to: Place::UsbDrive,

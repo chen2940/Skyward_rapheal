@@ -3,6 +3,7 @@
 use anyhow::{ensure, Context, Result};
 use skyward_binder::driver::Binder;
 use skyward_crypto::{gatekeeper::Gatekeeper, keymaster::Keymaster};
+use skyward_crypto::keymint::KeyMint;
 use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -114,6 +115,27 @@ pub fn private_mounts() -> std::io::Result<()> {
 
 pub struct Services;
 
+fn modern_sdk() -> Result<Option<u32>> {
+    if skyward_sys::prop("ro.product.device").as_deref() != Some("raphael")
+        || !Path::new("/vendor/bin/hw/android.hardware.keymaster@4.1-service-qti").is_file()
+        || Path::new("/vendor/bin/hw/android.hardware.keymaster@4.0-service-qti").is_file()
+    {
+        return Ok(None);
+    }
+    let table = skyward_block::fstab::read("/data")?;
+    if !table.iter().any(|entry| {
+        entry.extra("metadata_encryption") == Some("aes-256-xts:wrappedkey_v0")
+            && entry.extra("fileencryption").is_some_and(|mode| mode.split('+').any(|flag| flag == "wrappedkey_v0"))
+    }) {
+        return Ok(None);
+    }
+    let system = fs::read_to_string("/system_root/system/build.prop").context("read the ROM's Keymaster runtime version")?;
+    let sdk = system.lines().find_map(|line| line.strip_prefix("ro.system.build.version.sdk="))
+        .or_else(|| system.lines().find_map(|line| line.strip_prefix("ro.build.version.sdk=")))
+        .context("the ROM does not declare its Android SDK")?.trim().parse()?;
+    Ok(Some(sdk))
+}
+
 impl Services {
     pub fn ensure_started() -> Result<()> {
         let mut helper = HELPER.lock().map_err(|_| anyhow::anyhow!("Raphael Keymaster service lock was poisoned"))?;
@@ -128,14 +150,19 @@ impl Services {
         let mut command = Command::new("/system/bin/sh");
         command.args(["-c", include_str!("raphael_keys.sh"), "raphael-keys"])
             .process_group(0).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log.try_clone()?);
-        if let Err(error) = old_system_args(&mut command) {
+        let parent = std::process::id() as libc::pid_t;
+        let modern = modern_sdk()?.is_some();
+        if modern {
+            stop_recovery_hal()?;
+            stop_init_service("keystore2")?;
+            command.arg("--modern").arg(parent.to_string());
+        } else if let Err(error) = old_system_args(&mut command) {
             use std::io::Write;
             let _ = writeln!(&log, "Raphael expanded layout probe failed: {error:#}");
         }
-        let parent = std::process::id() as libc::pid_t;
         unsafe {
             command.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) < 0 || libc::getppid() != parent {
+                if (!modern && libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) < 0) || libc::getppid() != parent {
                     return Err(std::io::Error::other("could not bind Keymaster services to recovery"));
                 }
                 private_mounts()
@@ -201,11 +228,24 @@ fn stop_child(child: &mut Child) -> Result<()> {
 
 pub fn stop_recovery_hal() -> Result<()> {
     for service in ["gatekeeper-1-0-qti", "keymaster-4-1-qti", "qseecomd"] {
-        let state = format!("init.svc.{service}");
-        if !matches!(skyward_sys::prop(&state).as_deref(), None | Some("" | "stopped")) {
-            skyward_sys::set_prop("ctl.stop", service).with_context(|| format!("stop Raphael recovery service {service}"))?;
-            skyward_sys::wait_prop(&state, "stopped", STOP_TIMEOUT)?;
-        }
+        stop_init_service(service)?;
+    }
+    Ok(())
+}
+
+pub fn release_vendor_holders() -> Result<()> {
+    stop_recovery_hal().context("release Raphael vendor libraries held by decryption services")?;
+    for service in ["health-hal-2-1", "vendor.qti.vibrator"] {
+        stop_init_service(service)?;
+    }
+    Ok(())
+}
+
+fn stop_init_service(service: &str) -> Result<()> {
+    let state = format!("init.svc.{service}");
+    if !matches!(skyward_sys::prop(&state).as_deref(), None | Some("" | "stopped")) {
+        skyward_sys::set_prop("ctl.stop", service).with_context(|| format!("stop Raphael recovery service {service}"))?;
+        skyward_sys::wait_prop(&state, "stopped", STOP_TIMEOUT)?;
     }
     Ok(())
 }
@@ -232,6 +272,41 @@ pub fn with_binder<T>(work: impl FnOnce(&Binder) -> Result<T>) -> Result<T, Stri
         };
         work(&binder)
     })().map_err(|err| format!("{err:#}"))
+}
+
+pub fn modern_key_sdk() -> Result<Option<u32>, String> {
+    modern_sdk().map_err(|error| format!("{error:#}"))
+}
+
+pub fn prewarm_modern() -> Result<()> {
+    if modern_sdk()?.is_some() {
+        Services::ensure_started()?;
+    }
+    Ok(())
+}
+
+pub fn with_modern_keys<T>(sdk: u32, work: impl FnOnce(&KeyMint) -> Result<T>) -> Result<T, String> {
+    (|| {
+        Services::ensure_started()?;
+        let helper = HELPER.lock().map_err(|_| anyhow::anyhow!("Raphael Keymaster service lock was poisoned"))?;
+        let pid = helper.as_ref().context("the Raphael Keymaster services were not started")?.id();
+        let devices = Path::new("/proc").join(pid.to_string()).join("root/dev/skyward-keybinder");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            match (|| -> Result<_> {
+                Ok((Binder::open_device(&devices.join("binder"))?, Binder::open_device(&devices.join("hwbinder"))?))
+            })() {
+                Ok((binder, hardware)) => match KeyMint::open_compat(&binder, &hardware, sdk) {
+                    Ok(service) => return work(&service),
+                    Err(error) if Instant::now() >= deadline || leader_exited(pid as libc::pid_t)? => return Err(error),
+                    Err(_) => (),
+                },
+                Err(error) if Instant::now() >= deadline || leader_exited(pid as libc::pid_t)? => return Err(error),
+                Err(_) => (),
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
+    })().with_context(|| format!("Raphael ROM Keymaster path (service log: {LOG})")).map_err(|error| format!("{error:#}"))
 }
 
 #[cfg(test)]

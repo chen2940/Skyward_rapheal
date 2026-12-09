@@ -74,18 +74,21 @@ pub struct Options {
     /// This recovery goes back into the recovery partitions an install
     /// writes over.
     pub keep: bool,
-    /// A zip with an install script runs only if it was signed with one of
-    /// the keys the phone's updates are signed with.
-    pub signed: bool,
     /// Prepare the read-only system alias for Magisk on Raphael retrofit.
     /// Presence of this callback also enables retrofit package and image handling.
     pub prepare_raphael_system: Option<fn() -> anyhow::Result<RaphaelSystem>>,
-    pub check_raphael_dynamic: Option<fn() -> anyhow::Result<[u64; 2]>>,
-    pub prepare_raphael_legacy_ota: Option<fn() -> anyhow::Result<()>>,
+    pub prepare_raphael_legacy_ota: Option<fn(&RaphaelLegacyPool) -> anyhow::Result<()>>,
+    pub prepare_raphael_cust_pool: Option<fn(&skyward_lp::Metadata) -> anyhow::Result<()>>,
     pub check_raphael_static: Option<fn() -> anyhow::Result<[u64; 2]>>,
     pub prepare_raphael_static: Option<fn() -> anyhow::Result<()>>,
-    pub raphael_waiting_for_rom: bool,
     pub before_raphael_write: Option<std::sync::Arc<dyn Fn() -> anyhow::Result<Box<dyn Send>> + Send + Sync>>,
+}
+
+pub struct RaphaelLegacyPool {
+    pub group: String,
+    pub limit: u64,
+    pub partitions: Vec<(String, u64)>,
+    pub cust_bytes: Option<u64>,
 }
 
 /// What the installer tells the screen, in the order it happens.
@@ -112,11 +115,11 @@ pub enum Event {
     /// A partition image, held until [`Command::Flash`] says where it goes:
     /// the bytes it takes in a partition, and the partitions of this phone
     /// it can go to, the likeliest first.
-    Image { kind: ImageKind, size: u64, partitions: Vec<Target> },
+    Image { kind: ImageKind, size: u64, partitions: Vec<Target>, suggestion: Option<usize> },
     /// A zip that installs itself by running the script inside it, held
     /// until [`Command::Install`]: a script may write over any partition,
     /// so it always waits.
-    Script,
+    Script { dynamic: bool, cust_pool: bool },
     /// A system to install beside the installed one, held until
     /// [`Command::InstallSystem`] says how much room its root takes: its
     /// name, its version, and the sizes there is room for, the least first.

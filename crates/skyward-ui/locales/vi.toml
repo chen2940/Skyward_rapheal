@@ -692,8 +692,6 @@ sideload = "Chạy adb sideload trên máy tính"
 what_raphael_retrofit = "Cài đặt gói ZIP dành cho phân vùng động Raphael và ZIP có tập lệnh tương thích. Hỗ trợ ghi ảnh phân vùng vật lý tương thích và ảnh ext4 hoặc EROFS cho system, system_ext, vendor, odm và product. Không hỗ trợ bản cập nhật chính thức và OTA A/B."
 what_with_second_system = "Cài gói OTA đầy đủ A/B, gói zip flash có tập lệnh cài và gói của hệ thống thứ hai, đồng thời flash ảnh phân vùng, kể cả ảnh ở định dạng sparse: ảnh boot, init_boot, vendor_boot, recovery, dtbo, vbmeta, super và các phân vùng logic trong super, cùng những ảnh khác có tệp đặt theo tên phân vùng, ví dụ modem.img. Bản cập nhật hệ thống được cài vào khe còn lại, khe này sẽ chạy sau khi khởi động lại; hệ thống thứ hai được cài vào phân vùng data, và mục Khởi động kép dùng để chuyển sang hệ thống đó. Khi chọn tệp, danh sách chỉ hiện thư mục cùng các tệp .zip và .img."
 what = "Cài gói OTA đầy đủ A/B và gói zip flash có tập lệnh cài, đồng thời flash ảnh phân vùng, kể cả ảnh ở định dạng sparse: ảnh boot, init_boot, vendor_boot, recovery, dtbo, vbmeta, super và các phân vùng logic trong super, cùng những ảnh khác có tệp đặt theo tên phân vùng, ví dụ modem.img. Bản cập nhật hệ thống được cài vào khe còn lại, khe này sẽ chạy sau khi khởi động lại. Khi chọn tệp, danh sách chỉ hiện thư mục cùng các tệp .zip và .img."
-verify_signatures = "Xác minh chữ ký zip"
-verify_signatures_note = "Khi bật, chỉ cài các gói zip được ký bằng khóa chính thức của điện thoại này."
 flash_skyward_again = "Flash lại Skyward"
 flash_skyward_again_note = "Khi bật, Skyward được ghi lại vào các phân vùng recovery bị bản cập nhật hệ thống hoặc gói zip flash ghi đè."
 

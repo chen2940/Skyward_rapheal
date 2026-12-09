@@ -316,6 +316,7 @@ mod tests {
         };
         let i = DeviceInfo {
             os_version: Some("OS3.0.305.0.WMACNXM".into()),
+            os_display_version: Some("OS3.0.305.0.WMACNXM".into()),
             android: Some("16".into()),
             battery: Some(battery),
             ..info()

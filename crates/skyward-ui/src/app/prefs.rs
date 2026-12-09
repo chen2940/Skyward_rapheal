@@ -11,6 +11,7 @@ pub enum Slider {
     Brightness,
     /// How strongly the motor taps.
     Vibration,
+    MediaVolume,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,9 +23,6 @@ pub enum Switch {
     Compress,
     /// Read a backup back once it is written.
     Verify,
-    /// Run a zip's install script only if the zip was signed with one of
-    /// the phone's update keys.
-    Signature,
     /// Write Skyward back into the recovery partitions an install writes
     /// over.
     KeepRecovery,
@@ -378,6 +376,7 @@ impl App {
         match which {
             Slider::Brightness => self.state.brightness,
             Slider::Vibration => self.state.vibration,
+            Slider::MediaVolume => self.state.media_volume,
         }
     }
 
@@ -387,6 +386,7 @@ impl App {
         let value = match which {
             Slider::Brightness => &mut self.state.brightness,
             Slider::Vibration => &mut self.state.vibration,
+            Slider::MediaVolume => &mut self.state.media_volume,
         };
         *value = level.clamp(if which == Slider::Brightness { MIN_BRIGHTNESS } else { 0.0 }, 1.0);
         let value = *value;
@@ -537,13 +537,12 @@ mod tests {
         let (f, i) = (fonts(), info());
         let mut app = opened(Screen::Settings, &f, &i);
         tap(&mut app, &f, &i, Action::Toggle(Switch::Vibrate));
-        app.state.check_signature = true;
         app.state.backup_to = Place::UsbDrive;
         app.state.logs_to = 1;
         let kept = app.settings();
         let mut next = App::new(Screen::Home, W, H, PPD);
         next.take_settings(Some(&kept), None);
-        assert!(!next.state.vibrate && next.state.check_signature);
+        assert!(!next.state.vibrate);
         assert_eq!((next.state.backup_to, next.state.logs_to), (Place::UsbDrive, 1));
     }
 

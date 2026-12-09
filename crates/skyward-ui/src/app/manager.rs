@@ -648,6 +648,70 @@ mod tests {
     }
 
     #[test]
+    fn opening_media_keeps_the_file_manager_folder_and_routes_by_kind() {
+        use crate::media::Kind;
+
+        let (fonts, device) = (fonts(), info());
+        let mut app = in_sdcard(&fonts, &device);
+        for (name, kind) in [("photo.JPG", Kind::Image), ("song.MP3", Kind::Audio), ("clip.mp4", Kind::Video)] {
+            app.set_files("/sdcard".into(), Ok(vec![entry(name, FileKind::File)]), LISTED);
+            assert_eq!(tap(&mut app, &fonts, &device, Action::OpenEntry(0)), vec![
+                Effect::OpenMedia { path: format!("/sdcard/{name}"), kind },
+            ]);
+            assert_eq!(app.screen(), Screen::Media);
+            assert_eq!(app.state.media.as_ref().map(|media| media.name.as_str()), Some(name));
+            assert!(app.key(Key::Back, 0).is_empty());
+            assert_eq!(app.screen(), Screen::Files);
+            assert_eq!(app.state.files.path, "/sdcard");
+            assert!(app.state.media.is_none());
+        }
+    }
+
+    #[test]
+    fn a_photo_can_zoom_pan_and_return_to_fit() {
+        use crate::media::{Frame, Kind, Photo, Zoom};
+
+        let (fonts, device) = (fonts(), info());
+        let mut app = in_sdcard(&fonts, &device);
+        app.start_media(entry("photo.png", FileKind::File), Kind::Image);
+        app.media_frame(Frame::rgba((W, H), vec![255; (W * H * 4) as usize]).unwrap());
+        tap_at(&mut app, &fonts, &device, Action::MediaZoom(Zoom::In), 1000);
+        let zoomed = app.state.media.as_ref().unwrap().photo.clone();
+        assert_eq!(zoomed.percent(), 150);
+        let (x, y) = Photo::viewport(&app.theme()).centre();
+        app.touch(Touch::Down(x, y), &fonts, 1200);
+        app.touch(Touch::Move(x, y + 30.0), &fonts, 1300);
+        app.touch(Touch::Up, &fonts, 1400);
+        assert_ne!(app.state.media.as_ref().unwrap().photo, zoomed);
+        tap_at(&mut app, &fonts, &device, Action::MediaZoom(Zoom::Fit), 1500);
+        assert_eq!(app.state.media.as_ref().unwrap().photo, Photo::default());
+    }
+
+    #[test]
+    fn a_movie_replaces_the_portrait_page_and_its_back_button_returns_to_the_folder() {
+        use crate::media::{Frame, Kind, movie_back};
+
+        let (fonts, device) = (fonts(), info());
+        let mut app = in_sdcard(&fonts, &device);
+        app.start_media(entry("clip.mp4", FileKind::File), Kind::Video);
+        app.video_frame(Frame::rgba((1, 2), vec![28, 92, 63, 255, 5, 16, 240, 255]).unwrap(), 0, 0, 1000);
+        app.tick_movie(4000);
+        let mut canvas = Canvas::new(W, H);
+        app.compose(&mut canvas, &fonts, &device, "12:00", 4000);
+        assert_eq!(&canvas.data[..4], &[28, 92, 63, 255]);
+        assert_eq!(&canvas.data[canvas.data.len() - 4..], &[5, 16, 240, 255]);
+        let (x, y) = movie_back(&app.theme()).centre();
+        app.touch(Touch::Down(x, y), &fonts, 4100);
+        app.touch(Touch::Up, &fonts, 4200);
+        assert_eq!(app.screen(), Screen::Media, "touch first reveals the controls");
+        app.touch(Touch::Down(x, y), &fonts, 4300);
+        app.touch(Touch::Up, &fonts, 4400);
+        assert_eq!(app.screen(), Screen::Files);
+        assert_eq!(app.state.files.path, "/sdcard");
+        app.compose(&mut canvas, &fonts, &device, "12:00", 4450);
+    }
+
+    #[test]
     fn a_package_or_an_image_opened_in_the_file_manager_installs_and_another_is_chosen_there() {
         let (f, i) = (fonts(), info());
         let mut app = in_sdcard(&f, &i);
@@ -668,7 +732,7 @@ mod tests {
         let (f, i) = (fonts(), info());
         let mut app = in_sdcard(&f, &i);
         tap(&mut app, &f, &i, Action::OpenEntry(1));
-        app.install(Event::Image { kind: ImageKind::Dtbo, size: 1 << 20, partitions: slotted(&["dtbo"]) }, 0);
+        app.install(Event::Image { kind: ImageKind::Dtbo, size: 1 << 20, partitions: slotted(&["dtbo"]), suggestion: Some(0) }, 0);
         assert_eq!(app.key(Key::Back, 1000), vec![Effect::Cancel]);
         assert_eq!(app.screen(), Screen::Files);
         assert!(tap_at(&mut app, &f, &i, Action::OpenEntry(1), 2000).is_empty());
@@ -750,9 +814,11 @@ mod tests {
         app.compose(&mut c, &f, &i, "12:00", 2000);
         assert!(app.drawn.len() < 40, "only the rows near the screen are kept drawn: {}", app.drawn.len());
         assert!(app.drawn.iter().any(|(k, _)| *k == 4999), "the last row shows");
-        tap_at(&mut app, &f, &i, Action::OpenEntry(4999), 3000);
-        assert_eq!(app.screen(), Screen::FileInfo);
-        assert_eq!(app.state.file.as_ref().map(|e| e.name.as_str()), Some("IMG_04999.jpg"));
+        assert_eq!(tap_at(&mut app, &f, &i, Action::OpenEntry(4999), 3000), vec![Effect::OpenMedia {
+            path: "/sdcard/DCIM/Camera/IMG_04999.jpg".into(), kind: crate::media::Kind::Image,
+        }]);
+        assert_eq!(app.screen(), Screen::Media);
+        assert_eq!(app.state.media.as_ref().map(|view| view.name.as_str()), Some("IMG_04999.jpg"));
     }
 
     #[test]

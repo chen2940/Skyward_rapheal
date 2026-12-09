@@ -2,6 +2,10 @@ fn static_wipe(name: &str) -> bool {
     matches!(name, "system" | "cust")
 }
 
+pub(crate) fn formats(dynamic: bool) -> &'static [&'static str] {
+    if dynamic { &["ext4"] } else { &["ext4", "f2fs"] }
+}
+
 pub(crate) fn logical_wipe(name: &str) -> bool {
     matches!(name, "system" | "product" | "system_ext")
 }
@@ -97,7 +101,7 @@ mod android {
     }
 
     pub(crate) fn format(dynamic: bool, name: &str, filesystem: &str) -> Result<()> {
-        ensure!(filesystem == "ext4" && format_allowed(dynamic, name)?, "{name} cannot be formatted here");
+        ensure!(formats(dynamic).contains(&filesystem) && format_allowed(dynamic, name)?, "{name} cannot be formatted as {filesystem} here");
         if dynamic && logical_wipe(name) {
             return crate::retrofit::with_logical(name, true, |path| erase::make(path, filesystem, &[], false));
         }
@@ -191,4 +195,6 @@ fn wipe_rules_keep_shared_and_sensitive_devices_out() {
     }
     assert!(static_wipe("cust") && !logical_wipe("cust"));
     assert!(logical_wipe("product") && !static_wipe("product"));
+    assert_eq!(formats(false), ["ext4", "f2fs"]);
+    assert_eq!(formats(true), ["ext4"]);
 }

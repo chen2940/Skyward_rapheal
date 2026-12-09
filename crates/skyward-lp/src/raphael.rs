@@ -5,6 +5,9 @@ use anyhow::{Context, Result, ensure};
 const MIB: u64 = 1 << 20;
 pub const LEGACY_CAPACITIES: [u64; 2] = [3584 * MIB, 1536 * MIB];
 pub const EXPANDED_CAPACITIES: [u64; 2] = [6144 * MIB, 5120 * MIB];
+pub const CUST_POOL_CAPACITIES: [u64; 3] = [LEGACY_CAPACITIES[0], LEGACY_CAPACITIES[1], 1024 * MIB];
+pub const EXPANDED_CUST_BYTES: u64 = 8192 * MIB;
+const STOCK_CUST_BYTES: u64 = CUST_POOL_CAPACITIES[2];
 pub const BOOTSTRAP_BYTES: usize = 1 << 20;
 pub const STANDARD_WAITING: &[u8] = b"SKYWARD-RAPHAEL-STANDARD-WAITING-v1\0";
 
@@ -26,6 +29,117 @@ fn empty_layout(capacities: [u64; 2]) -> Result<Metadata> {
 
 pub fn is_empty_layout(metadata: &Metadata, capacities: [u64; 2]) -> bool {
     empty_layout(capacities).is_ok_and(|empty| *metadata == empty)
+}
+
+fn empty_cust_pool() -> Result<Metadata> {
+    let mut table = empty_layout(LEGACY_CAPACITIES)?;
+    table.block_devices.push(BlockDevice {
+        partition_name: "cust".into(), first_logical_sector: 2048, alignment: MIB as u32,
+        alignment_offset: 0, size: CUST_POOL_CAPACITIES[2],
+    });
+    Ok(table)
+}
+
+fn cust_pool_capacities(capacities: &[u64]) -> bool {
+    matches!(capacities, &[system, vendor, cust] if [system, vendor] == LEGACY_CAPACITIES
+        && matches!(cust, STOCK_CUST_BYTES | EXPANDED_CUST_BYTES))
+}
+
+pub fn is_empty_cust_pool(metadata: &Metadata, capacities: &[u64]) -> bool {
+    cust_pool_capacities(capacities) && empty_cust_pool().is_ok_and(|empty| *metadata == empty)
+}
+
+pub fn validate_cust_pool_template(template: &Metadata) -> Result<()> {
+    let expected = empty_cust_pool()?;
+    ensure!(template.geometry == expected.geometry && template.block_devices == expected.block_devices
+        && template.header_flags == 0 && template.damaged.is_empty(),
+        "unsupported Raphael system/vendor/cust template geometry or backing devices");
+    ensure!(template.partitions.iter().all(|partition| partition.extents.is_empty()), "Raphael CUST pool template is not empty");
+    validate_extents(template, &CUST_POOL_CAPACITIES)
+}
+
+fn validate_cust_pool_backings(current: &Metadata, expected: &Metadata) -> Result<usize> {
+    let count = installed_backing_names(current)?.len();
+    ensure!(current.geometry == expected.geometry && current.damaged.is_empty(),
+        "Raphael LP table is damaged or uses different metadata geometry");
+    for (actual, expected) in current.block_devices.iter().zip(&expected.block_devices) {
+        ensure!(actual.partition_name == expected.partition_name
+            && actual.first_logical_sector == expected.first_logical_sector
+            && actual.alignment_offset == expected.alignment_offset
+            && actual.size == expected.size
+            && (actual.alignment == expected.alignment || (actual.alignment == 8192 && u64::from(expected.alignment) == MIB)),
+            "unexpected Raphael LP backing {actual:?}; template expects {expected:?}");
+    }
+    Ok(count)
+}
+
+pub fn cust_pool_ota_changes(primary: &Metadata, secondary: &Metadata, template: &Metadata,
+    capacities: [u64; 3]) -> Result<[Option<Metadata>; 2]>
+{
+    validate_cust_pool_template(template)?;
+    ensure!(cust_pool_capacities(&capacities),
+        "Raphael CUST pool requires stock system/vendor and 1 GiB or 8 GiB physical cust; found {capacities:?}");
+    let primary_count = installed_backing_names(primary)?.len();
+    if !is_empty_layout(primary, LEGACY_CAPACITIES) && !is_empty_cust_pool(primary, &capacities) {
+        validate_installed(primary, &capacities[..primary_count])?;
+    }
+    let plan = |current: &Metadata| -> Result<Option<Metadata>> {
+        let count = validate_cust_pool_backings(current, template)?;
+        validate_extents(current, &capacities[..count])?;
+        if count == capacities.len() {
+            return Ok(None);
+        }
+        let mut updated = current.clone();
+        updated.block_devices.push(template.block_devices[count].clone());
+        validate_extents(&updated, &capacities)?;
+        Ok(Some(updated))
+    };
+    Ok([plan(primary).context("plan primary Raphael CUST LP update")?,
+        plan(secondary).context("plan secondary Raphael CUST LP update")?])
+}
+
+pub struct IndependentCust {
+    pub tables: [Option<Metadata>; 2],
+    pub clear_cust_header: bool,
+}
+
+pub fn independent_cust_ota_changes(slots: [&Metadata; 2], capacities: [u64; 3],
+    group: &str, limit: u64, partitions: &[(String, u64)]) -> Result<IndependentCust>
+{
+    let two = [capacities[0], capacities[1]];
+    let mut empty = empty_layout(two)?;
+    ensure!(cust_pool_capacities(&capacities), "unexpected physical capacities for leaving the Raphael CUST pool");
+    let expected = empty_cust_pool()?;
+    let mut uses_cust = false;
+    let mut has_cust = false;
+    for current in slots {
+        let count = validate_cust_pool_backings(current, &expected).context("validate installed LP backings while leaving the CUST pool")?;
+        validate_extents(current, &capacities[..count])?;
+        has_cust |= count == 3;
+        uses_cust |= current.partitions.iter().flat_map(|part| &part.extents)
+            .any(|extent| matches!(extent, Extent::Linear { device: 2, .. }));
+    }
+    if !has_cust {
+        return Ok(IndependentCust { tables: [None, None], clear_cust_header: false });
+    }
+    empty.groups.push(Group { name: group.into(), maximum_size: limit });
+    for (name, size) in partitions {
+        empty.partitions.push(crate::Partition { name: name.clone(), attributes: ATTR_READONLY, group: 1, extents: Vec::new() });
+        empty.resize(name, *size).with_context(|| format!("logical {name} does not fit without the CUST backing"))?;
+    }
+    validate_installed(&empty, &two)?;
+    let empty = empty_layout(two)?;
+    let tables = slots.map(|current| {
+        if uses_cust {
+            return (*current != empty).then(|| empty.clone());
+        }
+        (current.block_devices.len() == 3).then(|| {
+            let mut updated = current.clone();
+            updated.block_devices.pop();
+            updated
+        })
+    });
+    Ok(IndependentCust { tables, clear_cust_header: uses_cust })
 }
 
 pub fn bootstrap(capacities: [u64; 2]) -> Result<Vec<u8>> {
@@ -141,6 +255,147 @@ fn validate_extents(md: &Metadata, capacities: &[u64]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::Partition;
+
+    #[test]
+    fn cust_pool_accepts_the_live_eight_kib_alignment_without_changing_extents() -> Result<()> {
+        let template = empty_cust_pool()?;
+        let secondary = template.clone();
+        let mut primary = template.clone();
+        for device in &mut primary.block_devices {
+            device.alignment = 8192;
+        }
+        for (name, spans) in [
+            ("system", &[(0, 2048, 2_477_688)][..]),
+            ("vendor", &[(0, 2_479_744, 1_378_944)]),
+            ("product", &[(0, 3_858_688, 3_481_344), (1, 2048, 2_670_232)]),
+            ("odm", &[(1, 2_672_288, 1376)]),
+            ("system_ext", &[(1, 2_673_664, 472_064), (2, 2048, 1_817_192)]),
+        ] {
+            primary.partitions.push(Partition { name: name.into(), attributes: ATTR_READONLY, group: 0,
+                extents: spans.iter().map(|&(device, sector, sectors)| Extent::Linear { sectors, device, sector }).collect() });
+        }
+        let plan = |primary: &Metadata| cust_pool_ota_changes(primary, &secondary, &template, CUST_POOL_CAPACITIES);
+        assert_eq!(plan(&primary)?, [None, None]);
+
+        let mut invalid = primary.clone();
+        invalid.block_devices[2].alignment = 4096;
+        assert!(plan(&invalid).is_err());
+        invalid = primary.clone();
+        invalid.block_devices[2].alignment_offset = 4096;
+        assert!(plan(&invalid).is_err());
+        invalid = primary.clone();
+        invalid.block_devices[2].first_logical_sector += 16;
+        assert!(plan(&invalid).is_err());
+        invalid = primary.clone();
+        invalid.partitions.last_mut().unwrap().extents[1] = Extent::Linear { device: 2, sector: 2048, sectors: 4_194_304 };
+        assert!(plan(&invalid).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn cust_pool_preparation_preserves_slot_layout_and_can_resume() -> Result<()> {
+        use std::os::unix::fs::FileExt;
+
+        let path = std::env::temp_dir().join(format!("skyward-raphael-cust-pool-{}", std::process::id()));
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
+        std::fs::remove_file(path)?;
+        file.set_len(LEGACY_CAPACITIES[0])?;
+        file.write_all_at(&bootstrap(LEGACY_CAPACITIES)?, 0)?;
+
+        let secondary = crate::read_from(&file, 1)?;
+        let mut primary = secondary.clone();
+        for (device, name) in ["system", "vendor"].into_iter().enumerate() {
+            primary.partitions.push(Partition { name: name.into(), attributes: ATTR_READONLY, group: 0,
+                extents: vec![Extent::Linear { sectors: 2048, device, sector: 2048 }] });
+        }
+        crate::write_to(&mut file, &primary, &[0])?;
+
+        let template = empty_cust_pool()?;
+        let [updated_primary, updated_secondary] = cust_pool_ota_changes(&primary, &secondary, &template, CUST_POOL_CAPACITIES)?;
+        let updated_primary = updated_primary.unwrap();
+        let updated_secondary = updated_secondary.unwrap();
+        let mut original = updated_primary.clone();
+        original.block_devices.pop();
+        assert_eq!(original, primary);
+        assert!(is_empty_cust_pool(&updated_secondary, &CUST_POOL_CAPACITIES));
+
+        let mut wrong_template = template.clone();
+        wrong_template.block_devices[2].alignment_offset = 4096;
+        assert!(cust_pool_ota_changes(&primary, &secondary, &wrong_template, CUST_POOL_CAPACITIES).is_err());
+        let mut expanded = CUST_POOL_CAPACITIES;
+        expanded[2] = EXPANDED_CUST_BYTES;
+        assert_eq!(cust_pool_ota_changes(&primary, &secondary, &template, expanded)?,
+            [Some(updated_primary.clone()), Some(updated_secondary.clone())]);
+        let mut wrong_capacities = CUST_POOL_CAPACITIES;
+        wrong_capacities[2] *= 4;
+        assert!(cust_pool_ota_changes(&primary, &secondary, &template, wrong_capacities).is_err());
+        let mut damaged = secondary.clone();
+        damaged.damaged.push("primary slot 1".into());
+        assert!(cust_pool_ota_changes(&primary, &damaged, &template, CUST_POOL_CAPACITIES).is_err());
+        assert_eq!(crate::read_from(&file, 0)?, primary);
+        assert_eq!(crate::read_from(&file, 1)?, secondary);
+
+        crate::write_to(&mut file, &updated_primary, &[0])?;
+        let after_primary = crate::read_from(&file, 0)?;
+        let after_secondary = crate::read_from(&file, 1)?;
+        assert_eq!(cust_pool_ota_changes(&after_primary, &after_secondary, &template, CUST_POOL_CAPACITIES)?,
+            [None, Some(updated_secondary.clone())]);
+        crate::write_to(&mut file, &updated_secondary, &[1])?;
+        assert_eq!(cust_pool_ota_changes(&after_primary, &crate::read_from(&file, 1)?, &template, CUST_POOL_CAPACITIES)?, [None, None]);
+        Ok(())
+    }
+
+    #[test]
+    fn independent_cust_keeps_unused_rom_extents_and_resets_used_pool() -> Result<()> {
+        use std::os::unix::fs::FileExt;
+
+        let mut capacities = CUST_POOL_CAPACITIES;
+        capacities[2] = EXPANDED_CUST_BYTES;
+        let secondary = empty_cust_pool()?;
+        let mut primary = secondary.clone();
+        let partitions = [("system".to_string(), 2 << 30), ("vendor".to_string(), 1 << 30)];
+        for (device, (name, _)) in partitions.iter().enumerate() {
+            primary.partitions.push(Partition { name: name.clone(), attributes: ATTR_READONLY, group: 0,
+                extents: vec![Extent::Linear { sectors: 2048, device, sector: 2048 }] });
+        }
+        let plan = |primary: &Metadata, secondary: &Metadata, partitions: &[(String, u64)]| {
+            independent_cust_ota_changes([primary, secondary], capacities, "full_rom", 6 << 30, partitions)
+        };
+        let unused = plan(&primary, &secondary, &partitions)?;
+        assert!(!unused.clear_cust_header);
+        assert_eq!(unused.tables[0].as_ref().unwrap().partitions, primary.partitions);
+        assert!(is_empty_layout(unused.tables[1].as_ref().unwrap(), LEGACY_CAPACITIES));
+
+        primary.partitions[0].extents.push(Extent::Linear { sectors: 2048, device: 2, sector: 2048 });
+        let mut damaged = secondary.clone();
+        damaged.damaged.push("LP copy".into());
+        assert!(plan(&primary, &damaged, &partitions).is_err());
+        let too_large = [("system".into(), 5 << 30), ("vendor".into(), 1 << 30)];
+        assert!(plan(&primary, &secondary, &too_large).is_err());
+        let used = plan(&primary, &secondary, &partitions)?;
+        assert!(used.clear_cust_header);
+
+        let path = std::env::temp_dir().join(format!("skyward-raphael-independent-cust-{}", std::process::id()));
+        let mut file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path)?;
+        std::fs::remove_file(path)?;
+        file.set_len(capacities[0])?;
+        file.write_all_at(&bootstrap(LEGACY_CAPACITIES)?, 0)?;
+        crate::write_to(&mut file, &primary, &[0])?;
+        crate::write_to(&mut file, &secondary, &[1])?;
+        let [Some(new_primary), Some(new_secondary)] = used.tables else { panic!("both slots need to change") };
+        crate::write_to(&mut file, &new_secondary, &[1])?;
+        let retry = plan(&crate::read_from(&file, 0)?, &crate::read_from(&file, 1)?, &partitions)?;
+        assert_eq!(retry.tables, [Some(new_primary.clone()), None]);
+        crate::write_to(&mut file, &new_primary, &[0])?;
+        crate::verify_copies(&file, &new_primary)?;
+        assert_eq!(plan(&new_primary, &new_secondary, &partitions)?.tables, [None, None]);
+        let [Some(readded), _] = cust_pool_ota_changes(&new_primary, &new_secondary, &secondary, capacities)? else {
+            panic!("CUST should be reusable without changing the expanded physical partition")
+        };
+        assert_eq!(readded.block_devices[2].size, STOCK_CUST_BYTES);
+        assert!(is_empty_cust_pool(&readded, &capacities));
+        Ok(())
+    }
 
     #[test]
     fn installed_three_device_table_checks_cust_without_opening_the_write_path() -> Result<()> {

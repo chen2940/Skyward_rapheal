@@ -223,7 +223,7 @@ fn main() -> Result<()> {
         (
             "32-sideload-choosing",
             false,
-            Install::Choosing(Choice { kind: recovery, size: 43_257_856, partitions: vec![slotted("recovery")], partition: 0, pick: Pick::Current }),
+            Install::Choosing(Choice { kind: recovery, size: 43_257_856, partitions: vec![slotted("recovery")], partition: Some(0), pick: Pick::Current }),
         ),
         (
             "204-flash-choosing-logical",
@@ -232,7 +232,7 @@ fn main() -> Result<()> {
                 kind: ImageKind::Filesystem(Filesystem::Erofs),
                 size: 1_610_612_736,
                 partitions: logical,
-                partition: 0,
+                partition: Some(0),
                 pick: Pick::Current,
             }),
         ),
@@ -243,14 +243,14 @@ fn main() -> Result<()> {
                 kind: ImageKind::Super,
                 size: 9_663_676_416,
                 partitions: vec![FlashTarget { name: "super".into(), place: FlashPlace::Single }],
-                partition: 0,
+                partition: Some(0),
                 pick: Pick::Current,
             }),
         ),
         (
             "204-flash-choosing-named",
             false,
-            Install::Choosing(Choice { kind: ImageKind::Other, size: 314_572_800, partitions: vec![slotted("modem")], partition: 0, pick: Pick::Both }),
+            Install::Choosing(Choice { kind: ImageKind::Other, size: 314_572_800, partitions: vec![slotted("modem")], partition: Some(0), pick: Pick::Both }),
         ),
         ("204-flash-resizing-dark", true, Install::Flashing { partition: "vendor".into(), stage: Some(Stage::Resizing) }),
         (
@@ -482,7 +482,7 @@ fn main() -> Result<()> {
             from_storage(app, Install::Finished { outcome: Outcome::Failed(Failure::Unreadable(gone.into())), damage: Some(Damage::System) })
         }),
         ("20-install-script-confirming", Screen::Installing, false, &|app| {
-            script(app, Install::ConfirmingScript, false);
+            script(app, Install::ConfirmingScript { dynamic: false, cust_pool: false }, false);
             app.state.script_output.clear();
         }),
         ("20-install-script-running-dark", Screen::Installing, true, &|app| {
@@ -523,7 +523,6 @@ fn main() -> Result<()> {
         }),
         ("11-install-dark-signature", Screen::Install, true, &|app| {
             app.state.recovery_partitions = true;
-            app.state.check_signature = true;
         }),
         ("20-install-storage-installed-reflashed", Screen::Installing, false, &|app| {
             from_storage(app, Install::Finished { outcome: Outcome::Installed { slot: Slot::A, wipe: false }, damage: None });

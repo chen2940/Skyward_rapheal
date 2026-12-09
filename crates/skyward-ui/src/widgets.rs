@@ -1229,6 +1229,38 @@ pub fn search_field(c: &mut Canvas, t: &Theme, f: &Fonts, x: f32, w: f32, cy: f3
     SearchField { field, clear, caret }
 }
 
+pub fn address_field(canvas: &mut Canvas, theme: &Theme, fonts: &Fonts, field: Rect, address: &str,
+    draft: Option<&str>, placeholder: &str) -> SearchField {
+    let metrics = theme.m;
+    let (_, centre_y) = field.centre();
+    let text_x = field.x + metrics.dp(11.0);
+    let text_size = metrics.dp(14.0);
+    let clear = draft.filter(|text| !text.is_empty()).map(|_| {
+        Rect::new(field.x + field.w - field.h, field.y, field.h, field.h)
+    });
+    let room = (field.w - metrics.dp(24.0) - clear.map_or(0.0, |rect| rect.w)).max(0.0);
+    let text = draft.unwrap_or(address);
+    let mut shown = if text.is_empty() { placeholder } else { text };
+    if draft.is_some() && !text.is_empty() {
+        while !shown.is_empty() && canvas.text_width(&fonts.heading, shown, text_size) > room {
+            shown = &shown[shown.chars().next().unwrap().len_utf8()..];
+        }
+    }
+    canvas.fill_round_rect(field.x, field.y, field.w, field.h, metrics.dp(11.0), theme.pal.search);
+    let ink = if text.is_empty() { theme.pal.placeholder } else { theme.pal.text };
+    let end = canvas.text_vc(&fonts.heading, shown, text_x, centre_y, text_size, ink, Some(room));
+    if let Some(rect) = clear {
+        let (centre_x, centre_y) = rect.centre();
+        let radius = metrics.dp(4.0);
+        let line = metrics.dp(1.5);
+        canvas.line(centre_x - radius, centre_y - radius, centre_x + radius, centre_y + radius, line, theme.pal.search_icon);
+        canvas.line(centre_x - radius, centre_y + radius, centre_x + radius, centre_y - radius, line, theme.pal.search_icon);
+    }
+    let at = cursor(theme, fonts, if text.is_empty() { text_x } else { end }, centre_y, text_size);
+    let caret = caret_over(at, |art, dx, dy| draw_caret(art, theme, Rect { x: at.x - dx, y: at.y - dy, ..at }));
+    SearchField { field, clear, caret }
+}
+
 /// Draw the search field, with its cursor if `caret`; returns where the
 /// field, its clear button and the cursor are.
 #[allow(clippy::too_many_arguments)]
@@ -1904,6 +1936,7 @@ pub struct SliderBlock {
 /// The monochrome icon beside a slider card's caption.
 #[derive(Clone, Copy)]
 pub enum Caption {
+    Volume,
     Sun,
     /// A phone between the lines of its shaking.
     Vibrate,
@@ -1945,6 +1978,15 @@ pub fn slider_card(c: &mut Canvas, t: &Theme, f: &Fonts, top: f32, caption: Capt
                     let (a, b) = if k % 2 == 0 { (0.0, out) } else { (out, 0.0) };
                     c.line(x + a, pair[0], x + b, pair[1], m.dp(1.8), t.pal.mono_icon);
                 }
+            }
+        }
+        Caption::Volume => {
+            let unit = m.dp(1.0);
+            c.fill_convex(&[(-9., -3.), (-5., -3.), (0., -8.), (0., 8.), (-5., 3.), (-9., 3.)]
+                .map(|(x, y)| (scx + x * unit, lcy + y * unit)), t.pal.mono_icon);
+            for offset in [4., 8.] {
+                let x = scx + unit * offset;
+                c.line(x, lcy - unit * offset * 0.6, x, lcy + unit * offset * 0.6, unit * 1.8, t.pal.mono_icon);
             }
         }
     }
@@ -1989,6 +2031,14 @@ pub fn progress_bar(c: &mut Canvas, t: &Theme, x: f32, y: f32, w: f32, value: f3
     let h = m.dp(6.0);
     c.fill_round_rect(x, y, w, h, h / 2.0, t.pal.track);
     c.fill_round_rect(x, y, (w * value.clamp(0.0, 1.0)).max(h), h, h / 2.0, t.pal.accent);
+}
+
+pub fn indeterminate_bar(canvas: &mut Canvas, theme: &Theme, track: Rect, now: u64) {
+    let width = track.w * 0.27;
+    let phase = (now % 1800) as f32 / 1800.0;
+    let position = (1.0 - (phase * std::f32::consts::TAU).cos()) * 0.5;
+    let x = track.x + (track.w - width) * position;
+    canvas.fill_round_rect(x, track.y, width, track.h, track.h / 2.0, theme.pal.accent);
 }
 
 /// A card for a long job: what is under way, a line on where it stands,

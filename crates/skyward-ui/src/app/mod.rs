@@ -45,6 +45,11 @@ mod install;
 mod keys;
 mod manager;
 mod mount;
+mod movie;
+mod aera_browser;
+pub use aera_browser::{AeraBrowser, BrowserAction, BrowserDownload, DEFAULT_ZOOM as AERA_BROWSER_DEFAULT_ZOOM, WebInput};
+pub(crate) use aera_browser::{MAX_ZOOM as AERA_BROWSER_MAX_ZOOM, MIN_ZOOM as AERA_BROWSER_MIN_ZOOM};
+pub(crate) mod audio;
 mod nav;
 mod power;
 use power::UnlockSwipe;
@@ -89,6 +94,8 @@ pub enum Screen {
     Decrypt,
     Home,
     Tools,
+    Aera,
+    AeraCatalog,
     Clock,
     Calculator,
     Settings,
@@ -125,6 +132,7 @@ pub enum Screen {
     Advanced,
     FilePlaces,
     Files,
+    Media,
     /// One file, and what can be done with it.
     FileInfo,
     /// The permission bits of the entry the file page shows, a switch each.
@@ -263,6 +271,12 @@ impl LayoutCapacity {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Open(Screen),
+    OpenAeraCatalog,
+    ScanAera,
+    SelectAera(usize),
+    StartAera,
+    AeraButton(u32),
+    Browser(BrowserAction),
     /// Leave the decrypt page for the page it was opened from; the page
     /// the recovery started on, for the home page without keeping it
     /// behind.
@@ -350,6 +364,9 @@ pub enum Action {
     /// Open the file manager's entry at this place in the folder: a folder
     /// to look in, a text file to edit, or what can be done with any other.
     OpenEntry(usize),
+    MediaZoom(crate::media::Zoom),
+    AudioToggle,
+    AudioSkip(bool),
     /// Open the terminal in the folder the file manager shows.
     TerminalHere,
     /// Open the entry at this place in a place's folder: a folder to look
@@ -463,6 +480,13 @@ pub enum Shot {
 /// Work the runtime carries out on the UI's behalf.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
+    ScanAera,
+    SelectAera(usize),
+    StartAera,
+    AeraButton(u32),
+    CloseAera,
+    RetryAeraBrowser(Option<String>),
+    WebInput(WebInput),
     ReadWallpapers,
     SetWallpaper(Option<String>),
     Reboot(Target),
@@ -570,6 +594,11 @@ pub enum Effect {
     /// [`editor::MAX_BYTES`] and one byte more, telling what it holds with
     /// [`App::text_opened`].
     OpenText(String),
+    OpenMedia { path: String, kind: crate::media::Kind },
+    PauseVideo(bool),
+    SeekVideo { position: u32, generation: u32 },
+    PauseAudio(bool),
+    SeekAudio { position: u32, generation: u32 },
     /// Write `text` as the contents of the file at `path`, which keeps what
     /// it has beside them; how it went comes back with
     /// [`App::text_saved`].
@@ -659,6 +688,9 @@ enum Drag {
     /// counts until it lifts.
     Held,
     Scroll { last: f32 },
+    PhotoPan { x: f32, y: f32 },
+    Movie(movie::Target),
+    AudioSeek,
     /// Swiping in from a screen edge, the finger now `x` across; the cue
     /// keeps to height `cy`, set by where the swipe began. Past the
     /// threshold, lifting goes back.
@@ -1240,6 +1272,7 @@ pub struct App {
     /// While a page slides: the page shown drawn on its own, and how it
     /// showed, to slide it again as it was while it shows the same.
     layer: Option<(View, Canvas)>,
+    decrypt_paint_at: u64,
     /// Bands of rows of the page drawn that show what has changed since,
     /// to draw again.
     stale: Vec<(u32, u32)>,
@@ -1251,6 +1284,7 @@ pub struct App {
     /// How round the screen's corners are, in pixels.
     corners: f32,
     dirty: bool,
+    aera_pixels_dirty: bool,
     w: u32,
     h: u32,
     px_per_dp: f32,
@@ -1316,11 +1350,13 @@ impl App {
             shown: None,
             turn: None,
             layer: None,
+            decrypt_paint_at: 0,
             stale: Vec::new(),
             cols: 0,
             backdrop: None,
             corners: 0.0,
             dirty: true,
+            aera_pixels_dirty: false,
             w,
             h,
             px_per_dp,
@@ -1360,7 +1396,7 @@ impl App {
 
     /// Whether the panel needs a new frame since the last call.
     pub fn take_dirty(&mut self) -> bool {
-        std::mem::take(&mut self.dirty)
+        std::mem::take(&mut self.dirty) | std::mem::take(&mut self.aera_pixels_dirty)
     }
 
     /// When time next has to pass through [`App::tick`]: at once while
@@ -1402,7 +1438,7 @@ impl App {
         let blink = self.blink_at(now).filter(|_| self.display_on).map(|(_, next)| next);
         let chord = self.chord.map(|(_, at)| at + CHORD_MS);
         let clock = self.state.clock_tools.next_update(now, lit);
-        [self.toast.as_ref().map(|t| t.1), easing, self.idle_due(), held, repeat, blink, darkens, chord, clock].into_iter().flatten().min()
+        [self.toast.as_ref().map(|t| t.1), easing, self.idle_due(), held, repeat, blink, darkens, chord, clock, self.movie_deadline(), self.decrypt_deadline(now)].into_iter().flatten().min()
     }
 
     /// Whether a text field's cursor shows at `now`, and when it next turns;
@@ -1430,6 +1466,11 @@ impl App {
     pub fn tick(&mut self, now: u64) -> Vec<Effect> {
         let mut fx = Vec::new();
         self.tick_clock(now);
+        self.tick_movie(now);
+        if self.decrypt_deadline(now).is_some_and(|next| next <= now) {
+            self.decrypt_paint_at = now;
+            self.dirty = true;
+        }
         // The key waiting for its partner in a screenshot, left alone long
         // enough, does what it does alone.
         if self.chord.is_some_and(|(_, at)| now >= at + CHORD_MS) {

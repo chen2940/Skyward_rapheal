@@ -783,8 +783,6 @@ sideload = "Run adb sideload on the computer"
 what_raphael_retrofit = "Install ZIP packages made for the Raphael dynamic partition layout or ZIPs with install scripts. Flash supported physical partition images and ext4 or EROFS images for system, system_ext, vendor, odm and product. Stock system updates and A/B OTA packages are unsupported."
 what_with_second_system = "Installs A/B full OTA packages, flashable zips with an install script and second systems' packages, and flashes partition images, sparse ones included: those of boot, init_boot, vendor_boot, recovery, dtbo, vbmeta, super and the logical partitions in super, and any other named after its partition, such as modem.img. A system update installs to the other slot, which starts after a reboot; a second system installs into the data partition, and Dual boot switches to it. Choosing a file lists only folders and .zip and .img files."
 what = "Installs A/B full OTA packages and flashable zips with an install script, and flashes partition images, sparse ones included: those of boot, init_boot, vendor_boot, recovery, dtbo, vbmeta, super and the logical partitions in super, and any other named after its partition, such as modem.img. A system update installs to the other slot, which starts after a reboot. Choosing a file lists only folders and .zip and .img files."
-verify_signatures = "Verify zip signatures"
-verify_signatures_note = "When on, only zips signed with this phone's official keys install."
 flash_skyward_again = "Flash Skyward again"
 flash_skyward_again_note = "When on, Skyward goes back into the recovery partitions a system update or flashable zip writes over."
 

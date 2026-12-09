@@ -52,33 +52,65 @@ pub fn open_uninitialized_userdata() -> Result<Option<Opening>> {
     if mount::is_mount_point(point)? || !has_userdata()? {
         return Ok(None);
     }
-    let (device, _) = userdata_device()?;
-    if probe::ext4_has_file_encryption(&device)? {
+    if mount_userdata(point, false).is_err() {
         return Ok(None);
     }
-    mount_userdata(point, false)?;
-    let inspected = (|| -> Result<bool> {
-        for entry in fs::read_dir(point)? {
-            let entry = entry?;
-            if !matches!(entry.file_name().to_str(), Some("lost+found" | "media" | RAPHAEL_STAGING)) || !entry.file_type()?.is_dir() {
-                return Ok(false);
-            }
-        }
-        Ok(true)
-    })();
+    let inspected = uninitialized_layout(point, fscrypt::has_policy);
     mount::umount(point)?;
-    if !inspected? {
+    if !matches!(inspected, Ok(true)) {
         return Ok(None);
     }
     let mapped = mount_userdata(point, true)?;
-    let shown = fstab::read(data::MOUNT).and_then(|entries| data::prepare_raphael_storage(&entries, true));
-    if let Err(error) = shown {
-        if let Err(cleanup) = data::close() {
-            return Err(error).context(format!("could not close uninitialized userdata: {cleanup:#}"));
+    match prepare_uninitialized_storage(point) {
+        Ok(true) => Ok(Some(Opening { mounted: Some(Opened { mapped, filesystem: "ext4".to_owned(), checked: None }), closed: Vec::new() })),
+        Ok(false) => {
+            mount::umount(point)?;
+            Ok(None)
         }
-        return Err(error);
+        Err(error) => {
+            if let Err(cleanup) = mount::umount(point) {
+                return Err(error).context(format!("could not close uninitialized userdata: {cleanup:#}"));
+            }
+            Err(error)
+        }
     }
-    Ok(Some(Opening { mounted: Some(Opened { mapped, filesystem: "ext4".to_owned(), checked: None }), closed: Vec::new() }))
+}
+
+/// Recheck after ext4 may have replayed its journal, before exposing storage.
+fn prepare_uninitialized_storage(point: &Path) -> Result<bool> {
+    if !matches!(uninitialized_layout(point, fscrypt::has_policy), Ok(true)) {
+        return Ok(false);
+    }
+    data::prepare_raphael_storage(&fstab::read(data::MOUNT)?, true)?;
+    Ok(true)
+}
+
+/// A filesystem may already support fscrypt even before Android creates
+/// any directories or installs keys. Inspect the actual visible directories.
+fn uninitialized_layout(point: &Path, has_policy: impl Fn(&Path) -> Result<bool>) -> Result<bool> {
+    if has_policy(point)? {
+        return Ok(false);
+    }
+    for entry in fs::read_dir(point)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if !matches!(name.to_str(), Some("lost+found" | "media" | RAPHAEL_STAGING)) || !entry.file_type()?.is_dir() {
+            return Ok(false);
+        }
+        let path = entry.path();
+        if has_policy(&path)? {
+            return Ok(false);
+        }
+        let mut children = fs::read_dir(&path)?;
+        if let Some(child) = children.next().transpose()? {
+            if name != RAPHAEL_STAGING || child.file_name() != "0" || !child.file_type()?.is_dir()
+                || has_policy(&child.path())? || children.next().transpose()?.is_some()
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn mount_options(stock: &[String], writable: bool) -> Vec<String> {
@@ -296,12 +328,63 @@ fn open_user_ce(
 
 #[cfg(test)]
 mod tests {
-    use super::mount_options;
+    use super::*;
 
     #[test]
     fn normal_userdata_mount_keeps_the_journal_and_inlinecrypt_for_mtp_uploads() {
         let stock = ["noatime", "nosuid", "nodev", "barrier=1", "noauto_da_alloc", "inlinecrypt", "ro", "norecovery"].map(str::to_owned);
         assert_eq!(mount_options(&stock, true), ["noatime", "nosuid", "nodev", "barrier=1", "noauto_da_alloc", "rw", "noexec", "inlinecrypt"]);
         assert_eq!(mount_options(&stock, false), ["ro", "noload", "nosuid", "nodev", "noexec", "inlinecrypt"]);
+    }
+
+    #[test]
+    fn factory_reset_layout_allows_only_empty_system_directories_and_plain_staging() -> Result<()> {
+        let point = std::env::temp_dir().join(format!("skyward-ice-layout-{}", std::process::id()));
+        fs::create_dir(&point)?;
+        let result = (|| -> Result<()> {
+            let plain = |_: &Path| Ok(false);
+            let recovered = point.join("lost+found");
+            fs::create_dir(&recovered)?;
+            assert!(uninitialized_layout(&point, plain)?);
+            fs::write(recovered.join("orphan"), b"old data")?;
+            assert!(!uninitialized_layout(&point, plain)?);
+            fs::remove_file(recovered.join("orphan"))?;
+
+            let staging = point.join(RAPHAEL_STAGING);
+            let owner = staging.join("0");
+            fs::create_dir_all(&owner)?;
+            fs::write(owner.join("update.zip"), b"staged package")?;
+            assert!(uninitialized_layout(&point, plain)?);
+            for protected in [&point, &staging, &owner] {
+                assert!(!uninitialized_layout(&point, |dir| Ok(dir == protected))?);
+            }
+            let android = point.join("unencrypted");
+            fs::create_dir(&android)?;
+            assert!(!uninitialized_layout(&point, plain)?);
+            fs::remove_dir(android)?;
+
+            let media = point.join("media");
+            std::os::unix::fs::symlink(&staging, &media)?;
+            assert!(!uninitialized_layout(&point, plain)?);
+            fs::remove_file(&media)?;
+            fs::create_dir_all(media.join("0"))?;
+            assert!(!uninitialized_layout(&point, plain)?);
+            Ok(())
+        })();
+        fs::remove_dir_all(point)?;
+        result
+    }
+
+    #[test]
+    #[ignore = "requires a read-only mount of freshly reset Raphael userdata"]
+    fn freshly_reset_userdata_with_encrypt_feature_has_no_policies() -> Result<()> {
+        let point = PathBuf::from(std::env::var_os("SKYWARD_FRESH_DATA_TEST_MOUNT").context("provide the temporary mount point")?);
+        let mounted = mount::visible(&point)?.context("test volume is not mounted")?;
+        let userdata = Path::new(skyward_block::BY_NAME).join("userdata");
+        ensure!(mounted.read_only && mounted.filesystem == "ext4" && mounted.root == Path::new("/")
+            && mounted.device == skyward_block::devnum(&userdata)?, "expected read-only physical userdata");
+        assert!(probe::ext4_has_file_encryption(&userdata)?);
+        assert!(uninitialized_layout(&point, fscrypt::has_policy)?);
+        Ok(())
     }
 }

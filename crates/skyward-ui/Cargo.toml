@@ -26,6 +26,7 @@ icu_casemap = "2.4.0"
 icu_locale_core = { version = "2.4.0", features = ["alloc"] }
 # Which of its forms a text that differs by number takes in each language.
 icu_plurals = "2.4.0"
+image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 # The recovery carries no time zone files, so the rules come built in.
 jiff = { version = "0.2.38", default-features = false, features = ["std", "tzdb-bundle-always"] }
 jpeg-decoder = { version = "0.3.2", default-features = false }

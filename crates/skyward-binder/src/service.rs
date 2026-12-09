@@ -84,10 +84,19 @@ pub fn version(service: &crate::driver::Handle, interface: &str) -> Result<i32> 
 /// registered it.
 #[cfg(target_os = "android")]
 pub fn find<'a>(binder: &'a crate::driver::Binder, name: &str) -> Result<Option<crate::driver::Handle<'a>>> {
+    find_with(binder, name, methods()?, Parcel::call(DIRECTORY))
+}
+
+#[cfg(target_os = "android")]
+pub fn find_in_system<'a>(binder: &'a crate::driver::Binder, name: &str, sdk: u32) -> Result<Option<crate::driver::Handle<'a>>> {
+    find_with(binder, name, methods_of(sdk), Parcel::system_call(DIRECTORY))
+}
+
+#[cfg(target_os = "android")]
+fn find_with<'a>(binder: &'a crate::driver::Binder, name: &str, methods: Methods, mut call: Parcel) -> Result<Option<crate::driver::Handle<'a>>> {
     let directory = binder.directory()?;
-    let mut call = Parcel::call(DIRECTORY);
     call.string(name);
-    let reply = directory.transact(methods()?.check_service, &call).with_context(|| format!("look up {name}"))?;
+    let reply = directory.transact(methods.check_service, &call).with_context(|| format!("look up {name}"))?;
     let mut read = reply.read();
     status::ok(&mut read).with_context(|| format!("look up {name}"))?;
     match read.object().with_context(|| format!("read what the directory answered for {name}"))? {

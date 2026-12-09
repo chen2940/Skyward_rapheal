@@ -4,6 +4,7 @@ set -euo pipefail
 dynamic=false
 stock_reference=
 kernel_build=
+kernel_flavor=official
 if [[ ${1:-} == --dual ]]; then
     if (( $# < 3 )); then
         echo 'Use --dual STOCK_RECOVERY_IMG HELIUM_BASE_IMG [NEW_OUTPUT_DIR]' >&2
@@ -16,16 +17,17 @@ elif [[ ${1:-} == --dynamic ]]; then
     dynamic=true
     shift
 fi
-if [[ ${1:-} == --official-kernel ]]; then
+if [[ ${1:-} == --official-kernel || ${1:-} == --helium-kernel ]]; then
     if ! $dynamic || (( $# < 3 )); then
-        echo 'Use --dynamic --official-kernel KERNEL_BUILD_DIR RECOVERY_BASE_IMG' >&2
+        echo 'Use --dynamic or --dual before a kernel override' >&2
         exit 2
     fi
+    if [[ $1 == --helium-kernel ]]; then kernel_flavor=helium; fi
     kernel_build=$(realpath -e -- "$2")
     shift 2
 fi
 if (( $# < 1 || $# > 2 )); then
-    echo "Usage: bash $0 [--dynamic [--official-kernel KERNEL_BUILD_DIR] | --dual STOCK_RECOVERY_IMG] RECOVERY_BASE_IMG [NEW_OUTPUT_DIR]" >&2
+    echo "Usage: bash $0 [--dynamic | --dual STOCK_RECOVERY_IMG] [--official-kernel KERNEL_BUILD_DIR | --helium-kernel KERNEL_BUILD_DIR] RECOVERY_BASE_IMG [NEW_OUTPUT_DIR]" >&2
     exit 2
 fi
 stock=$(realpath "$1")
@@ -59,7 +61,12 @@ build_dir=$(realpath -m "${CARGO_TARGET_DIR:-$root/target}")
 export CARGO_TARGET_DIR="$build_dir"
 printf '%s  %s\n' "$base_hash" "$stock" | sha256sum -c -
 if [[ -n "$kernel_build" ]]; then
-    bash "$root/scripts/check-raphael-kernel-build.sh" "$kernel_build"
+    if [[ $kernel_flavor == helium ]]; then
+        [[ "$revision" == test* ]] || { echo 'Helium kernel images are test-only' >&2; exit 2; }
+        bash "$root/scripts/check-raphael-helium-kernel.sh" "$kernel_build"
+    else
+        bash "$root/scripts/check-raphael-kernel-build.sh" "$kernel_build"
+    fi
 fi
 
 cd -- "$root"
@@ -117,6 +124,9 @@ if [[ -n "$stock_reference" ]]; then
 fi
 if [[ -n "$kernel_build" ]]; then
     pack_options+=(--raphael-kernel-artifacts "$kernel_build/artifacts")
+    if [[ $kernel_flavor == helium ]]; then
+        pack_options+=(--ramdisk-lzma)
+    fi
 fi
 images=(recovery.img)
 if ! $dynamic; then
@@ -129,6 +139,20 @@ fi
 wlan_dir="$build_dir/raphael-wlan"
 bash scripts/build-raphael-wlan.sh "$wlan_dir"
 pack_options+=(--wlan-supplicant "$wlan_dir/wpa_supplicant" "$wlan_dir/licenses.txt")
+if [[ "${SKYWARD_RAPHAEL_AERA_BROWSER:-0}" == 1 ]]; then
+    browser_dir="$build_dir/aera-browser-jail"
+    bash scripts/build-aera-browser-jail.sh "$browser_dir"
+    pack_options+=(--aera-browser-jail "$browser_dir/skyward-aera-browser-jail")
+fi
+if [[ "${SKYWARD_RAPHAEL_MEDIA:-1}" == 1 ]]; then
+    media_dir="$build_dir/raphael-media"
+    media_firmware=$(realpath -e -- "${SKYWARD_RAPHAEL_MEDIA_FIRMWARE:?Stage stock Raphael media firmware first}")
+    (cd -- "$media_firmware" && sha256sum --strict -c SHA256SUMS)
+    bash scripts/build-raphael-media.sh "$media_dir"
+    pack_options+=(--media-decoder "$media_dir/skyward-ffmpeg" "$media_dir/ffmpeg-LGPL-2.1.txt"
+        "$media_dir/skyward-tinyplay" "$media_dir/tinyalsa-LICENSE.txt" "$media_dir/skyward-ffprobe"
+        --raphael-media-firmware "$media_firmware")
+fi
 cargo build --locked --release -p skyward-pack
 cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward --no-default-features
 "$build_dir/release/skyward-pack" recovery \
@@ -136,6 +160,9 @@ cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward --no-de
     --config "$profile" --font "$font" "${pack_options[@]}" \
     --mono resources/fonts/KirkMono-Regular.ttf \
     --mono-license resources/fonts/KirkMono-OFL.txt --out "$stage/recovery.img"
+if [[ $kernel_flavor == helium && -n "$kernel_build" ]]; then
+    python3 scripts/check-raphael-helium-image.py "$stage/recovery.img"
+fi
 if $dynamic; then
     printf '%s\n' "$SKYWARD_BUILD_VERSION" > "$stage/VERSION"
     if [[ -n "$stock_reference" ]]; then

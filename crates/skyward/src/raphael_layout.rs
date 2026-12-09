@@ -91,6 +91,14 @@ pub fn use_waiting_fstab(dynamic: bool) -> Result<()> {
         "/dev/block/by-name/userdata /data {} nosuid,nodev,noatime wait,formattable\n/dev/block/by-name/cache /cache ext4 nosuid,nodev wait,formattable\n",
         filesystem(dynamic),
     ));
+    if !dynamic {
+        let f2fs = fstab::entries("/dev/block/by-name/userdata /data f2fs nosuid,nodev,noatime wait,formattable").remove(0);
+        if skyward_block::probe::filesystem(Path::new(skyward_block::BY_NAME).join("userdata").as_path())?.as_deref() == Some("f2fs") {
+            entries.insert(0, f2fs);
+        } else {
+            entries.push(f2fs);
+        }
+    }
     if crate::standalone::present("metadata")? {
         entries.extend(fstab::entries("/dev/block/by-name/metadata /metadata ext4 nosuid,nodev wait,formattable"));
     }
@@ -173,27 +181,26 @@ pub(crate) fn battery_ready() -> Result<bool> {
 pub fn switch(current: &skyward_config::DeviceConfig, dynamic: bool, mut stage: impl FnMut(usize)) -> Result<()> {
     ensure!(current.raphael_retrofit != dynamic, "choose a different Raphael layout first");
     stage(0);
-    release(current)?;
-    initialize(dynamic, false, &mut stage)
+    let reset_cust = release(current)?;
+    initialize(dynamic, reset_cust, &mut stage)
 }
 
 #[cfg(target_os = "android")]
-pub(crate) fn release(current: &skyward_config::DeviceConfig) -> Result<()> {
+pub(crate) fn release(current: &skyward_config::DeviceConfig) -> Result<bool> {
     use crate::standalone::select_raphael_layout;
     ensure!(current.raphael_dual_layout, "Raphael dual layout required");
     ensure!(battery_ready()?, "at least 40% battery is required to switch partition layout");
     let actual = select_raphael_layout(current.clone())?;
     ensure!(actual.raphael_retrofit == current.raphael_retrofit, "the Raphael layout changed since Recovery started");
-    if actual.raphael_retrofit {
-        crate::retrofit::require_two_backings("layout switching")?;
-    }
+    let reset_cust = actual.raphael_retrofit && !crate::retrofit::independent_cust()?;
     ensure!(crate::raphael_keys::old_userdata_targets()?.is_none(), "save the relocated original userdata before switching layouts");
     if current.raphael_retrofit {
-        crate::retrofit::release_for_install(current.firmware.as_ref().map(|firmware| firmware.partition.as_str()))?;
+        crate::retrofit::release_for_install()?;
     } else {
         crate::standalone::release_for_install()?;
     }
-    crate::wipe::release_data()
+    crate::wipe::release_data()?;
+    Ok(reset_cust)
 }
 
 #[cfg(target_os = "android")]

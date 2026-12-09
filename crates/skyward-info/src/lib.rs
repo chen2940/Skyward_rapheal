@@ -41,7 +41,10 @@ pub struct DeviceInfo {
     pub panel: Option<(u32, u32)>,
     /// Marketed screen diagonal in inches.
     pub screen: Option<f32>,
+    /// Configured build identifier used for update and backup comparisons.
     pub os_version: Option<String>,
+    /// Installed ROM version as shown to the user.
+    pub os_display_version: Option<String>,
     pub android: Option<String>,
     /// The locale the installed system is built to start in, such as
     /// `zh-CN`.
@@ -163,6 +166,13 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
     let cpu = cpu(Path::new(CPU))?;
     let market_name = system.get("ro.product.marketname");
     let (model, soc) = hardware_names(cfg, cpu.max_khz, market_name.as_deref());
+    let os_version = system.get(&cfg.device.os_version_prop);
+    let android = system.get("ro.build.version.release");
+    let os_display_version = if cfg.device.codename == "raphael" {
+        system.raphael_display_version(os_version.as_deref(), android.as_deref())
+    } else {
+        os_version.clone()
+    };
     Ok(DeviceInfo {
         model,
         codename: cfg.device.codename.clone(),
@@ -171,8 +181,9 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
         ram_kib: mem_total(&read("/proc/meminfo")?)?,
         panel: (d.width > 0 && d.height > 0).then_some((d.width, d.height)),
         screen: d.diagonal,
-        os_version: system.get(&cfg.device.os_version_prop),
-        android: system.get("ro.build.version.release"),
+        os_version,
+        os_display_version,
+        android,
         locale: system.get("ro.product.locale"),
         time_zone: system.get(TIME_ZONE).filter(|zone| !zone.is_empty()),
         security_patch: system.get("ro.build.version.security_patch").map(|s| s.parse()).transpose()?,
@@ -297,11 +308,72 @@ impl SystemProps {
             SystemProps::Installed(props) => props.get(name).cloned(),
         }
     }
+
+    fn raphael_display_version(&self, build: Option<&str>, android: Option<&str>) -> Option<String> {
+        let read = |key| self.get(key).and_then(|value| version_text(&value).map(str::to_owned));
+        for (rom, keys) in [
+            ("EvolutionX", ["ro.evolution.display.version", "ro.evolution.build.version"]),
+            ("crDroid", ["ro.crdroid.display.version", "ro.crdroid.version"]),
+            ("LineageOS", ["ro.lineage.display.version", "ro.lineage.version"]),
+        ] {
+            if let Some(version) = keys.into_iter().find_map(read) {
+                return if version.get(..rom.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(rom)) {
+                    Some(version)
+                } else {
+                    Some(format!("{rom} {version}"))
+                };
+            }
+        }
+        let display = read("ro.build.display.id").and_then(|version| {
+            let id = [" release-keys", " test-keys", " dev-keys"].into_iter()
+                .find_map(|suffix| version.strip_suffix(suffix)).unwrap_or(&version);
+            has_version_name(id).then(|| id.to_owned())
+        });
+        if display.as_deref().is_some_and(|id| ["Flyme", "ColorOS"].into_iter().any(|rom| has_rom_prefix(id, rom))) {
+            return display;
+        }
+        if let Some(version) = read("ro.flyme.version.id") {
+            return Some(rom_version("Flyme", version));
+        }
+        if read("ro.build.version.realmeui").is_none() && read("ro.oxygen.version").is_none()
+            && let Some(version) = ["ro.build.version.oplusrom", "ro.build.version.opporom"].into_iter().find_map(read)
+        {
+            return Some(rom_version("ColorOS", version));
+        }
+        if let Some(version) = read("ro.modversion").filter(|version| has_version_name(version)) {
+            return Some(version);
+        }
+        if let Some(version) = build.and_then(version_text).filter(|version| has_version_name(version)) {
+            return Some(version.to_owned());
+        }
+        match (android.and_then(version_text), display) {
+            (Some(release), Some(id)) => Some(format!("Android {release} · {id}")),
+            (Some(release), None) => Some(format!("Android {release}")),
+            (None, id) => id,
+        }
+    }
+}
+
+fn has_rom_prefix(value: &str, rom: &str) -> bool {
+    value.get(..rom.len()).is_some_and(|prefix| prefix.eq_ignore_ascii_case(rom))
+        && !value.as_bytes().get(rom.len()).is_some_and(u8::is_ascii_alphabetic)
+}
+
+fn rom_version(rom: &str, version: String) -> String {
+    if has_rom_prefix(&version, rom) { version } else { format!("{rom} {version}") }
+}
+
+fn version_text(value: &str) -> Option<&str> {
+    let value = value.trim();
+    (!value.is_empty() && !value.eq_ignore_ascii_case("unknown")).then_some(value)
+}
+
+fn has_version_name(value: &str) -> bool {
+    value.bytes().any(|byte| byte.is_ascii_alphabetic()) && !matches!(value, "release-keys" | "test-keys" | "dev-keys")
 }
 
 /// The order init reads build.prop files in at boot; later files override
 /// earlier ones.
-#[cfg(feature = "ab")]
 const PROP_ORDER: [&str; 8] = ["system", "system_ext", "system_dlkm", "vendor", "vendor_dlkm", "odm_dlkm", "odm", "product"];
 
 /// What init names the properties the bootloader passes.
@@ -347,18 +419,39 @@ fn raphael_standard_props() -> Result<HashMap<String, String>> {
     for (name, point) in [("system", "/system_root"), ("vendor", "/vendor")] {
         let point = Path::new(point);
         let Some(shown) = mount::visible(point)? else { continue };
-        if !shown.read_only || shown.root != Path::new("/") || shown.filesystem != "ext4" {
-            continue;
-        }
         let physical = [BY_NAME, "/dev/block/bootdevice/by-name"].iter()
             .any(|dir| devnum(Path::new(dir).join(name)).ok() == Some(shown.device));
-        let relocated = !physical && name == "system" && loopdev::matches_read_only_slice(shown.device,
-            Path::new(loopdev::RAPHAEL_OLD_VENDOR), loopdev::RAPHAEL_OLD_SYSTEM_OFFSET, loopdev::RAPHAEL_OLD_SYSTEM_LENGTH)?;
-        if physical || relocated {
+        if standard_rom_mount(name, &shown, physical, || loopdev::matches_read_only_slice(shown.device,
+            Path::new(loopdev::RAPHAEL_OLD_VENDOR), loopdev::RAPHAEL_OLD_SYSTEM_OFFSET, loopdev::RAPHAEL_OLD_SYSTEM_LENGTH))? {
             parts.push((name.to_owned(), point));
         }
     }
-    partition_props(parts)
+    standard_partition_props(parts)
+}
+
+fn standard_rom_mount(name: &str, shown: &skyward_block::mount::Visible, physical: bool,
+    relocated: impl FnOnce() -> Result<bool>) -> Result<bool> {
+    if !shown.read_only || shown.root != Path::new("/") {
+        return Ok(false);
+    }
+    if physical {
+        return Ok(matches!(shown.filesystem.as_str(), "ext4" | "erofs" | "f2fs"));
+    }
+    if name == "system" && shown.filesystem == "ext4" {
+        return relocated();
+    }
+    Ok(false)
+}
+
+fn standard_partition_props(parts: Vec<(String, &Path)>) -> Result<HashMap<String, String>> {
+    let embedded = parts.iter().find(|(name, _)| name == "system").map(|(_, root)| root.join("system"));
+    let extra: Vec<_> = ["system_ext", "product"].into_iter().filter_map(|name| {
+        let path = embedded.as_ref()?.join(name);
+        path.symlink_metadata().is_ok_and(|meta| meta.is_dir()).then_some((name, path))
+    }).collect();
+    let mut ordered: Vec<_> = parts.into_iter().chain(extra.iter().map(|(name, path)| ((*name).to_owned(), path.as_path()))).collect();
+    ordered.sort_by_key(|(name, _)| PROP_ORDER.iter().position(|part| *part == name).unwrap_or(PROP_ORDER.len()));
+    partition_props(ordered)
 }
 
 fn partition_props<'a>(parts: impl IntoIterator<Item = (String, &'a Path)>) -> Result<HashMap<String, String>> {
@@ -555,6 +648,95 @@ fn said_online(read: std::io::Result<String>) -> std::io::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn display_version(system: &SystemProps) -> Option<String> {
+        system.raphael_display_version(
+            system.get("ro.build.version.incremental").as_deref(),
+            system.get("ro.build.version.release").as_deref(),
+        )
+    }
+
+    #[test]
+    fn raphael_reads_properties_only_from_trusted_standard_rom_mounts() -> Result<()> {
+        let mut shown = skyward_block::mount::Visible {
+            device: (259, 54), filesystem: "ext4".into(), read_only: true, root: "/".into(),
+        };
+        for filesystem in ["ext4", "erofs", "f2fs", "tmpfs"] {
+            shown.filesystem = filesystem.into();
+            for name in ["system", "vendor"] {
+                let supported = filesystem != "tmpfs";
+                assert_eq!(standard_rom_mount(name, &shown, true, || panic!("physical mount"))?, supported);
+                assert_eq!(standard_rom_mount(name, &shown, false, || Ok(true))?, name == "system" && filesystem == "ext4");
+            }
+        }
+        shown.filesystem = "ext4".into();
+        assert!(!standard_rom_mount("system", &shown, false, || Ok(false))?);
+        shown.filesystem = "erofs".into();
+        shown.read_only = false;
+        assert!(!standard_rom_mount("system", &shown, true, || Ok(false))?);
+        shown.read_only = true;
+        shown.root = "/system".into();
+        assert!(!standard_rom_mount("system", &shown, true, || Ok(false))?);
+        Ok(())
+    }
+
+    #[test]
+    fn raphael_uses_the_rom_version_from_the_product_build_props() {
+        let root = tempfile::tempdir().unwrap();
+        let system = root.path().join("system_root");
+        let embedded = system.join("system/product");
+        let product = root.path().join("product");
+        fs::create_dir_all(system.join("system")).unwrap();
+        fs::write(system.join("system/build.prop"), "ro.build.version.incremental=1783662972\nro.build.version.release=16\nro.build.display.id=BP4A.251205.006 release-keys\n").unwrap();
+        fs::create_dir_all(product.join("etc")).unwrap();
+        fs::write(product.join("etc/build.prop"), "ro.evolution.build.version=EvolutionX-16.0-20260710-raphael-11.9-Official\nro.evolution.display.version=v11.9-20260710\nro.lineage.version=23.0-raphael\n").unwrap();
+        std::os::unix::fs::symlink(&product, &embedded).unwrap();
+        let standard_unmounted = SystemProps::Installed(standard_partition_props(vec![("system".into(), &system)]).unwrap());
+        assert_eq!(display_version(&standard_unmounted).as_deref(), Some("Android 16 · BP4A.251205.006"));
+        let dynamic = SystemProps::Installed(partition_props([("system".into(), system.as_path()), ("product".into(), product.as_path())]).unwrap());
+        fs::remove_file(&embedded).unwrap();
+        fs::rename(product, embedded).unwrap();
+        let standard = SystemProps::Installed(standard_partition_props(vec![("system".into(), &system)]).unwrap());
+        for properties in [dynamic, standard] {
+            assert_eq!(display_version(&properties).as_deref(), Some("EvolutionX v11.9-20260710"));
+            assert_eq!(properties.get("ro.build.version.incremental").as_deref(), Some("1783662972"));
+        }
+    }
+
+    #[test]
+    fn raphael_preserves_xiaomi_versions_and_ignores_bare_build_numbers() {
+        let version = |props: &[(&str, &str)]| {
+            display_version(&SystemProps::Installed(props.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect()))
+        };
+        let incremental = "ro.build.version.incremental";
+        for build in ["V12.5.6.0.RFKCNXM", "OS4.0.0.16.V2.5"] {
+            assert_eq!(version(&[(incremental, build)]).as_deref(), Some(build));
+        }
+        assert_eq!(version(&[(incremental, "1783662972"), ("ro.crdroid.version", "12.11"), ("ro.lineage.version", "23.0-raphael")]).as_deref(), Some("crDroid 12.11"));
+        assert_eq!(version(&[(incremental, "1783662972"), ("ro.lineage.display.version", "23.0-20261201-raphael")]).as_deref(), Some("LineageOS 23.0-20261201-raphael"));
+        assert_eq!(version(&[(incremental, "1783662972"), ("ro.evolution.build.version", "EvolutionX-16.0-raphael")]).as_deref(), Some("EvolutionX-16.0-raphael"));
+        assert_eq!(version(&[(incremental, "1783662972"), ("ro.build.display.id", "2026.12.07"), ("ro.build.version.release", "16")]).as_deref(), Some("Android 16"));
+        assert_eq!(version(&[(incremental, "1783662972"), ("ro.build.display.id", "unknown")]), None);
+        assert_eq!(version(&[]), None);
+    }
+
+    #[test]
+    fn raphael_shows_flyme_and_coloros_versions_without_the_android_prefix() {
+        let version = |android: &str, props: &[(&str, &str)]| {
+            let properties = SystemProps::Installed(props.iter().copied().chain([
+                ("ro.build.version.release", android), ("ro.build.version.incremental", "123456789"),
+            ]).map(|(key, value)| (key.to_owned(), value.to_owned())).collect());
+            display_version(&properties)
+        };
+        assert_eq!(version("13", &[("ro.build.display.id", "Flyme 10.23.7.27 daily")]).as_deref(), Some("Flyme 10.23.7.27 daily"));
+        assert_eq!(version("13", &[("ro.flyme.version.id", "Flyme 10.23.7.27 daily"), ("ro.build.display.id", "TP1A.220624.014")]).as_deref(), Some("Flyme 10.23.7.27 daily"));
+        assert_eq!(version("16", &[("ro.build.display.id", "ColorOS16.0.7.200 release-keys"), ("ro.build.version.oplusrom", "V16.0.0")]).as_deref(), Some("ColorOS16.0.7.200"));
+        assert_eq!(version("16", &[("ro.build.version.oplusrom", "V16.0.0")]).as_deref(), Some("ColorOS V16.0.0"));
+        assert_eq!(version("11", &[("ro.build.version.opporom", "ColorOS 11.1")]).as_deref(), Some("ColorOS 11.1"));
+        for marker in ["ro.build.version.realmeui", "ro.oxygen.version"] {
+            assert_eq!(version("16", &[(marker, "16"), ("ro.build.version.oplusrom", "V16.0.0")]).as_deref(), Some("Android 16"));
+        }
+    }
 
     #[test]
     fn raphael_reports_the_cpu_edition_without_trusting_the_rom_name() {
