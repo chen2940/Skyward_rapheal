@@ -223,13 +223,13 @@ pub fn reset_plan(reformat: Option<String>, layout: ResetLayout, wipe_cache: boo
             let candidates = crate::retrofit::physical_entries("data")?;
             let cache = if !wipe_cache {
                 None
-            } else if layout == ResetLayout::RaphaelStandard {
-                let entries = crate::retrofit::standard_cache_entries()?;
+            } else {
+                let entries = crate::retrofit::physical_entries("cache")?;
                 if let Some(first) = entries.first() {
                     let actual = skyward_block::probe::filesystem(Path::new(&fstab::device(first)?))?;
                     entries.iter().find(|entry| Some(entry.filesystem.as_str()) == actual.as_deref()).or(Some(first)).cloned()
                 } else { None }
-            } else { crate::retrofit::physical_entries("cache")?.into_iter().next() };
+            };
             let metadata = match layout {
                 ResetLayout::RaphaelStandard => crate::retrofit::physical_entries_without_fallback("metadata")?,
                 _ => crate::retrofit::physical_entries("metadata")?,

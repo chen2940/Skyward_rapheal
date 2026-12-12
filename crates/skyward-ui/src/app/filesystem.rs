@@ -25,7 +25,7 @@ pub struct FsRow {
 
 impl FsRow {
     pub(crate) fn format_only(&self) -> bool {
-        !self.inspect_only && !self.others.is_empty() && matches!(self.name.as_str(), "system" | "cust" | "product" | "system_ext")
+        !self.inspect_only && !self.others.is_empty() && matches!(self.name.as_str(), "system" | "cust")
     }
 }
 

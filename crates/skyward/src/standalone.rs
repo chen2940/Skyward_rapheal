@@ -131,7 +131,7 @@ fn direct_ext4(mut input: impl Read + Seek) -> Result<bool> {
     Ok(!has_lp_geometry(input)?)
 }
 
-fn has_lp_geometry(mut input: impl Read + Seek) -> Result<bool> {
+pub(crate) fn has_lp_geometry(mut input: impl Read + Seek) -> Result<bool> {
     let mut magic = [0; 4];
     for geometry in [4096, 8192] {
         input.seek(SeekFrom::Start(geometry))?;
@@ -146,8 +146,8 @@ fn has_lp_geometry(mut input: impl Read + Seek) -> Result<bool> {
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn allows_physical_filesystem(raphael: bool, name: &str, filesystem: &str) -> bool {
     filesystem == "ext4" || raphael && match filesystem {
-        "erofs" => matches!(name, "system" | "vendor" | "cust" | "odm"),
-        "f2fs" => matches!(name, "system" | "vendor" | "cust" | "odm" | "cache"),
+        "erofs" => matches!(name, "system" | "vendor" | "cust" | "odm") || crate::raphael_parts::extra_filesystem(name),
+        "f2fs" => matches!(name, "system" | "vendor" | "cust" | "odm" | "cache") || crate::raphael_parts::extra_filesystem(name),
         _ => false,
     }
 }
@@ -173,7 +173,7 @@ fn physical_filesystem(name: &str, mut input: impl Read + Seek) -> Result<Option
 pub(crate) fn physical_mount(raphael: bool, name: &str, input: impl Read + Seek, capacity: u64) -> Result<(&'static str, &'static [&'static str])> {
     let (filesystem, bytes) = physical_filesystem(name, input)?
         .ok_or_else(|| anyhow::anyhow!("{name} has no supported filesystem to mount"))?;
-    ensure!(allows_physical_filesystem(raphael, name, filesystem), "{filesystem} is not supported for standard {name}");
+    ensure!(allows_physical_filesystem(raphael, name, filesystem), "{filesystem} is not supported for static {name}");
     ensure!(bytes <= capacity, "{name} {filesystem} needs {bytes} bytes but the partition only has {capacity}; install a matching ROM image");
     Ok((filesystem, match filesystem { "erofs" => &EROFS_OPTIONS, "f2fs" => &F2FS_OPTIONS, _ => &OPTIONS }))
 }
@@ -375,7 +375,7 @@ fn check_layout(raphael: bool) -> Result<()> {
 pub fn check_raphael_static_install() -> Result<[u64; 2]> {
     let system = device("system")?;
     let vendor = device("vendor")?;
-    ensure!(!has_lp_geometry(&File::open(&system)?)?, "physical system still holds Raphael LP metadata; switch to standard layout first");
+    ensure!(!has_lp_geometry(&File::open(&system)?)?, "physical system still holds Raphael LP metadata; switch to the static layout first");
     static_devices()?;
     ensure!(crate::raphael_keys::old_userdata_targets()?.is_none(), "a static ROM would overwrite the original userdata span");
     let capacities = [skyward_block::size_bytes(&system)?, skyward_block::size_bytes(&vendor)?];

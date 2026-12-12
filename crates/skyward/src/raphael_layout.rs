@@ -17,7 +17,7 @@ pub fn standard_waiting(system: &File) -> Result<bool> {
     }
     let mut tail = vec![0; BOOTSTRAP_BYTES - marker.len()];
     system.read_exact_at(&mut tail, marker.len() as u64)?;
-    ensure!(tail.iter().all(|&byte| byte == 0), "Raphael standard layout preparation is incomplete");
+    ensure!(tail.iter().all(|&byte| byte == 0), "Raphael static layout preparation is incomplete");
     Ok(true)
 }
 

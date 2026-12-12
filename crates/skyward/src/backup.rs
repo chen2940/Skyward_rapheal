@@ -768,9 +768,10 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool, guard: &Mu
     }
     #[cfg(feature = "ab")]
     let sizes = if system && !t.layout.only_a() { skyward_vab::slot_sizes(slot.context("no A/B slot for system restore")?)? } else { Vec::new() };
-    let detach_system = system || standard && custom.iter().any(|(item, _)| matches!(image_partition(item), "system" | "vendor"));
     let logical: Vec<_> = custom.iter().filter(|(_, target)| *target == RaphaelImageTarget::Logical)
         .map(|(item, _)| (image_partition(item), item.stored.size)).collect();
+    let detach_system = system || !logical.is_empty()
+        || standard && custom.iter().any(|(item, _)| matches!(image_partition(item), "system" | "vendor"));
     let physical = if t.layout.raphael_internal() { physical_targets(&items, &custom, retrofit)? } else { BTreeMap::new() };
     let needs_rom = system || t.images.iter().any(|name| skyward_backup::raphael_image_needs_rom(name));
     if !physical.is_empty() || !logical.is_empty() {
@@ -783,10 +784,8 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool, guard: &Mu
         if standard && system {
             check_standard_system(&t.folder, &items, key)?;
         }
-        for (item, _) in &custom {
-            if standard && matches!(image_partition(item), "system" | "vendor" | "odm") {
-                check_standard_image(&t.folder, item, key)?;
-            }
+        if standard && let Some((item, _)) = custom.iter().find(|(item, _)| image_partition(item) == "system") {
+            check_static_system_header(&t.folder, item, key)?;
         }
     }
     for item in &items {
@@ -851,8 +850,8 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool, guard: &Mu
             mount::umount(&point).with_context(|| format!("{} is in use at {}", device.display(), point.display()))?;
         }
     }
-    if detach_system || !logical.is_empty() || items.iter().any(|item| item.part == Part::Efs)
-        || physical.keys().any(|name| matches!(*name, "image-persist" | "image-odm" | "image-cust"))
+    if detach_system || items.iter().any(|item| item.part == Part::Efs)
+        || physical.keys().any(|name| matches!(*name, "image-persist" | "image-odm" | "image-cust" | "image-product" | "image-system_ext"))
     {
         ensure!(!cancel.load(Ordering::Relaxed), Cancelled);
         if let Some(wifi) = &t.wifi {
@@ -861,7 +860,6 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool, guard: &Mu
     }
     if detach_system {
         if retrofit && system {
-            crate::retrofit::require_two_backings("raw system restore")?;
             check_retrofit_system(&t.folder, &items, key)?;
         }
         ensure!(!cancel.load(Ordering::Relaxed), Cancelled);
@@ -879,6 +877,10 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool, guard: &Mu
     }
     for point in auxiliary_mounts {
         crate::raphael_unmount::unmount(&point)?;
+    }
+    if physical.contains_key("image-metadata") {
+        ensure!(mount::visible(Path::new(DATA))?.is_none(), "unmount Data before restoring metadata");
+        crate::raphael_unmount::prepare_data()?;
     }
     // The boot partitions are restored as the installed system's, whose
     // boot set goes back into them first, so that the second system's is
@@ -996,7 +998,8 @@ fn physical_targets<'a>(items: &[&'a Item], custom: &[(&'a Item, RaphaelImageTar
     let mut targets = BTreeMap::new();
     let userdata = skyward_block::devnum(partition("userdata"))?;
     for item in items.iter().filter(|item| matches!(item.part, Part::Boot | Part::System | Part::Efs)) {
-        ensure!(allowed.contains(&(item.part, item.name.as_str())), "unexpected restore partition: {}", item.name);
+        ensure!(allowed.contains(&(item.part, item.name.as_str())) || retrofit && item.part == Part::System && item.name == "cust",
+            "unexpected restore partition: {}", item.name);
         let path = if item.name == "persist" { crate::raphael_parts::device("persist")? }
             else { crate::standalone::device(&item.name)? };
         let target = PhysicalTarget::new(path, item)?;
@@ -1006,6 +1009,9 @@ fn physical_targets<'a>(items: &[&'a Item], custom: &[(&'a Item, RaphaelImageTar
     }
     for (item, _) in custom.iter().filter(|(item, target)| item.part == Part::Image && *target == RaphaelImageTarget::Physical) {
         let name = image_partition(item);
+        if name == "metadata" {
+            ensure!(mount::visible(Path::new("/data"))?.is_none(), "unmount Data before restoring metadata");
+        }
         if retrofit && name == "cust" {
             ensure!(crate::retrofit::independent_cust()?, "physical cust is part of Raphael LP backing storage");
         }
@@ -1019,26 +1025,24 @@ fn physical_targets<'a>(items: &[&'a Item], custom: &[(&'a Item, RaphaelImageTar
 fn check_standard_system(folder: &Path, items: &[&Item], key: Option<&BackupKey>) -> Result<()> {
     for name in ["system", "vendor"] {
         let item = items.iter().find(|item| item.part == Part::System && item.name == name)
-            .with_context(|| format!("a standard ROM restore requires both system and vendor: missing {name}"))?;
-        check_standard_image(folder, item, key)?;
+            .with_context(|| format!("a static ROM restore requires both system and vendor: missing {name}"))?;
+        if name == "system" { check_static_system_header(folder, item, key)?; }
     }
     Ok(())
 }
 
-fn check_standard_image(folder: &Path, item: &Item, key: Option<&BackupKey>) -> Result<()> {
-    let name = &item.name;
+fn check_static_system_header(folder: &Path, item: &Item, key: Option<&BackupKey>) -> Result<()> {
     let mut reader = Reader::open_with(folder, &item.stored, key)?;
     let mut header = [0; 8196];
-    reader.read_exact(&mut header).with_context(|| format!("read the backup's {name} header"))?;
-    crate::standalone::physical_mount(true, name, io::Cursor::new(header), item.stored.size)
-        .with_context(|| format!("check backup filesystem for {name}"))?;
+    reader.read_exact(&mut header).context("read the backup's system header")?;
+    ensure!(!crate::standalone::has_lp_geometry(io::Cursor::new(header))?, "the backup contains an LP container, not a static system image");
     Ok(())
 }
 
 fn check_retrofit_system(folder: &Path, items: &[&Item], key: Option<&BackupKey>) -> Result<()> {
     let backing = |name| items.iter().find(|item| item.part == Part::System && item.name == name)
-        .with_context(|| format!("the backup needs both system and vendor; missing {name}"));
-    let (system, vendor) = (backing("system")?, backing("vendor")?);
+        .with_context(|| format!("the backup is missing LP backing {name}"));
+    let system = backing("system")?;
     let mut reader = Reader::open_with(folder, &system.stored, key)?;
     let mut position = 0_u64;
     let metadata = skyward_lp::read_with(|offset, size| {
@@ -1051,7 +1055,12 @@ fn check_retrofit_system(folder: &Path, items: &[&Item], key: Option<&BackupKey>
         position = end;
         Ok(bytes)
     }, 0).context("check the backup's Raphael LP metadata")?;
-    skyward_lp::raphael::validate(&metadata, [system.stored.size, vendor.stored.size])
+    let names = skyward_lp::raphael::installed_backing_names(&metadata)?;
+    ensure!(names == crate::retrofit::system_backings()?, "the backup uses a different set of physical LP backings");
+    ensure!(items.iter().filter(|item| item.part == Part::System).count() == names.len(),
+        "the backup does not contain exactly the required LP backings");
+    let sizes = names.iter().map(|name| backing(name).map(|item| item.stored.size)).collect::<Result<Vec<_>>>()?;
+    skyward_lp::raphael::validate_installed(&metadata, &sizes)
 }
 
 /// The shared-storage path must reach the mounted physical userdata.
@@ -1256,7 +1265,18 @@ mod tests {
         for (layout, partition, kind) in [
             (Layout::RaphaelStandard, "recovery", RaphaelImageTarget::Physical),
             (Layout::RaphaelStandard, "persist", RaphaelImageTarget::Physical),
+            (Layout::RaphaelStandard, "logo", RaphaelImageTarget::Physical),
+            (Layout::RaphaelStandard, "cache", RaphaelImageTarget::Physical),
+            (Layout::RaphaelStandard, "metadata", RaphaelImageTarget::Physical),
+            (Layout::RaphaelStandard, "product", RaphaelImageTarget::Physical),
+            (Layout::RaphaelStandard, "system_ext", RaphaelImageTarget::Physical),
+            (Layout::RaphaelRetrofit, "cache", RaphaelImageTarget::Physical),
+            (Layout::RaphaelRetrofit, "metadata", RaphaelImageTarget::Physical),
+            (Layout::RaphaelRetrofit, "logo", RaphaelImageTarget::Physical),
             (Layout::RaphaelRetrofit, "product", RaphaelImageTarget::Logical),
+            (Layout::RaphaelRetrofit, "system_ext", RaphaelImageTarget::Logical),
+            (Layout::RaphaelRetrofit, "vendor", RaphaelImageTarget::Logical),
+            (Layout::RaphaelRetrofit, "odm", RaphaelImageTarget::Logical),
         ] {
             for encrypted in [false, true] {
                 let scratch = tempfile::Builder::new().prefix("skyward-restore-test-").tempdir_in("/tmp")?;

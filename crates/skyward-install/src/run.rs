@@ -932,7 +932,7 @@ fn flash_slotted_image(ctx: &mut Context, image: &Image, file_name: Option<&str>
                 installed_boot_set()?;
             }
             let devices: Vec<_> = slots.iter().map(|&slot| image::device(dir, &partition, slot)).collect();
-            write_unmounted(ctx, &mut file, layout, &devices)?;
+            write_unmounted(ctx, &mut file, layout, &devices, true)?;
         }
         Place::Single => {
             ensure!(slots.is_empty(), "{partition} is in no slot, and was sent to {slots:?}");
@@ -974,10 +974,7 @@ fn flash_raphael_image(ctx: &mut Context, image: &Image, dynamic: bool, named: O
     let layout = &image.layout;
     let mut available = Vec::new();
     for route in image::raphael_image_routes(dynamic) {
-        if let ImageKind::Filesystem(filesystem) = image.kind && !route.accepts_filesystem(filesystem) {
-            continue;
-        }
-        if route == RaphaelImageRoute::StandardFilesystem("system") && !image::raphael_writes_standard_header(layout) {
+        if !image::raphael_manual_route_accepts(route, image) {
             continue;
         }
         match raphael_image_destination(&ctx.options, route, layout.size) {
@@ -1007,7 +1004,7 @@ fn flash_raphael_image(ctx: &mut Context, image: &Image, dynamic: bool, named: O
     match route {
         RaphaelImageRoute::Logical(_) => detach_system(ctx)?,
         RaphaelImageRoute::StandardFilesystem("system" | "vendor") => {
-            ctx.options.prepare_raphael_static.context("no Raphael standard partition release handler")?()?;
+            ctx.options.prepare_raphael_static.context("no Raphael static partition release handler")?()?;
         }
         _ => {}
     }
@@ -1020,7 +1017,7 @@ fn flash_raphael_image(ctx: &mut Context, image: &Image, dynamic: bool, named: O
         }
         RaphaelImageDestination::Physical { path, number, .. } => {
             ensure_no_raphael_holders(number)?;
-            write_unmounted(ctx, &mut file, layout, &[path])?;
+            write_unmounted(ctx, &mut file, layout, &[path], partition != "persist")?;
         }
     }
     Ok(Done::Decided(Outcome::Flashed { partition, slots }))
@@ -1069,7 +1066,7 @@ fn raphael_image_destination(options: &Options, route: RaphaelImageRoute, size: 
                 .then_some(RaphaelImageDestination::Logical { metadata, devices }));
         }
         StandardFilesystem(name) => {
-            options.check_raphael_static.context("no Raphael standard layout check")?()?;
+            options.check_raphael_static.context("no Raphael static layout check")?()?;
             name
         }
         Physical(name) | IndependentFilesystem(name) => name,
@@ -1153,7 +1150,7 @@ fn write_image<R: Read + io::Seek>(ctx: &Context, file: &mut R, layout: &Layout,
 /// mounts read-only, has the mark off while it is written, as
 /// update_engine takes it off the partitions it writes, and on again
 /// after.
-fn write_unmounted<R: Read + io::Seek>(ctx: &Context, file: &mut R, layout: &Layout, devices: &[PathBuf]) -> Result<()> {
+fn write_unmounted<R: Read + io::Seek>(ctx: &Context, file: &mut R, layout: &Layout, devices: &[PathBuf], footer: bool) -> Result<()> {
     let mut released = Vec::new();
     let mut unmarked = Vec::new();
     let readied = (|| -> Result<()> {
@@ -1167,7 +1164,7 @@ fn write_unmounted<R: Read + io::Seek>(ctx: &Context, file: &mut R, layout: &Lay
         }
         Ok(())
     })();
-    let ended = readied.and_then(|()| write_image(ctx, file, layout, devices, true));
+    let ended = readied.and_then(|()| write_image(ctx, file, layout, devices, footer));
     for device in unmarked {
         if let Err(e) = skyward_block::set_read_only(device, true) {
             let _ = kmsg(&format!("install: {} is left writable: {e:#}", device.display()));

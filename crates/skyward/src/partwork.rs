@@ -364,6 +364,10 @@ fn name(part: &Part) -> String {
 /// nothing mounted from it.
 fn reach<T>(part: &Part, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
     match part {
+        Part::RaphaelFormat { name, dynamic: true } if crate::raphael_parts::extra_filesystem(name) =>
+            crate::retrofit::with_logical(name, true, work),
+        Part::RaphaelFormat { name, dynamic: false } if crate::raphael_parts::extra_filesystem(name) =>
+            crate::raphael_parts::with_unmounted_physical(false, name, work),
         Part::RaphaelFormat { .. } => anyhow::bail!("only formatting is available for this partition"),
         Part::Data => {
             crate::wipe::release_data()?;

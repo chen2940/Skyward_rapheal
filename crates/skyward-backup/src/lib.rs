@@ -77,16 +77,16 @@ pub fn raphael_restore_groups(parts: [bool; 5], same_layout: bool, system_availa
 pub fn raphael_image_target(dynamic: bool, name: &str) -> Option<RaphaelImageTarget> {
     use RaphaelImageTarget::{Logical, Physical};
     match (dynamic, name) {
-        (_, "boot" | "recovery" | "dtbo" | "vbmeta" | "cust" | "persist") => Some(Physical),
-        (false, "system" | "vendor" | "odm") => Some(Physical),
-        (true, "system" | "product" | "system_ext") => Some(Logical),
+        (_, "boot" | "recovery" | "dtbo" | "vbmeta" | "cust" | "persist" | "logo" | "cache" | "metadata") => Some(Physical),
+        (false, "system" | "vendor" | "odm" | "product" | "system_ext") => Some(Physical),
+        (true, "system" | "vendor" | "odm" | "product" | "system_ext") => Some(Logical),
         _ => None,
     }
 }
 
 pub fn raphael_image_conflicts(name: &str, boot: bool, system: bool, efs: bool) -> bool {
     (boot && RAPHAEL_BOOT.contains(&name))
-        || (system && (RAPHAEL_SYSTEM.contains(&name) || matches!(name, "product" | "system_ext")))
+        || (system && (RAPHAEL_SYSTEM.contains(&name) || matches!(name, "odm" | "product" | "system_ext")))
         || (efs && RAPHAEL_EFS.contains(&name))
 }
 
@@ -252,13 +252,17 @@ mod tests {
             files: vec![format!("{name}.000")], size: 4096, stored: 4096, compressed: false, sha256: "ab".repeat(32),
         } };
         let mut manifest = Manifest { format: FORMAT, device: "raphael".into(), made: 0, slot: RAPHAEL_STANDARD_SLOT.into(),
-            system: None, android: None, data_key: None, items: ["boot", "system", "vendor", "product", "persist", "modemst1", "super"].map(item).to_vec(), sealed: None };
+            system: None, android: None, data_key: None,
+            items: ["boot", "system", "vendor", "odm", "product", "system_ext", "persist", "logo", "cache", "metadata", "modemst1", "super"].map(item).to_vec(), sealed: None };
         let standard = |manifest: &Manifest, name: &str| {
             manifest.raphael_restore_images(RAPHAEL_STANDARD_SLOT, &[name.into()], false, false, false).map(|chosen| chosen[0].1)
         };
         assert_eq!(standard(&manifest, "system")?, RaphaelImageTarget::Physical);
         assert_eq!(standard(&manifest, "persist")?, RaphaelImageTarget::Physical);
-        for name in ["product", "modemst1", "super", "missing", "../system"] {
+        for name in ["vendor", "odm", "product", "system_ext", "logo", "cache", "metadata"] {
+            assert_eq!(standard(&manifest, name)?, RaphaelImageTarget::Physical, "{name}");
+        }
+        for name in ["modemst1", "super", "missing", "../system"] {
             assert!(standard(&manifest, name).is_err(), "{name}");
         }
         assert!(manifest.raphael_restore_images(RAPHAEL_STANDARD_SLOT, &["boot".into()], true, false, false).is_err());
@@ -288,7 +292,12 @@ mod tests {
         assert!(manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &names, false, true, false).is_err());
         let chosen = manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &names, false, false, false)?;
         assert_eq!(chosen.iter().map(|(_, target)| *target).collect::<Vec<_>>(), vec![RaphaelImageTarget::Logical; 2]);
-        assert!(manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &["vendor".into()], false, false, false).is_err());
+        for name in ["vendor", "odm", "system_ext", "logo", "cache", "metadata"] {
+            let choice = [name.into()];
+            let restored = manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &choice, false, false, false)?;
+            let target = if matches!(name, "vendor" | "odm" | "system_ext") { RaphaelImageTarget::Logical } else { RaphaelImageTarget::Physical };
+            assert_eq!(restored[0].1, target, "{name}");
+        }
         assert!(manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &["system".into(), "system".into()], false, false, false).is_err());
         manifest.items.push(item("system"));
         assert!(manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &names, false, false, false).is_err());

@@ -1,5 +1,9 @@
 fn static_wipe(name: &str) -> bool {
-    matches!(name, "system" | "cust")
+    matches!(name, "system" | "cust") || extra_filesystem(name)
+}
+
+pub(crate) fn extra_filesystem(name: &str) -> bool {
+    matches!(name, "product" | "system_ext")
 }
 
 pub(crate) fn formats(dynamic: bool) -> &'static [&'static str] {
@@ -7,7 +11,7 @@ pub(crate) fn formats(dynamic: bool) -> &'static [&'static str] {
 }
 
 pub(crate) fn logical_wipe(name: &str) -> bool {
-    matches!(name, "system" | "product" | "system_ext")
+    name == "system" || extra_filesystem(name)
 }
 
 #[cfg(target_os = "android")]
@@ -32,13 +36,22 @@ mod android {
     fn aux(dynamic: bool) -> Result<Vec<(&'static str, &'static str)>> {
         let mut parts = Vec::new();
         if crate::standalone::present("persist")? { parts.push(("persist", "/persist")); }
-        if !dynamic && crate::standalone::present("odm")? { parts.push(("odm", "/odm")); }
+        if crate::standalone::present("modem")? { parts.push(("firmware", "/firmware")); }
+        if !dynamic {
+            for (name, point) in [("odm", "/odm"), ("product", "/product"), ("system_ext", "/system_ext")] {
+                if crate::standalone::present(name)? { parts.push((name, point)); }
+            }
+        }
         if dynamic && crate::retrofit::independent_cust()? { parts.push(("cust", "/cust")); }
         Ok(parts)
     }
 
     pub(crate) fn aux_name(name: &str) -> bool {
-        matches!(name, "persist" | "odm" | "cust")
+        matches!(name, "persist" | "odm" | "cust" | "firmware") || extra_filesystem(name)
+    }
+
+    fn mount_device(name: &str) -> Result<PathBuf> {
+        device(if name == "firmware" { "modem" } else { name })
     }
 
     fn safe_view(shown: &mount::Visible, number: (u32, u32)) -> bool {
@@ -48,7 +61,7 @@ mod android {
     pub(crate) fn mount_rows(dynamic: bool) -> Result<Vec<MountRow>> {
         let holders = mount::holders()?;
         aux(dynamic)?.into_iter().map(|(name, point)| {
-            let number = devnum(device(name)?)?;
+            let number = devnum(mount_device(name)?)?;
             let points = mount::points_of(number)?;
             let managed = points.len() == 1 && points[0] == Path::new(point)
                 && mount::visible(Path::new(point))?.is_some_and(|shown| safe_view(&shown, number));
@@ -63,7 +76,7 @@ mod android {
 
     pub(crate) fn change_mount(dynamic: bool, name: &str, mounting: bool) -> Result<bool> {
         let Some((_, point)) = aux(dynamic)?.into_iter().find(|(known, _)| *known == name) else { return Ok(false) };
-        let path = device(name)?;
+        let path = mount_device(name)?;
         let number = devnum(&path)?;
         let at = Path::new(point);
         let points = mount::points_of(number)?;
@@ -72,7 +85,11 @@ mod android {
             ensure!(points.is_empty() && visible.is_none(), "{name} or {point} is in use");
             fs::create_dir_all(at)?;
             ensure!(fs::canonicalize(at)? == at, "{point} is not a direct directory");
-            let (filesystem, options) = crate::standalone::physical_mount(true, name, File::open(&path)?, size_bytes(&path)?)?;
+            let (filesystem, options): (_, &[&str]) = if name == "firmware" {
+                ("vfat", &["ro", "nodev", "nosuid"])
+            } else {
+                crate::standalone::physical_mount(true, name, File::open(&path)?, size_bytes(&path)?)?
+            };
             let mut options: Vec<_> = options.iter().map(|option| (*option).into()).collect();
             options.push("noexec".into());
             mount::mount(&path, at, filesystem, &options)?;
@@ -85,10 +102,10 @@ mod android {
 
     pub(crate) fn filesystem_rows(dynamic: bool) -> Result<Vec<FsRow>> {
         aux(dynamic)?.into_iter().map(|(name, point)| {
-            let path = device(name)?;
-            let wipe = dynamic && name == "cust";
+            let path = mount_device(name)?;
+            let wipe = if dynamic { name == "cust" } else { extra_filesystem(name) && format_allowed(false, name)? };
             Ok(FsRow { name: name.into(), mount_point: point.into(), filesystem: probe::filesystem(&path)?,
-                size: size_bytes(&path)?, others: if wipe { vec!["ext4".into()] } else { Vec::new() }, inspect_only: !wipe })
+                size: size_bytes(&path)?, others: if wipe { formats(dynamic).iter().map(|&fs| fs.into()).collect() } else { Vec::new() }, inspect_only: !wipe })
         }).collect()
     }
 
@@ -105,23 +122,27 @@ mod android {
         if dynamic && logical_wipe(name) {
             return crate::retrofit::with_logical(name, true, |path| erase::make(path, filesystem, &[], false));
         }
+        with_unmounted_physical(dynamic, name, |path| erase::make(path, filesystem, &[], false))
+    }
+
+    pub(crate) fn with_unmounted_physical<T>(dynamic: bool, name: &str, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
         if !dynamic { crate::standalone::check_raphael_static_install()?; }
         let path = device(name)?;
         ensure!(mount::points_of(devnum(&path)?)?.is_empty(), "unmount {name} before formatting it");
         drop(OpenOptions::new().read(true).custom_flags(libc::O_EXCL).open(&path)
             .with_context(|| format!("{name} is still in use"))?);
-        erase::make(&path, filesystem, &[], false)
+        work(&path)
     }
 
     pub(crate) fn backup_choices(dynamic: bool, waiting: bool) -> Result<Vec<(String, u64, bool)>> {
-        let mut names = vec!["boot", "recovery", "dtbo", "vbmeta", "persist"];
+        let mut names = vec!["boot", "recovery", "dtbo", "vbmeta", "persist", "logo", "cache", "metadata"];
         if !waiting {
             if dynamic {
                 if crate::retrofit::independent_cust()? { names.push("cust"); }
             } else {
                 names.push("cust");
                 if crate::raphael_keys::old_userdata_targets()?.is_none() {
-                    names.extend(["system", "vendor", "odm"]);
+                    names.extend(["system", "vendor", "odm", "product", "system_ext"]);
                 }
             }
         }
@@ -194,7 +215,9 @@ fn wipe_rules_keep_shared_and_sensitive_devices_out() {
         assert!(!static_wipe(name) && !logical_wipe(name));
     }
     assert!(static_wipe("cust") && !logical_wipe("cust"));
-    assert!(logical_wipe("product") && !static_wipe("product"));
+    for name in ["product", "system_ext"] {
+        assert!(logical_wipe(name) && static_wipe(name));
+    }
     assert_eq!(formats(false), ["ext4", "f2fs"]);
     assert_eq!(formats(true), ["ext4"]);
 }

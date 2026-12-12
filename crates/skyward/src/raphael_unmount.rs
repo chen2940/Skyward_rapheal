@@ -23,6 +23,8 @@ fn check_auxiliary_mount(
     let known: &[&str] = match name {
         "persist" => &["/persist", "/mnt/vendor/persist"],
         "odm" => &["/odm"],
+        "product" => &["/product"],
+        "system_ext" => &["/system_ext"],
         "cust" => &["/cust"],
         _ => &[],
     };

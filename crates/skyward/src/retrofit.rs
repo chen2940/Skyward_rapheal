@@ -53,12 +53,8 @@ mod android {
         Ok(backings)
     }
 
-    pub(crate) fn require_two_backings(operation: &str) -> Result<()> {
-        let system = crate::standalone::device("system")?;
-        let metadata = skyward_lp::read(&system, 0)?;
-        ensure!(raphael::installed_backing_names(&metadata)?.len() == 2,
-            "{operation} is not supported when physical cust is a Raphael LP backing device");
-        Ok(())
+    pub(crate) fn system_backings() -> Result<&'static [&'static str]> {
+        raphael::installed_backing_names(&layout()?.metadata)
     }
 
     fn layout() -> Result<Layout> {
@@ -106,10 +102,12 @@ mod android {
     pub(crate) fn logical_images() -> Result<Vec<(&'static str, u64)>> {
         let layout = layout()?;
         Ok(POINTS.iter().filter_map(|&(name, _)| layout.metadata.partition(name)
-            .filter(|part| !part.extents.is_empty()).map(|part| (name, part.bytes()))).collect())
+            .filter(|part| part.bytes() > 0 && part.extents.iter().all(|extent| matches!(extent, Extent::Linear { .. })))
+            .map(|part| (name, part.bytes()))).collect())
     }
 
     pub(crate) fn with_logical<T>(name: &str, write: bool, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+        ensure!(!write || crate::raphael_parts::logical_wipe(name), "{name} cannot be formatted or repaired");
         with_logical_kept(name, write, &Default::default(), work)
     }
 
@@ -134,7 +132,6 @@ mod android {
         let layout = layout()?;
         let part = layout.metadata.partition(name).filter(|part| !part.extents.is_empty()).context("logical partition is absent")?;
         if write {
-            ensure!(crate::raphael_parts::logical_wipe(name), "{name} is reserved for Recovery");
             ensure!(layout.metadata.damaged.is_empty(), "repair the LP metadata before writing a logical partition");
             ensure!(dm::status(&mapping(name))?.is_none() && !mount::is_mount_point(Path::new(at))?, "unmount {name} first");
             ensure!(part.extents.iter().all(|extent| matches!(extent, Extent::Linear { .. })), "{name} has non-writable extents");
@@ -175,7 +172,7 @@ mod android {
     ];
 
     pub fn physical_entries(name: &str) -> Result<Vec<skyward_block::fstab::Entry>> {
-        physical_fstab_entries(name, true)
+        if name == "cache" { standard_cache_entries() } else { physical_fstab_entries(name, true) }
     }
 
     pub fn physical_entries_without_fallback(name: &str) -> Result<Vec<skyward_block::fstab::Entry>> {
@@ -183,7 +180,7 @@ mod android {
     }
 
     pub fn standard_cache_entries() -> Result<Vec<skyward_block::fstab::Entry>> {
-        let mut entries = physical_entries("cache")?;
+        let mut entries = physical_fstab_entries("cache", false)?;
         if entries.is_empty() && crate::standalone::present("cache")? {
             let path = crate::raphael_parts::device("cache")?;
             entries.push(skyward_block::fstab::Entry {
@@ -206,6 +203,9 @@ mod android {
         use skyward_block::fstab;
         let (_, point, partition) = PHYSICAL.iter().find(|(known, _, _)| *known == name)
             .context("unknown Raphael physical filesystem")?;
+        if name != "data" && !crate::standalone::present(partition)? {
+            return Ok(Vec::new());
+        }
         let mut entries = fstab::read(point)?;
         if entries.is_empty() && name == "metadata" && recovery_fallback {
             // The reference recovery lists a physical ext4 metadata partition
@@ -243,13 +243,20 @@ mod android {
                 base: name.into(), point: point.into(), mounted: shown.is_some(), holders: using.into_iter().collect(),
             });
         }
+        rows.extend(physical_rows()?);
+        Ok(rows)
+    }
+
+    pub(crate) fn physical_rows() -> Result<Vec<skyward_ui::app::MountRow>> {
+        let holders = mount::holders()?;
+        let mut rows = Vec::new();
         for (name, point, _) in PHYSICAL {
             if physical_entries(name)?.is_empty() {
                 continue;
             }
             let shown = mount::visible(Path::new(point))?;
             let mut using = shown.as_ref().and_then(|visible| holders.get(&visible.device)).cloned().unwrap_or_default();
-            if shown.is_some() && name != "cache" {
+            if shown.is_some() && !(name == "cache" || name == "metadata" && metadata_can_unmount()?) {
                 using.insert("recovery".into());
             }
             rows.push(skyward_ui::app::MountRow {
@@ -257,6 +264,10 @@ mod android {
             });
         }
         Ok(rows)
+    }
+
+    fn metadata_can_unmount() -> Result<bool> {
+        Ok(mount::visible(Path::new("/data"))?.is_none())
     }
 
     pub fn filesystem_rows() -> Result<Vec<skyward_ui::app::FsRow>> {
@@ -279,11 +290,14 @@ mod android {
     }
 
     pub fn backup_devices(boot: bool, system: bool, efs: bool) -> Result<Vec<(skyward_backup::Part, &'static str, PathBuf)>> {
-        let layout = layout()?;
-        ensure!(!system || layout.devices.len() == 2,
-            "raw system backup is not supported when physical cust is a Raphael LP backing device");
-        // Copy the two backing partitions in full, including the LP metadata.
-        crate::standalone::physical_backup_devices(boot, system, efs)
+        let names = system_backings()?;
+        let mut devices = crate::standalone::physical_backup_devices(boot, system, efs)?;
+        if system && names.contains(&"cust") {
+            let path = crate::raphael_parts::device("cust")?;
+            ensure!(mount::points_of(devnum(&path)?)?.is_empty(), "unmount physical cust before backing up LP storage");
+            devices.push((skyward_backup::Part::System, "cust", path));
+        }
+        Ok(devices)
     }
 
     pub fn release_for_install() -> Result<()> {
@@ -522,7 +536,7 @@ mod android {
             if mounting {
                 return Ok(());
             }
-            ensure!(name == "cache", "{} is reserved for recovery", point.display());
+            ensure!(name == "cache" || name == "metadata" && metadata_can_unmount()?, "{} is reserved for recovery", point.display());
             return mount::umount(point);
         }
         ensure!(mounting, "partition is not mounted");
@@ -688,9 +702,11 @@ mod android {
 #[cfg(target_os = "android")]
 pub use android::{backup_devices, change, filesystem_rows, physical_entries, physical_entries_without_fallback, prepare_cust_pool, prepare_fstab_partitions, prepare_info_partitions, prepare_legacy_ota, prepare_script_system, release_for_install, rows, standard_cache_entries};
 #[cfg(target_os = "android")]
-pub(crate) use android::{installed_backings, is_pending_cust_pool, require_two_backings};
+pub(crate) use android::{installed_backings, is_pending_cust_pool, system_backings};
 #[cfg(target_os = "android")]
 pub(crate) use android::{independent_cust, logical_images, with_logical, with_restore_logicals};
+#[cfg(target_os = "android")]
+pub(crate) use android::physical_rows;
 
 #[cfg(test)]
 mod tests {

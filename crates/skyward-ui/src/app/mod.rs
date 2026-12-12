@@ -124,6 +124,7 @@ pub enum Screen {
     /// keyboard.
     Search,
     Backup,
+    BackupImages,
     /// The backups found, to restore one.
     Restore,
     /// One backup, and what to restore from it.

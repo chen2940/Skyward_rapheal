@@ -934,9 +934,8 @@ fn part_stop(stop: partwork::Stop) -> PartStop {
 /// filesystems the table lists for it that the recovery makes. The data
 /// partition reads only through its decryption, so what it holds is known
 /// only once it is open; until then, any of the table's filesystems may be
-/// it, and where the table lists one, it is that. /metadata keeps the key
-/// the data partition opens with, which making it afresh would lose, so it
-/// is offered no other.
+/// it, and where the table lists one, it is that. Raphael may rebuild
+/// metadata as ext4 only after Data and metadata have been unmounted.
 fn read_filesystems(cfg: &DeviceConfig) -> Result<Vec<FsRow>> {
     let mut rows = Vec::new();
     let standard = cfg.raphael_dual_layout && !cfg.raphael_retrofit;
@@ -961,6 +960,7 @@ fn read_filesystems(cfg: &DeviceConfig) -> Result<Vec<FsRow>> {
             _ => probe::filesystem(Path::new(&device))?,
         };
         let others = match (name, &filesystem) {
+            ("metadata", _) if cfg.raphael_image() => listed.into_iter().filter(|fs| fs == "ext4").collect(),
             ("metadata", _) => Vec::new(),
             ("cache", _) if cfg.raphael_image() => listed,
             (_, Some(held)) => listed.into_iter().filter(|fs| fs != held).collect(),
@@ -1171,7 +1171,7 @@ fn read_mounts(cfg: &DeviceConfig, _services: &[Service], lang: Lang) -> Result<
         let raphael = cfg.device.codename == "raphael";
         let partitions = if crate::standalone::rom_ready(cfg)? { crate::standalone::partitions(raphael)? } else { Vec::new() };
         let holders = skyward_block::mount::holders()?;
-        let mut rows = partitions.iter().map(|part| {
+        let mut rows = partitions.iter().filter(|part| !cfg.raphael_image() || part.name != "cache").map(|part| {
             let device = crate::standalone::device(part.name)?;
             let number = skyward_block::devnum(&device)?;
             let mut using = holders.get(&number).cloned().unwrap_or_default();
@@ -1214,16 +1214,10 @@ fn read_mounts(cfg: &DeviceConfig, _services: &[Service], lang: Lang) -> Result<
                 holders: using.into_iter().collect(),
             })
         }).collect::<Result<Vec<_>>>()?;
-        if cfg.raphael_dual_layout && !crate::retrofit::physical_entries("data")?.is_empty() {
-            let point = skyward_crypto::data::MOUNT;
-            let visible = skyward_block::mount::visible(Path::new(point))?;
-            let mut using = visible.as_ref().and_then(|shown| holders.get(&shown.device)).cloned().unwrap_or_default();
-            if visible.is_some() {
-                using.insert("recovery".into());
-            }
-            rows.push(MountRow { base: "data".into(), point: point.into(), mounted: visible.is_some(), holders: using.into_iter().collect() });
+        if cfg.raphael_image() {
+            rows.extend(crate::retrofit::physical_rows()?);
+            rows.extend(crate::raphael_parts::mount_rows(false)?);
         }
-        if cfg.raphael_image() { rows.extend(crate::raphael_parts::mount_rows(false)?); }
         return Ok(rows);
     }
     #[cfg(not(feature = "ab"))]
@@ -1268,7 +1262,7 @@ fn change_mount(cfg: &DeviceConfig, name: &str, mounting: bool) -> Result<()> {
         && crate::raphael_parts::change_mount(cfg.raphael_retrofit, name, mounting)? {
         return Ok(());
     }
-    if cfg.raphael_retrofit {
+    if cfg.raphael_retrofit || cfg.raphael_image() && matches!(name, "cache" | "metadata") {
         return crate::retrofit::change(name, mounting);
     }
     if crate::standalone::enabled(cfg) {
@@ -1744,7 +1738,7 @@ impl<'a> Pages<'a> {
             backup::Layout::RaphaelRetrofit => {
                 app.enable_raphael_backup(true);
                 app.set_system_backup_available(!cfg.raphael_waiting_for_rom
-                    && crate::retrofit::require_two_backings("raw system backup and restore").is_ok());
+                    && crate::retrofit::system_backings().is_ok());
             }
             backup::Layout::RaphaelStandard => {
                 app.enable_raphael_backup(false);
@@ -2596,7 +2590,7 @@ impl Pages<'_> {
                             self.raphael_waiting_for_rom = false;
                             self.app.state.wlan_needs_rom = false;
                             self.app.set_system_backup_available(!self.cfg.raphael_retrofit
-                                || crate::retrofit::require_two_backings("raw system backup and restore").is_ok());
+                                || crate::retrofit::system_backings().is_ok());
                             if self.app.state.only_a_internal_backup {
                                 match crate::raphael_parts::backup_choices(self.cfg.raphael_retrofit, false) {
                                     Ok(choices) => self.app.state.backup_images = choices,
@@ -4933,26 +4927,38 @@ impl Pages<'_> {
             return Ok(());
         }
         let extra = self.cfg.raphael_image() && !matches!(name, DATA_PARTITION | "metadata" | "cache");
+        if self.cfg.raphael_image() && name == "metadata" {
+            ensure!(mount::visible(Path::new("/data"))?.is_none() && !mount::is_mount_point(Path::new("/metadata"))?,
+                "unmount Data and metadata before repairing or formatting metadata");
+            crate::raphael_unmount::prepare_data()?;
+        }
         if extra {
-            let FsAction::Remake(filesystem) = action else { anyhow::bail!("{name} cannot be repaired here") };
-            ensure!(crate::raphael_parts::formats(self.cfg.raphael_retrofit).contains(&filesystem.as_str())
-                && crate::raphael_parts::format_allowed(self.cfg.raphael_retrofit, name)?,
-                "{name} cannot be formatted here");
-            self.app.part_work_started(PartKind::Remake(filesystem.clone()), false);
-            self.part_worker = Some(partwork::Worker::start(partwork::Task::Remake(
-                partwork::Part::RaphaelFormat { name: name.into(), dynamic: self.cfg.raphael_retrofit }, filesystem))?);
+            let part = partwork::Part::RaphaelFormat { name: name.into(), dynamic: self.cfg.raphael_retrofit };
+            let (kind, task) = match action {
+                FsAction::Repair if crate::raphael_parts::extra_filesystem(name) =>
+                    (PartKind::Repair, partwork::Task::Repair(part)),
+                FsAction::Repair => anyhow::bail!("{name} cannot be repaired here"),
+                FsAction::Remake(filesystem) => {
+                    ensure!(crate::raphael_parts::formats(self.cfg.raphael_retrofit).contains(&filesystem.as_str())
+                        && crate::raphael_parts::format_allowed(self.cfg.raphael_retrofit, name)?, "{name} cannot be formatted here");
+                    (PartKind::Remake(filesystem.clone()), partwork::Task::Remake(part, filesystem))
+                }
+            };
+            self.app.part_work_started(kind, false);
+            self.part_worker = Some(partwork::Worker::start(task)?);
             return Ok(());
         }
         let mut part = fs_part(self.cfg, name)?;
         if self.cfg.raphael_image() && let FsAction::Remake(filesystem) = &action {
-            ensure!(matches!(name, "data" | "cache") && REFORMATS.contains(&filesystem.as_str()),
+            ensure!((matches!(name, "data" | "cache") || name == "metadata" && filesystem == "ext4")
+                && REFORMATS.contains(&filesystem.as_str()),
                 "{filesystem} is not a supported format for {name}");
             let entries = if self.cfg.raphael_dual_layout && !self.cfg.raphael_retrofit && name == "cache" {
                 crate::retrofit::standard_cache_entries()?
             } else { crate::retrofit::physical_entries(name)? };
             let entry = entries.into_iter().find(|entry| &entry.filesystem == filesystem)
                 .with_context(|| format!("{filesystem} is not a supported format for {name}"))?;
-            if name == "cache" {
+            if matches!(name, "cache" | "metadata") {
                 part = partwork::Part::Entry(entry);
             }
         }

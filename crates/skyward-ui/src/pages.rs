@@ -85,6 +85,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::ScreenOff => screen_off(cx),
         Screen::Search => search(cx),
         Screen::Backup => backup(cx),
+        Screen::BackupImages => backup_images(cx),
         Screen::Restore => restore(cx),
         Screen::RestoreBackup => restore_backup(cx),
         Screen::BackupJob => backup_job(cx),
@@ -1037,9 +1038,9 @@ fn mount_description(state: &State, slot: Option<&str>) -> String {
     }
     if state.raphael_layout == Some(false) {
         return lang.among(
-            "标准分区模式：这里显示物理分区。可在此打开 Data 解密页面。",
-            "標準分割區模式：這裡顯示實體分割區。可在此開啟 Data 解密頁面。",
-            "Standard layout: these are physical partitions. Open Data here to decrypt it.",
+            "静态分区模式：这里显示物理分区。可在此打开 Data 解密页面。",
+            "靜態分割區模式：這裡顯示實體分割區。可在此開啟 Data 解密頁面。",
+            "Static layout: these are physical partitions. Open Data here to decrypt it.",
         ).into();
     }
     slot.map_or_else(|| lang.pick(texts::mount::SHOWS).into(), |slot| texts::mount::shows_slot(lang, slot))
@@ -1108,7 +1109,7 @@ fn about_cards(cx: &Ctx, c: &mut Canvas) -> (Vec<Hit>, f32, f32) {
     if let Some(retrofit) = cx.state.raphael_layout {
         facts.push(Fact {
             title: l.among("分区类型", "分割區類型", "Partition layout"),
-            value: if retrofit { l.among("动态", "動態", "Dynamic") } else { l.among("标准", "標準", "Standard") }.into(),
+            value: if retrofit { l.among("动态", "動態", "Dynamic") } else { l.among("静态", "靜態", "Static") }.into(),
             link: true,
         });
     }
@@ -1738,7 +1739,7 @@ fn partition_layout(cx: &Ctx) -> Frame {
     let title = lang.among("分区类型", "分割區類型", "Partition layout");
     let mut bottom = widgets::section_first(&mut canvas, theme, fonts, top, lang.among("操作后的分区类型", "操作後的分割區類型", "Layout after the operation"));
     let rows = [false, true].map(|target| {
-        let name = if target { lang.among("动态分区", "動態分割區", "Dynamic partitions") } else { lang.among("标准分区", "標準分割區", "Standard partitions") };
+        let name = if target { lang.among("动态分区", "動態分割區", "Dynamic partitions") } else { lang.among("静态分区", "靜態分割區", "Static partitions") };
         let row = Row::new(name).trail(Trail::Check(state.layout_target.or(state.raphael_layout) == Some(target)));
         if state.raphael_layout == Some(target) { row.subtitle(lang.among("当前类型", "目前類型", "Current layout")) } else { row }
     });
@@ -1902,9 +1903,9 @@ fn install_title(l: Lang, source: Source) -> &'static str {
 fn install_description(state: &State) -> &'static str {
     if state.raphael_layout == Some(false) {
         return state.lang.among(
-            "当前为标准分区。请安装适合本机分区容量的标准全量 ROM；支持 boot、recovery、dtbo 和 vbmeta 镜像。动态 ROM 需先手动切换分区类型，安装不会自动切换。",
-            "目前為標準分割區。請安裝符合本機分割區容量的標準完整 ROM；支援 boot、recovery、dtbo 和 vbmeta 映像檔。動態 ROM 須先手動切換分割區類型，安裝不會自動切換。",
-            "Standard partitions are active. Install a full standard ROM that fits this device. Boot, recovery, dtbo and vbmeta images are supported. Switch the partition layout manually before installing a dynamic ROM.",
+            "当前为静态分区。请选择适合本机分区容量的静态全量 ROM 或镜像。安装动态 ROM 前须手动切换分区类型。",
+            "目前為靜態分割區。請選擇符合本機分割區容量的靜態完整 ROM 或映像檔。安裝動態 ROM 前須手動切換分割區類型。",
+            "Static partitions are active. Choose a full ROM or image for the static layout that fits your partitions. Switch layouts manually before installing a dynamic ROM.",
         );
     }
     state.lang.pick(match (state.raphael_retrofit, state.dual_boot) {
@@ -2626,7 +2627,8 @@ pub fn backup(cx: &Ctx) -> Frame {
     let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::backup::CONTENTS));
     let system = if !s.system_backup_available {
         l.among("安装 ROM 后可备份系统分区", "安裝 ROM 後可備份系統分割區", "Available after installing a ROM")
-    } else if s.stock_backup { "system, vendor" } else { fmt::snapshot_backup_note(l, &i.snapshot).unwrap_or(l.pick(texts::backup::SYSTEM_HOLDS)) };
+    } else if s.raphael_retrofit { l.among("super 后端：system、vendor、参与的 cust", "super 後端：system、vendor、參與的 cust", "Super backing devices: system, vendor, and cust if used") }
+    else if s.stock_backup { "system, vendor" } else { fmt::snapshot_backup_note(l, &i.snapshot).unwrap_or(l.pick(texts::backup::SYSTEM_HOLDS)) };
     let (data, media) = match s.data == Data::Open {
         true => (texts::backup::DATA_HOLDS, texts::backup::MEDIA_HOLDS),
         false => (texts::backup::DATA_HOLDS_LOCKED, texts::backup::MEDIA_HOLDS_LOCKED),
@@ -2645,17 +2647,11 @@ pub fn backup(cx: &Ctx) -> Frame {
         .map(|(&rect, &part)| Hit { rect, action: Action::BackupPart(part) }));
     let mut bottom = parts.bottom;
     if !s.backup_images.is_empty() {
-        let y = widgets::section(&mut c, t, f, bottom, l.among("自定义分区镜像", "自訂分割區映像", "Custom partition images"));
-        let labels: Vec<_> = s.backup_images.iter().map(|(_, size, logical)| format!("{} · {}",
-            if *logical { l.among("逻辑分区", "邏輯分割區", "Logical") } else { l.among("物理分区", "實體分割區", "Physical") }, fmt::bytes(*size))).collect();
-        let rows: Vec<_> = s.backup_images.iter().zip(&labels).map(|((name, _, _), label)|
-            Row::new(name).subtitle(label).trail(Trail::Check(s.backup_images_selected.contains(name)))).collect();
-        let choices = widgets::list(&mut c, t, f, y, &rows);
-        out.extend(choices.rows.iter().enumerate().map(|(index, &rect)| Hit { rect, action: Action::BackupImage(index) }));
-        bottom = widgets::footnote(&mut c, t, f, choices.bottom, l.among(
-            "只备份镜像时，请取消上方预设分组。部分敏感分区仅支持导出。",
-            "只備份映像時，請取消上方預設群組。部分敏感分割區僅支援匯出。",
-            "Deselect the groups above to back up only these images. Some sensitive partitions are export-only."));
+        let count = s.backup_images.iter().filter(|(name, _, _)| s.backup_images_selected.contains(name)).count();
+        let summary = format!("{} {}", l.among("已选", "已選", "Selected:"), count);
+        let images = widgets::list(&mut c, t, f, bottom + t.m.dp(12.0), &[Row::new(backup_images_title(l)).subtitle(&summary).trail(Trail::Arrow)]);
+        out.push(Hit { rect: images.rows[0], action: Action::Open(Screen::BackupImages) });
+        bottom = images.bottom;
     }
     let y = widgets::section(&mut c, t, f, bottom, l.pick(texts::backup::SAVE_TO));
     let storage = match (s.data.storage_open(), i.storage.free.map(fmt::gb)) {
@@ -2707,6 +2703,23 @@ pub fn backup(cx: &Ctx) -> Frame {
     let track = widgets::confirm(&mut c, t, f, y + t.m.dp(24.0), label, danger, s.confirm);
     out.push(Hit { rect: track, action: Action::Confirm(Confirm::Backup) });
     Frame::new(t, fit(c, t, track.y + track.h), out, l.pick(texts::page::BACKUP), top)
+}
+
+fn backup_images_title(l: crate::lang::Lang) -> &'static str {
+    l.among("自定义分区镜像", "自訂分割區映像", "Custom partition images")
+}
+
+fn backup_images(cx: &Ctx) -> Frame {
+    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let top = t.m.content_top;
+    let mut c = long_page(cx);
+    let labels: Vec<_> = s.backup_images.iter().map(|(_, size, logical)| format!("{} · {}",
+        if *logical { l.among("逻辑分区", "邏輯分割區", "Logical") } else { l.among("物理分区", "實體分割區", "Physical") }, fmt::bytes(*size))).collect();
+    let rows: Vec<_> = s.backup_images.iter().zip(&labels).map(|((name, _, _), label)|
+        Row::new(name).subtitle(label).trail(Trail::Check(s.backup_images_selected.contains(name)))).collect();
+    let list = widgets::list(&mut c, t, f, top, &rows);
+    let hits = list.rows.iter().enumerate().map(|(index, &rect)| Hit { rect, action: Action::BackupImage(index) }).collect();
+    Frame::new(t, fit(c, t, list.bottom), hits, backup_images_title(l), top)
 }
 
 fn backup_password(cx: &Ctx, saving: bool) -> Frame {
@@ -2789,7 +2802,7 @@ pub fn restore_backup(cx: &Ctx) -> Frame {
             if let Some(dynamic) = held.raphael_layout {
                 facts.push((l.among("分区类型", "分割區類型", "Partition layout"), if dynamic {
                     l.among("动态", "動態", "Dynamic")
-                } else { l.among("标准", "標準", "Standard") }.into()));
+                } else { l.among("静态", "靜態", "Static") }.into()));
             }
             if held.encrypted {
                 facts.push((l.among("加密", "加密", "Encryption"), l.among("需要备份密码", "需要備份密碼", "Backup password required").into()));
@@ -4967,6 +4980,7 @@ mod tests {
     fn the_mount_note_does_not_tell_standard_raphael_it_has_super() {
         let mut state = State { lang: Lang::En, raphael_layout: Some(false), ..State::default() };
         let standard = mount_description(&state, None);
+        assert!(standard.contains("Static layout"));
         assert!(standard.contains("physical partitions"));
         assert!(!standard.contains("super"));
         state.raphael_layout = Some(true);
@@ -4978,7 +4992,8 @@ mod tests {
     fn the_install_note_matches_raphael_layout_without_advertising_another_slot() {
         let mut state = State { lang: Lang::En, raphael_layout: Some(false), ..State::default() };
         let standard = install_description(&state);
-        assert!(standard.contains("full standard ROM"));
+        assert!(standard.contains("Static partitions"));
+        assert!(standard.contains("full ROM or image"));
         assert!(standard.contains("manually"));
         assert!(!standard.contains("slot"));
         state.raphael_layout = Some(true);

@@ -595,7 +595,7 @@ impl RaphaelImageRoute {
 
     pub(crate) fn accepts_filesystem(self, fs: Filesystem) -> bool {
         match self {
-            Self::StandardFilesystem("system" | "vendor" | "cust") => true,
+            Self::StandardFilesystem("system" | "vendor" | "cust" | "odm" | "product" | "system_ext") => true,
             Self::StandardFilesystem("cache") => fs != Filesystem::Erofs,
             Self::Logical(_) => matches!(fs, Filesystem::Ext4 | Filesystem::Erofs),
             Self::IndependentFilesystem(_) => fs == Filesystem::Ext4,
@@ -607,12 +607,12 @@ impl RaphaelImageRoute {
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn raphael_image_routes(dynamic: bool) -> Vec<RaphaelImageRoute> {
     use RaphaelImageRoute::*;
-    let mut routes: Vec<_> = ["boot", "recovery", "dtbo", "vbmeta", "logo"].into_iter().map(Physical).collect();
+    let mut routes: Vec<_> = ["boot", "recovery", "dtbo", "vbmeta", "logo", "persist"].into_iter().map(Physical).collect();
     if dynamic {
         routes.extend(["system", "vendor", "product", "odm", "system_ext"].into_iter().map(Logical));
         routes.extend(["cust", "cache"].into_iter().map(IndependentFilesystem));
     } else {
-        routes.extend(["system", "vendor", "cust", "cache"].into_iter().map(StandardFilesystem));
+        routes.extend(["system", "vendor", "cust", "cache", "odm", "product", "system_ext"].into_iter().map(StandardFilesystem));
     }
     routes
 }
@@ -638,6 +638,14 @@ pub(crate) fn raphael_image_route(dynamic: bool, kind: ImageKind, named: Option<
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn raphael_writes_standard_header(layout: &Layout) -> bool {
     layout.covers_prefix(4096)
+}
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn raphael_manual_route_accepts(route: RaphaelImageRoute, image: &Image) -> bool {
+    // A whole LP container is not a static system image. The write must
+    // also cover the leading bytes used by our static layout marker.
+    route != RaphaelImageRoute::StandardFilesystem("system")
+        || (image.kind != ImageKind::Super && raphael_writes_standard_header(&image.layout))
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -885,10 +893,13 @@ mod tests {
             for name in ["system", "vendor"] {
                 assert_eq!(targets.iter().filter(|part| part.name == name).map(|part| part.place).collect::<Vec<_>>(), [expected]);
             }
-            for name in ["boot", "recovery", "logo"] {
+            for name in ["boot", "recovery", "logo", "persist", "cust", "cache"] {
                 assert!(targets.iter().any(|part| part.name == name && part.place == Place::Single));
             }
-            assert!(!targets.iter().any(|part| matches!(&*part.name, "super" | "userdata" | "modem" | "persist")));
+            for name in ["odm", "product", "system_ext"] {
+                assert_eq!(targets.iter().filter(|part| part.name == name).map(|part| part.place).collect::<Vec<_>>(), [expected]);
+            }
+            assert!(!targets.iter().any(|part| matches!(&*part.name, "super" | "userdata" | "modem")));
         }
     }
 
@@ -1197,7 +1208,8 @@ mod tests {
                     assert_eq!(raphael_image_route(dynamic, f2fs, Some(name)), (!dynamic).then_some(StandardFilesystem(name)));
                 }
                 for name in ["odm", "product", "system_ext"] {
-                    assert_eq!(raphael_image_route(dynamic, filesystem, Some(name)), dynamic.then_some(Logical(name)));
+                    let route = if dynamic { Logical(name) } else { StandardFilesystem(name) };
+                    assert_eq!(raphael_image_route(dynamic, filesystem, Some(name)), Some(route));
                 }
             }
             for name in ["cust", "cache"] {
@@ -1219,6 +1231,23 @@ mod tests {
             }
             assert_eq!(raphael_image_route(dynamic, ext4, None), None);
         }
+    }
+
+    #[test]
+    fn raphael_manual_selection_does_not_filter_by_recognized_filesystem() {
+        use RaphaelImageRoute::*;
+        let mut image = Image { kind: ImageKind::Filesystem(Filesystem::Erofs), layout: Layout::whole(8192) };
+        for route in [Physical("persist"), StandardFilesystem("cache"), IndependentFilesystem("cust"), Logical("vendor")] {
+            assert!(raphael_manual_route_accepts(route, &image));
+        }
+        let system = StandardFilesystem("system");
+        assert!(raphael_manual_route_accepts(system, &image));
+        image.kind = ImageKind::Super;
+        assert!(!raphael_manual_route_accepts(system, &image));
+        image.kind = ImageKind::Other;
+        assert!(raphael_manual_route_accepts(system, &image));
+        image.layout = Layout::whole(2048);
+        assert!(!raphael_manual_route_accepts(system, &image));
     }
 
     #[test]

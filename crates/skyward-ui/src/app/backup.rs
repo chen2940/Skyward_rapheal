@@ -564,7 +564,7 @@ mod tests {
         held.slot = None;
         held.encrypted = true;
         held.images = vec!["system".into(), "persist".into(), "vendor".into()];
-        assert_eq!(entry.restorable_images(&app.state), ["system", "persist"]);
+        assert_eq!(entry.restorable_images(&app.state), ["system", "persist", "vendor"]);
         app.set_backups(vec![entry]);
         tap(&mut app, &fonts, &info, Action::OpenBackup(0));
         assert!(app.state.restore_images.is_empty());
@@ -596,11 +596,18 @@ mod tests {
         app.data_waiting(None);
         app.state.backup = [false; 5];
         app.state.backup_images = vec![("boot".into(), 64 << 20, false), ("odm".into(), 32 << 20, true)];
-        app.act(Action::BackupImage(1), 0);
+        assert!(!app.frame(&fonts, &info).hits.iter().any(|hit| matches!(hit.action, Action::BackupImage(_))));
+        tap_at(&mut app, &fonts, &info, Action::Open(Screen::BackupImages), 0);
+        assert_eq!(app.screen(), Screen::BackupImages);
+        tap_at(&mut app, &fonts, &info, Action::BackupImage(1), 0);
+        app.act(Action::Back, 0);
+        assert_eq!(app.screen(), Screen::Backup);
         assert!(matches!(&swipe(&mut app, &fonts, &info, Confirm::Backup)[..], [Effect::BackupWithImages {
             parts, images, ..
         }] if *parts == [false; 5] && images == &["odm"]));
+        app.act(Action::Open(Screen::BackupImages), 0);
         app.act(Action::BackupImage(1), 0);
+        app.act(Action::Back, 0);
         assert!(swipe(&mut app, &fonts, &info, Confirm::Backup).is_empty());
     }
 
