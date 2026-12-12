@@ -2,6 +2,7 @@
 //! strips and lists laid over or under it as it scrolls.
 
 use super::*;
+use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hit {
@@ -15,7 +16,7 @@ pub struct Hit {
 pub struct Frame {
     pub canvas: Canvas,
     pub hits: Vec<Hit>,
-    pub title: &'static str,
+    pub title: Cow<'static, str>,
     pub back: bool,
     /// The page opens with its title in large type, scrolling away with it.
     pub header: bool,
@@ -194,11 +195,11 @@ pub struct HeroArt {
 impl Frame {
     /// A page of cards on the grey page colour that opens with its title in
     /// large type and goes back with `<`.
-    pub fn new(t: &Theme, canvas: Canvas, hits: Vec<Hit>, title: &'static str, content_top: f32) -> Frame {
+    pub fn new(t: &Theme, canvas: Canvas, hits: Vec<Hit>, title: impl Into<Cow<'static, str>>, content_top: f32) -> Frame {
         Frame {
             canvas,
             hits,
-            title,
+            title: title.into(),
             back: true,
             header: true,
             content_top,

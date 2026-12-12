@@ -1,14 +1,23 @@
 use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont, VariableFont};
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
 
+self_cell::self_cell! {
+    struct OwnedFace {
+        owner: Rc<[u8]>,
+        #[covariant]
+        dependent: FontRef,
+    }
+}
+
 /// One weight instance of a typeface. MiSans ships as a variable font, so
 /// every UI weight is the same file with a different `wght` coordinate.
 pub struct Face {
-    pub(crate) font: FontRef<'static>,
+    font: OwnedFace,
+    fallback: Option<Box<Face>>,
     upem: f32,
     height: f32,
     /// What drawing text in the face has worked out, kept: outlining a
@@ -48,20 +57,38 @@ struct Known {
 }
 
 impl Face {
-    fn new(data: &'static [u8], index: u32, weight: f32) -> Result<Self> {
-        let mut font =
-            FontRef::try_from_slice_and_index(data, index).map_err(|e| anyhow!("parse font: {e}"))?;
-        font.set_variation(b"wght", weight);
-        let upem = font.units_per_em().ok_or_else(|| anyhow!("font has no units-per-em"))?;
-        let height = font.height_unscaled();
-        Ok(Face { font, upem, height, known: RefCell::new(Known::default()) })
+    fn new(data: &Rc<[u8]>, index: u32, weight: f32) -> Result<Self> {
+        let font = OwnedFace::try_new(data.clone(), |bytes| -> Result<_> {
+            let mut font = FontRef::try_from_slice_and_index(bytes, index).map_err(|e| anyhow!("parse font: {e}"))?;
+            font.set_variation(b"wght", weight);
+            Ok(font)
+        })?;
+        let upem = font.borrow_dependent().units_per_em().ok_or_else(|| anyhow!("font has no units-per-em"))?;
+        let height = font.borrow_dependent().height_unscaled();
+        ensure!(height > 0.0 && upem > 0.0, "invalid font metrics");
+        Ok(Face { font, fallback: None, upem, height, known: RefCell::new(Known::default()) })
+    }
+
+    fn font(&self) -> &FontRef<'_> {
+        self.font.borrow_dependent()
+    }
+
+    pub(crate) fn for_char(&self, ch: char) -> &Self {
+        match &self.fallback {
+            Some(fallback) if !self.has(ch) => fallback,
+            _ => self,
+        }
+    }
+
+    pub(crate) fn kern(&self, scale: PxScale, left: GlyphId, right: GlyphId) -> f32 {
+        self.font().as_scaled(scale).kern(left, right)
     }
 
     /// The glyph for `ch`, and how far it advances the pen at `scale`.
     pub(crate) fn glyph(&self, ch: char, scale: PxScale) -> (GlyphId, f32) {
         let (id, advance) = *self.known.borrow_mut().chars.entry(ch).or_insert_with(|| {
-            let id = self.font.glyph_id(ch);
-            (id, self.font.h_advance_unscaled(id))
+            let id = self.font().glyph_id(ch);
+            (id, self.font().h_advance_unscaled(id))
         });
         (id, advance * scale.x / self.height)
     }
@@ -74,12 +101,15 @@ impl Face {
             return ink.clone();
         }
         let at = ab_glyph::point(qx as f32 / SUBPIXELS, qy as f32 / SUBPIXELS);
-        let ink = self.font.outline_glyph(id.with_scale_and_position(scale, at)).map(|og| {
+        let ink = self.font().outline_glyph(id.with_scale_and_position(scale, at)).and_then(|og| {
             let b = og.px_bounds();
             let (w, h) = (b.width() as u32, b.height() as u32);
+            if w > 2048 || h > 2048 || w * h > 1_048_576 { return None; }
             let mut cov = vec![0u8; (w * h) as usize];
-            og.draw(|gx, gy, c| cov[(gy * w + gx) as usize] = (c.clamp(0.0, 1.0) * 255.0).round() as u8);
-            Rc::new(Ink { x: b.min.x as i32, y: b.min.y as i32, w, h, cov })
+            og.draw(|gx, gy, c| {
+                if gx < w && gy < h { cov[(gy * w + gx) as usize] = (c.clamp(0.0, 1.0) * 255.0).round() as u8; }
+            });
+            Some(Rc::new(Ink { x: b.min.x as i32, y: b.min.y as i32, w, h, cov }))
         });
         let mut known = self.known.borrow_mut();
         if known.glyphs.len() >= GLYPHS_KEPT {
@@ -97,7 +127,7 @@ impl Face {
 
     /// Whether the typeface draws `ch` itself.
     pub fn has(&self, ch: char) -> bool {
-        self.font.glyph_id(ch).0 != 0
+        self.font().glyph_id(ch).0 != 0
     }
 
     /// Vertical ink extent of the reference ideograph 「中」 relative to the
@@ -117,7 +147,7 @@ impl Face {
     /// spans.
     pub fn line(&self, em_px: f32) -> (f32, f32) {
         let k = em_px / self.upem;
-        (-self.font.ascent_unscaled() * k, -self.font.descent_unscaled() * k)
+        (-self.font().ascent_unscaled() * k, -self.font().descent_unscaled() * k)
     }
 
     /// Height of a capital letter above the baseline, for Latin lettering
@@ -131,29 +161,31 @@ impl Face {
     /// rightmost, from their outlines, unrounded. The pen moves as a run of
     /// text is drawn, kerning and all.
     pub fn ink_span(&self, text: &str, em_px: f32) -> (f32, f32) {
-        let scale = self.scale(em_px);
-        let scaled = self.font.as_scaled(scale);
-        let k = em_px / self.upem;
         let (mut pen, mut prev, mut span) = (0.0, None, (f32::MAX, f32::MIN));
         for ch in text.chars() {
-            let (id, advance) = self.glyph(ch, scale);
-            if let Some(p) = prev {
-                pen += scaled.kern(p, id);
+            let face = self.for_char(ch);
+            let scale = face.scale(em_px);
+            let k = em_px / face.upem;
+            let (id, advance) = face.glyph(ch, scale);
+            if let Some((prior, p)) = prev && std::ptr::eq(face, prior) {
+                pen += face.kern(scale, p, id);
             }
-            if let Some(o) = self.font.outline(id) {
+            if let Some(o) = face.font().outline(id) {
                 span = (span.0.min(pen + o.bounds.min.x * k), span.1.max(pen + o.bounds.max.x * k));
             }
             pen += advance;
-            prev = Some(id);
+            prev = Some((face, id));
         }
         span
     }
 
     fn bounds(&self, ch: char, em_px: f32) -> (f32, f32) {
-        let glyph = self.font.glyph_id(ch).with_scale_and_position(self.scale(em_px), ab_glyph::point(0.0, 0.0));
-        let og = self.font.outline_glyph(glyph).unwrap_or_else(|| panic!("font has no outline for {ch:?}"));
-        let b = og.px_bounds();
-        (b.min.y, b.max.y)
+        let face = self.for_char(ch);
+        let glyph = face.font().glyph_id(ch).with_scale_and_position(face.scale(em_px), ab_glyph::point(0.0, 0.0));
+        face.font().outline_glyph(glyph).map_or_else(|| face.line(em_px), |og| {
+            let b = og.px_bounds();
+            (b.min.y, b.max.y)
+        })
     }
 }
 
@@ -205,14 +237,17 @@ pub struct Fonts {
     pub speed: Face,
     /// The About page wordmark.
     pub display: Face,
+    /// Large numerals on the lock screen.
+    pub lock_clock: Face,
     /// The terminal's monospaced face, for the characters it has.
     pub mono: Face,
     /// What the UI typeface says about itself.
     pub info: FontInfo,
     /// What the monospaced typeface says about itself.
     pub mono_info: FontInfo,
-    data: &'static [u8],
+    data: Rc<[u8]>,
     index: u32,
+    fallback: Option<(Rc<[u8]>, u32)>,
 }
 
 /// A typeface's own name, version and copyright, from its name table.
@@ -242,10 +277,8 @@ impl FontInfo {
     }
 }
 
-/// Read a font file for the life of the process: the faces borrow its bytes.
-fn leak(path: &Path) -> Result<&'static [u8]> {
-    let bytes = std::fs::read(path).map_err(|e| anyhow!("read font {}: {e}", path.display()))?;
-    Ok(Box::leak(bytes.into_boxed_slice()))
+fn read(path: &Path) -> Result<Rc<[u8]>> {
+    Ok(std::fs::read(path).map_err(|e| anyhow!("read font {}: {e}", path.display()))?.into())
 }
 
 impl Fonts {
@@ -257,9 +290,20 @@ impl Fonts {
 
     pub fn load_with(path: impl AsRef<Path>, index: u32, mono: impl AsRef<Path>, w: &Weights) -> Result<Self> {
         // One copy of the bytes backs every weight instance.
-        let data = leak(path.as_ref())?;
-        let mono_data = leak(mono.as_ref())?;
-        let face = |wght: f32| Face::new(data, index, wght);
+        Self::from_data(read(path.as_ref())?, index, &read(mono.as_ref())?, w, None)
+    }
+
+    /// Replace the UI typeface while retaining the stock fallback and terminal face.
+    pub fn ui_font_bytes(&self) -> &[u8] { &self.data }
+
+    pub fn with_ui_font(&self, bytes: Vec<u8>) -> Result<Self> {
+        let fallback = self.fallback.clone().unwrap_or_else(|| (self.data.clone(), self.index));
+        Self::from_data(bytes.into(), 0, self.mono.font.borrow_owner(), &STOCK_WEIGHTS, Some(fallback))
+    }
+
+    fn from_data(data: Rc<[u8]>, index: u32, mono_data: &Rc<[u8]>, w: &Weights, fallback: Option<(Rc<[u8]>, u32)>) -> Result<Self> {
+        let info = FontInfo::read(&data, index)?;
+        let face = |weight| Self::make_face(&data, index, weight, fallback.as_ref());
         Ok(Fonts {
             title: face(w.title)?,
             heading: face(w.heading)?,
@@ -271,24 +315,32 @@ impl Fonts {
             strong: face(w.strong)?,
             speed: face(w.speed)?,
             display: face(w.display)?,
+            lock_clock: face(700.0)?,
             // A single-weight file: the coordinate asks for the weight it is.
             mono: Face::new(mono_data, 0, 400.0)?,
-            info: FontInfo::read(data, index)?,
+            info,
             mono_info: FontInfo::read(mono_data, 0)?,
             data,
             index,
+            fallback,
         })
+    }
+
+    fn make_face(data: &Rc<[u8]>, index: u32, weight: f32, fallback: Option<&(Rc<[u8]>, u32)>) -> Result<Face> {
+        let mut face = Face::new(data, index, weight)?;
+        if let Some((data, index)) = fallback { face.fallback = Some(Box::new(Face::new(data, *index, weight)?)); }
+        Ok(face)
     }
 
     /// An extra instance at an arbitrary `wght` coordinate.
     pub fn face(&self, weight: f32) -> Result<Face> {
-        Face::new(self.data, self.index, weight)
+        Self::make_face(&self.data, self.index, weight, self.fallback.as_ref())
     }
 
     /// `(tag, min, default, max)` for every variation axis.
     pub fn axes(&self) -> Vec<(String, f32, f32, f32)> {
         self.title
-            .font
+            .font()
             .variations()
             .into_iter()
             .map(|a| (String::from_utf8_lossy(&a.tag).into_owned(), a.min_value, a.default_value, a.max_value))
@@ -306,6 +358,32 @@ pub(crate) fn bundled() -> Fonts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aera_font_preserves_fallback_and_releases_previous_typeface() -> Result<()> {
+        let base = bundled();
+        let bytes = base.mono.font.borrow_owner().to_vec();
+        let configured = base.with_ui_font(bytes)?;
+        assert!(!configured.heading.has('中'));
+        assert!(configured.heading.for_char('中').has('中'));
+        assert_eq!(configured.heading.ink(32.0), base.heading.ink(32.0));
+        assert_eq!(configured.mono_info, base.mono_info);
+        assert!(configured.with_ui_font(b"bad".to_vec()).is_err());
+
+        let mut canvas = crate::Canvas::new(200, 60);
+        let label = "A中B";
+        let width = canvas.text_width(&configured.heading, label, 30.0);
+        let drawn = canvas.text(&configured.heading, label, 0.0, 40.0, 30.0,
+            crate::Rgba::rgb(255, 255, 255), None);
+        assert_eq!(drawn, width);
+
+        let old_data = Rc::downgrade(&configured.data);
+        let complete = configured.with_ui_font(base.data.to_vec())?;
+        assert!(complete.axes().iter().any(|(tag, min, _, max)| tag == "wght" && min < max));
+        drop(configured);
+        assert!(old_data.upgrade().is_none());
+        Ok(())
+    }
 
     #[test]
     fn a_line_is_as_tall_as_the_stock_search_fields_cursor() {

@@ -12,7 +12,7 @@ use std::os::fd::RawFd;
 
 pub enum Job {
     /// Open the partition as far as it opens with nothing a user knows.
-    Open { allow_old_userdata: bool, raphael_retrofit: bool, raphael_dual_layout: bool, read_remembered: bool },
+    Open { allow_old_userdata: bool, raphael: bool, raphael_retrofit: bool, raphael_dual_layout: bool, read_remembered: bool },
     /// Open the own files of `user` with what they entered at their screen
     /// lock; `closed` are the users whose own files are still closed.
     Unlock { closed: Vec<Closed>, user: u32, credential: Vec<u8> },
@@ -35,10 +35,10 @@ impl Decryptor {
     pub fn start(job: Job) -> Result<Decryptor> {
         let worker = Worker::start("decrypt", move |tell| {
             tell.tell(match job {
-                Job::Open { allow_old_userdata, raphael_retrofit, raphael_dual_layout, read_remembered } => {
+                Job::Open { allow_old_userdata, raphael, raphael_retrofit, raphael_dual_layout, read_remembered } => {
                     let opening = open_data(allow_old_userdata, raphael_retrofit, raphael_dual_layout);
-                    let remembered = (opening.is_ok() && read_remembered)
-                        .then(|| crate::settings::read_credentials().map_err(|error| format!("{error:#}")));
+                    let remembered = (read_remembered && opening.as_ref().is_ok_and(|opening| !opening.closed.is_empty()))
+                        .then(|| crate::settings::read_credentials(raphael).map_err(|error| format!("{error:#}")));
                     Ended::Opened(opening, remembered)
                 }
                 Job::Unlock { closed, user, credential } => {
@@ -113,7 +113,11 @@ pub fn open_data(allow_old_userdata: bool, raphael_retrofit: bool, raphael_dual_
         })().map_err(|err| format!("{err:#}"))?;
         return crate::raphael_keys::with_binder(|binder| skyward_crypto::legacy_ice::open_without_credential(binder, old_userdata));
     }
-    with_data_keys(|keys| data::open_without_credential(keys, raphael_retrofit))
+    let opening = with_data_keys(|keys| data::open_without_credential(keys, raphael_retrofit))?;
+    if raphael_dual_layout && !raphael_retrofit && opening.closed.is_empty() {
+        data::prepare_raphael_staging().map_err(|error| format!("{error:#}"))?;
+    }
+    Ok(opening)
 }
 
 pub fn unlock_data(closed: &[Closed], user: u32, credential: &[u8]) -> Result<Vec<Closed>, String> {

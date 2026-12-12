@@ -7,6 +7,7 @@ const PACKET: usize = 1144;
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
 const RATE_WINDOW: Duration = Duration::from_secs(1);
 const MAX_MESSAGES: u32 = 128;
+const FEATURES: u32 = (1 << 0) | (1 << 1); // Metrics and page back navigation.
 
 pub struct Session {
     channel: OwnedFd,
@@ -23,7 +24,7 @@ pub struct Session {
 impl Session {
     #[cfg(target_os = "android")]
     pub fn start(mut package: super::Package, locale: &str) -> Result<Self> {
-        ensure!(package.plugin.kind == super::Kind::Ui, "AERA Browser requires the isolated browser host");
+        ensure!(package.plugin.kind == super::Kind::Ui, "not an AERA Host API 2 worker");
         ensure!(unsafe { libc::geteuid() } == 0, "AERA needs the Recovery root account");
         let root = tempfile::Builder::new().prefix("aera-p2-").tempdir_in("/tmp")?;
         let program = package.stage(root.path())?;
@@ -136,7 +137,7 @@ impl Session {
             let (title, text) = (label(&bytes[24..120])?, label(&bytes[120..])?);
             if !self.connected {
                 ensure!(kind == 1 && (1..=2).contains(&value) && flags >= 2, "AERA worker did not negotiate protocol 2");
-                self.send(64, 0, 2, 1, "")?;
+                self.send(64, 0, 2, FEATURES, "")?;
                 self.send(66, 0, 1, 0, "")?;
                 self.connected = true;
                 continue;
@@ -145,7 +146,12 @@ impl Session {
                 2 => self.pending = Some(AeraPage { title, body: text, ..Default::default() }),
                 3 => if let Some(page) = &mut self.pending && page.buttons.len() < 12 && id != 0
                     && !page.buttons.iter().any(|button| button.0 == id) { page.buttons.push((id, title, flags & 4 != 0)); },
-                4 => if let Some(page) = self.pending.take() { self.visible = page; changed = true; },
+                4 => if let Some(page) = self.pending.take() {
+                    ensure!(page.back_action.is_none_or(|id| page.buttons.iter().any(|button| button.0 == id && !button.2)),
+                        "AERA back action must refer to an enabled button");
+                    self.visible = page;
+                    changed = true;
+                },
                 5 => { self.visible.status = text; changed = true; },
                 6 => self.send(67, id, 0, 0, "Skyward does not mediate this operation.")?,
                 7 => return Ok((None, true)),
@@ -164,7 +170,11 @@ impl Session {
                         changed = true;
                     }
                 }
-                10..=28 => (),
+                11 => {
+                    ensure!(id != 0 && value == 0 && flags == 0 && title.is_empty() && text.is_empty(), "invalid AERA back action");
+                    self.pending.as_mut().context("AERA back action outside a page")?.back_action = Some(id);
+                }
+                10 | 12..=28 => (),
                 _ => anyhow::bail!("unknown AERA command"),
             }
         }
@@ -237,18 +247,20 @@ mod tests {
     #[test]
     #[ignore = "invoked as an isolated worker by the socket round-trip tests"]
     fn worker_process() {
-        match std::env::var("SKYWARD_TEST_AERA_WORKER").as_deref() {
+        let mode = std::env::var("SKYWARD_TEST_AERA_WORKER");
+        match mode.as_deref() {
             Ok("short") => { send_worker(&[0; 12]); return; }
-            Ok("round-trip") => (),
+            Ok("round-trip" | "disabled-back") => (),
             _ => return,
         }
         send_worker(&packet(1, 0xa2e2_ffff, 2, 2, "", ""));
-        read_host(64, 0, 2, 1);
+        read_host(64, 0, 2, 3);
         read_host(66, 0, 1, 0);
         for message in [
             packet(2, 0, 0, 0, "SysInfo fixture", "System"),
             packet(3, 7, 0, 0, "Refresh", ""),
             packet(3, 8, 0, 4, "Disabled", ""),
+            packet(11, if mode.as_deref() == Ok("disabled-back") { 8 } else { 7 }, 0, 0, "", ""),
             packet(8, 0, 0, 0, "Group", ""),
             packet(9, 5, 0, 0, "CPU", "Ready"),
             packet(4, 0, 0, 0, "", ""),
@@ -285,6 +297,7 @@ mod tests {
         let root = session._root.path().to_owned();
         let page = next_page(&mut session)?;
         assert_eq!(page.title, "SysInfo fixture");
+        assert_eq!(page.back_action, Some(7));
         assert_eq!(page.metrics, [(0, "Group".into(), "".into()), (5, "CPU".into(), "Ready".into())]);
         assert!(session.action(8).is_err());
         assert!(session.action(999).is_err());
@@ -305,6 +318,13 @@ mod tests {
         let mut session = test_worker("short")?;
         session.started = Instant::now() - HELLO_TIMEOUT;
         assert!(session.update().unwrap_err().to_string().contains("handshake timed out"));
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_disabled_back_actions() -> Result<()> {
+        let mut session = test_worker("disabled-back")?;
+        assert!(next_page(&mut session).unwrap_err().to_string().contains("enabled button"));
         Ok(())
     }
 }

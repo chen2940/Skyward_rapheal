@@ -75,6 +75,7 @@ pub enum PartKind {
     /// Make the partition afresh as this filesystem.
     Remake(String),
     SwitchLayout,
+    BootSwitch(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -155,7 +156,7 @@ impl App {
     }
 
     pub fn layout_stage(&mut self, stage: usize) {
-        if let Some(work) = self.state.part_work.as_mut().filter(|work| work.kind == PartKind::SwitchLayout) {
+        if let Some(work) = self.state.part_work.as_mut().filter(|work| matches!(work.kind, PartKind::SwitchLayout | PartKind::BootSwitch(_))) {
             work.layout_stage = stage;
             self.refresh();
         }

@@ -22,6 +22,14 @@ use zip::ZipArchive;
 /// updates are signed with.
 pub const CERTIFICATES: &str = "/system/etc/security/otacerts.zip";
 
+// From system/etc/security/otacerts.zip in the stock MIUI V12.5.6.0.RFKCNXM
+// Raphael recovery image pinned by skyward-pack (RAPHAEL_STOCK_BASE).
+const RAPHAEL_CERTIFICATE: &[u8] = include_bytes!("raphael-releasekey.x509.pem");
+
+pub(crate) fn raphael_keys() -> Result<Vec<Key>> {
+    Ok(vec![key(RAPHAEL_CERTIFICATE)?])
+}
+
 /// A signed package ends in six bytes: how far back from its end the
 /// signature starts, two bytes of 0xff, and how long the zip's comment is,
 /// both little-endian.
@@ -156,7 +164,8 @@ pub fn verify<R: Read + Seek>(mut file: R, size: u64, keys: &[Key], mut read: im
     let mut eocd = vec![0u8; tail];
     file.seek(SeekFrom::Start(size - tail as u64)).context("seek to the end of the zip's directory")?;
     file.read_exact(&mut eocd).context("read the end of the zip's directory")?;
-    if !eocd.starts_with(EOCD_MAGIC) || eocd[4..].windows(4).any(|w| w == EOCD_MAGIC) {
+    if !eocd.starts_with(EOCD_MAGIC) || eocd[EOCD - 2..EOCD] != footer[4..6]
+        || eocd[4..].windows(4).any(|w| w == EOCD_MAGIC) {
         return Ok(Verdict::Unverified);
     }
 
@@ -267,6 +276,16 @@ mod tests {
             for (_, other) in signed.iter().filter(|(_, c)| *c != cert) {
                 assert_eq!(check(package, &keys_of(&[other])), Verdict::Unverified);
             }
+        }
+    }
+
+    #[test]
+    fn raphael_pins_the_stock_release_key_and_rejects_test_packages() {
+        let keys = raphael_keys().unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].hash, Hash::Sha1, "the original Xiaomi certificate uses SHA-1");
+        for package in [SIGNED_TESTKEY, SIGNED_SHA1, SIGNED_EC] {
+            assert_eq!(check(package, &keys), Verdict::Unverified);
         }
     }
 

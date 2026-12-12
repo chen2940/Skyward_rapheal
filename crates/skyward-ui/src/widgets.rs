@@ -887,6 +887,12 @@ pub fn bar_mask(c: &mut Canvas, t: &Theme, stops: &[(f32, f32)], color: Rgba, le
     mask(c, bar_bottom(t) + t.m.dp(20.0), stops, color, level, 0..0);
 }
 
+/// Fade the file manager's wallpaper title without painting into its path
+/// strip or the list below it.
+pub fn file_title_mask(c: &mut Canvas, t: &Theme, color: Rgba, level: f32, strip_top: f32) {
+    mask(c, (bar_bottom(t) + t.m.dp(20.0)).min(strip_top), &BAR_MASK, color, level, 0..0);
+}
+
 /// How far below a pinned strip the list thins out from under the mask, as
 /// the stock file manager's does.
 const STRIP_FADE_DP: f32 = 40.0;
@@ -1114,6 +1120,8 @@ pub enum Glyph {
     Terminal,
     /// A tick: keep what was done.
     Done,
+    /// A circular arrow: read the page's data again.
+    Refresh,
 }
 
 /// The centre and radius of the round button at the right end of the bar,
@@ -1156,6 +1164,11 @@ fn glyph_at(c: &mut Canvas, t: &Theme, glyph: Glyph, dx: f32, dy: f32, color: Rg
         Glyph::Done => {
             stroke(at(-8.0, 0.0), at(-2.5, 5.5));
             stroke(at(-2.5, 5.5), at(8.0, -5.5));
+        }
+        Glyph::Refresh => {
+            stroke(at(7.0, -8.0), at(7.0, -2.0));
+            stroke(at(7.0, -2.0), at(1.0, -2.0));
+            c.stroke_arc(cx, cy, m.dp(7.3), 0.40, 5.60, sw, color);
         }
     }
 }
@@ -1248,7 +1261,7 @@ pub fn address_field(canvas: &mut Canvas, theme: &Theme, fonts: &Fonts, field: R
     }
     canvas.fill_round_rect(field.x, field.y, field.w, field.h, metrics.dp(11.0), theme.pal.search);
     let ink = if text.is_empty() { theme.pal.placeholder } else { theme.pal.text };
-    let end = canvas.text_vc(&fonts.heading, shown, text_x, centre_y, text_size, ink, Some(room));
+    let advance = canvas.text_vc(&fonts.heading, shown, text_x, centre_y, text_size, ink, Some(room));
     if let Some(rect) = clear {
         let (centre_x, centre_y) = rect.centre();
         let radius = metrics.dp(4.0);
@@ -1256,7 +1269,7 @@ pub fn address_field(canvas: &mut Canvas, theme: &Theme, fonts: &Fonts, field: R
         canvas.line(centre_x - radius, centre_y - radius, centre_x + radius, centre_y + radius, line, theme.pal.search_icon);
         canvas.line(centre_x - radius, centre_y + radius, centre_x + radius, centre_y - radius, line, theme.pal.search_icon);
     }
-    let at = cursor(theme, fonts, if text.is_empty() { text_x } else { end }, centre_y, text_size);
+    let at = cursor(theme, fonts, text_x + if text.is_empty() { 0.0 } else { advance }, centre_y, text_size);
     let caret = caret_over(at, |art, dx, dy| draw_caret(art, theme, Rect { x: at.x - dx, y: at.y - dy, ..at }));
     SearchField { field, clear, caret }
 }
@@ -1394,6 +1407,21 @@ pub fn paragraph(c: &mut Canvas, t: &Theme, f: &Fonts, y: f32, text: &str) -> f3
         }
     }
     top
+}
+
+/// A card for free-form text that wraps without losing long words or lines.
+pub fn paragraph_card(c: &mut Canvas, t: &Theme, f: &Fonts, y: f32, text: &str) -> f32 {
+    let m = &t.m;
+    let x = m.margin + m.inner;
+    let width = m.w as f32 - x * 2.0;
+    let lines: Vec<_> = text.lines().flat_map(|line| wrap(c, &f.body, line, m.sub_px, width)).collect();
+    let padding = m.dp(14.0);
+    let h = padding * 2.0 + lines.len() as f32 * m.sub_pitch;
+    c.fill_round_rect(m.margin, y, m.w as f32 - m.margin * 2.0, h, m.card_radius, t.pal.card);
+    for (index, line) in lines.iter().enumerate() {
+        c.text_top(&f.body, line, x, y + padding + index as f32 * m.sub_pitch, m.sub_px, t.pal.text, None);
+    }
+    y + h
 }
 
 /// A bar held at the bottom of the screen on the page colour `bg`, with
@@ -2427,19 +2455,6 @@ const NOTES_PAD: f32 = 25.0;
 const NOTES_STEP: f32 = 38.0;
 const NOTES_PITCH: f32 = 18.0;
 
-/// [`section`] with a word at its right end that does something, such as
-/// the WLAN page's「刷新」: where the word can be touched.
-pub fn section_action(c: &mut Canvas, t: &Theme, f: &Fonts, prev_bottom: f32, label: &str, action: &str) -> (f32, Rect) {
-    let m = &t.m;
-    let y = section(c, t, f, prev_bottom, label);
-    let ink_top = prev_bottom + m.section_label_top;
-    let w = c.text_width(&f.label, action, m.label_px);
-    let x = m.w as f32 - m.margin - m.inner - w;
-    c.text_top(&f.label, action, x, ink_top, m.label_px, t.pal.accent, None);
-    let reach = m.dp(12.0);
-    (y, Rect::new(x - reach, ink_top - reach, w + reach + m.margin + m.inner, m.label_px + reach * 2.0))
-}
-
 /// Centred lettering with its cap line at `cap_top`, as ink whose colour
 /// comes from the field under it.
 pub fn wordmark(t: &Theme, f: &Fonts, text: &str, cap_top: f32, px: f32) -> Sprite {
@@ -3257,7 +3272,7 @@ mod tests {
         assert_eq!((button.x + button.w, button.y, button.w, button.h), (1440.0 - back.x, back.y, back.w, back.h));
         let (cx, cy, r) = button_disc(&t);
         let disc = Rect::new(cx - r, cy - r, r * 2.0, r * 2.0);
-        for glyph in [Glyph::Terminal, Glyph::Done] {
+        for glyph in [Glyph::Terminal, Glyph::Done, Glyph::Refresh] {
             let mut c = Canvas::new(1440, 400);
             button_glyph(&mut c, &t, glyph, Rgba::rgb(0, 0, 0));
             let (l, top, right, bottom) = ink_box(&c, disc, |p| p[3] > 0);
@@ -3292,6 +3307,30 @@ mod tests {
             assert!((cl - left).abs() <= 1.0 && (cr - left - t.m.dp(2.0)).abs() <= 1.0, "{text:?}: 2 dp wide from where the next character goes: {across}");
             assert!((ct - (base + line_top)).abs() <= 1.0 && (cb - (base + line_bottom)).abs() <= 1.0, "{text:?}: as tall as the line: {across}");
         }
+    }
+
+    #[test]
+    fn address_caret_follows_the_displayed_text_at_a_nonzero_origin() {
+        let fonts = crate::font::bundled();
+        let t = Theme::light(1080, 2340, 2.75);
+        let rect = Rect::new(t.m.dp(16.0), t.m.dp(20.0), t.m.dp(230.0), t.m.dp(38.0));
+        let start = rect.x + t.m.dp(11.0);
+        let mut c = Canvas::new(t.m.w, t.m.dp(80.0) as u32);
+        for draft in ["", "https://ex", "https://example.org/a"] {
+            let field = address_field(&mut c, &t, &fonts, rect, "https://old.example", Some(draft), "Enter address");
+            let x = start + c.text_width(&fonts.heading, draft, t.m.dp(14.0));
+            assert_eq!(field.caret.x, x.floor() as i32 - 1, "draft: {draft:?}");
+        }
+
+        let tail = "a".repeat(100);
+        let draft = format!("https://example.org/{tail}");
+        let field = address_field(&mut c, &t, &fonts, rect, "", Some(&draft), "Enter address");
+        let room = rect.w - t.m.dp(24.0) - rect.h;
+        let width = |s| c.text_width(&fonts.heading, s, t.m.dp(14.0));
+        let count = (0..tail.len()).find(|&i| width(&tail[i..]) <= room).unwrap();
+        let x = start + width(&tail[count..]);
+        assert_eq!(field.caret.x, x.floor() as i32 - 1);
+        assert!(x + t.m.dp(CARET_W_DP) < field.clear.unwrap().x);
     }
 
     #[test]

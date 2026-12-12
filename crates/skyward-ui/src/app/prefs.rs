@@ -23,6 +23,8 @@ pub enum Switch {
     Compress,
     /// Read a backup back once it is written.
     Verify,
+    /// Check the install ZIP's whole-file signature.
+    Signature,
     /// Write Skyward back into the recovery partitions an install writes
     /// over.
     KeepRecovery,
@@ -33,6 +35,8 @@ pub enum Switch {
     SystemTimeZone,
     /// Remember a data unlock credential across Recovery starts.
     RememberCredential,
+    AeraPlugins,
+    UnofficialAeraPlugins,
 }
 
 /// How long the screen stays on with nothing touched, in milliseconds, in
@@ -355,6 +359,9 @@ impl App {
         }
         let before = self.offsets();
         self.state.now = minute;
+        if self.wake_locked {
+            self.redraw();
+        }
         if matches!(self.screen(), Screen::TimeZone | Screen::TimeZones(_)) && self.offsets() != before {
             self.refresh();
         }
@@ -367,8 +374,8 @@ impl App {
         listed.chain(self.state.system_zone.iter().map(|system| fmt::utc_offset_seconds(now, &system.rules))).collect()
     }
 
-    pub(super) fn set_slider(&mut self, t: &Theme, which: Slider, track: Rect, x: f32) {
-        self.set_level(t, which, track, (x - track.x) / track.w);
+    pub(super) fn set_slider(&mut self, which: Slider, track: Rect, x: f32) {
+        self.set_level(which, track, (x - track.x) / track.w);
     }
 
     /// Where a slider stands, as a share of its span.
@@ -381,21 +388,35 @@ impl App {
     }
 
     /// Set a slider to `level` of its span, the brightness no lower than
-    /// its floor, and draw the slider at `track` on the page again.
-    pub(super) fn set_level(&mut self, t: &Theme, which: Slider, track: Rect, level: f32) {
+    /// its floor. Draw only the latest position when the panel is ready.
+    pub(super) fn set_level(&mut self, which: Slider, track: Rect, level: f32) {
+        let level = level.clamp(if which == Slider::Brightness { MIN_BRIGHTNESS } else { 0.0 }, 1.0);
+        if self.level(which) == level {
+            return;
+        }
+        if self.slider.is_some_and(|pending| pending != (which, track)) {
+            self.refresh();
+        }
         let value = match which {
             Slider::Brightness => &mut self.state.brightness,
             Slider::Vibration => &mut self.state.vibration,
             Slider::MediaVolume => &mut self.state.media_volume,
         };
-        *value = level.clamp(if which == Slider::Brightness { MIN_BRIGHTNESS } else { 0.0 }, 1.0);
-        let value = *value;
+        *value = level;
+        if self.frame.is_some() {
+            self.slider = Some((which, track));
+        } else {
+            self.dirty = true;
+        }
+    }
+
+    pub(super) fn paint_slider(&mut self, t: &Theme, which: Slider, track: Rect) {
+        let value = self.level(which);
         if let Some(fr) = self.frame.as_mut() {
             fr.canvas.fill_rect(track.x, track.y, track.w, track.h, t.pal.card);
             widgets::slider(&mut fr.canvas, t, track.x, track.y, track.w, value);
         }
         self.layer = None;
-        self.dirty = true;
     }
 }
 
@@ -488,7 +509,7 @@ mod tests {
         assert_eq!(app.frame(&f, &i).title, "語言");
         tap_back(&mut app, &f, &i, 0);
         app.tick(1000);
-        assert_eq!((app.screen(), app.frame(&f, &i).title), (Screen::Settings, "設定"), "and so does the page gone back to");
+        assert_eq!((app.screen(), app.frame(&f, &i).title.as_ref()), (Screen::Settings, "設定"), "and so does the page gone back to");
         app.set_mounts(Ok(vec![MountRow { base: "odm".into(), point: "/odm".into(), mounted: true, holders: vec!["qseecomd".into()] }]));
         tap(&mut app, &f, &i, Action::Open(Screen::Language));
         tap(&mut app, &f, &i, Action::Language(Lang::En));

@@ -8,6 +8,11 @@ impl App {
         let l = self.state.lang;
         match action {
             Action::Open(s) => {
+                if (matches!(s, Screen::RootProvider(_)) && (self.screen() != Screen::Root || !self.state.root.android()))
+                    || (s == Screen::RootModules && (self.screen() != Screen::Root || !self.state.raphael_boot_switch))
+                    || s == Screen::RootModule
+                    || (s == Screen::AeraSettings && !matches!(self.screen(), Screen::Settings | Screen::AeraCatalog))
+                { return Vec::new(); }
                 if s == Screen::Search && self.screen() == Screen::Home {
                     // The bar moves up from where it stands unfolded: a
                     // page easing there for the keys gets there at once.
@@ -21,19 +26,58 @@ impl App {
                 }
                 return self.arrive_at(s);
             }
+            Action::AutoPatchMagisk(enabled) => {
+                if matches!(self.screen(), Screen::Root | Screen::Install) && self.state.can_select_auto_patch() {
+                    self.state.root.patch_after_install = enabled;
+                    self.refresh();
+                }
+            }
+            Action::SyncRoot(provider) => {
+                if self.screen() == Screen::RootProvider(provider) && self.state.can_sync_root() {
+                    return vec![Effect::SyncRoot(provider)];
+                }
+            }
+            Action::ReadRootModules => {
+                if matches!(self.screen(), Screen::RootModules | Screen::RootModule)
+                    && self.state.data.storage_open() && !self.state.root.busy
+                {
+                    return vec![Effect::ReadRootModules];
+                }
+            }
+            Action::SelectRootModule(index) => {
+                if self.screen() == Screen::RootModules && self.state.data.storage_open() && !self.state.root.busy
+                    && let Some(module) = self.state.root.modules.as_ref().and_then(|modules| modules.get(index))
+                {
+                    self.state.root.selected_module = Some(module.id.clone());
+                    self.open(Screen::RootModule);
+                }
+            }
+            Action::SetRootModuleEnabled(_) | Action::CancelRootModuleRemoval => {
+                if self.screen() == Screen::RootModule {
+                    let action = match action {
+                        Action::SetRootModuleEnabled(enabled) => ModuleAction::SetEnabled(enabled),
+                        _ => ModuleAction::CancelRemoval,
+                    };
+                    if let Some(effect) = self.root_module_change(action) { return vec![effect]; }
+                }
+            }
             Action::OpenData => return self.open_data(),
             Action::Clock(action) => return self.clock_action(action, now),
             Action::OpenAeraCatalog if self.screen() == Screen::Tools => {
                 self.state.aera_catalog = None;
                 self.open(Screen::AeraCatalog);
-                if self.state.data.storage_open() { return vec![Effect::ScanAera]; }
+                if self.state.allow_aera_plugins && self.state.data.storage_open() { return vec![Effect::ScanAera]; }
             }
-            Action::ScanAera if self.screen() == Screen::AeraCatalog && self.state.data.storage_open() => return vec![Effect::ScanAera],
-            Action::SelectAera(index) if self.screen() == Screen::AeraCatalog && self.state.data.storage_open()
+            Action::ScanAera if self.screen() == Screen::AeraCatalog && self.state.allow_aera_plugins
+                && self.state.data.storage_open() => return vec![Effect::ScanAera],
+            Action::SelectAera(index) if self.screen() == Screen::AeraCatalog && self.state.allow_aera_plugins && self.state.data.storage_open()
                 && self.state.aera_catalog.as_ref().and_then(|result| result.as_ref().ok())
-                    .is_some_and(|catalog| index < catalog.plugins.len()) => return vec![Effect::SelectAera(index)],
-            Action::StartAera if self.screen() == Screen::Aera && self.state.aera_review && self.state.data.storage_open() => return vec![Effect::StartAera],
-            Action::AeraButton(id) if self.screen() == Screen::Aera && !self.state.aera_review => return vec![Effect::AeraButton(id)],
+                    .and_then(|catalog| catalog.plugins.get(index)).is_some_and(|entry| entry.launchable) => return vec![Effect::SelectAera(index)],
+            Action::AeraButton(id) if self.screen() == Screen::Aera && self.state.allow_aera_plugins
+                && self.state.data.storage_open() => return vec![Effect::AeraButton(id)],
+            Action::ResetAeraFont if self.screen() == Screen::AeraCatalog && self.state.aera_font_selection.is_some() => {
+                return vec![Effect::ResetAeraFont];
+            }
             Action::Browser(BrowserAction::Close) if self.screen() == Screen::Aera => {
                 if let Some(browser) = self.state.aera_browser.as_mut() {
                     browser.keyboard = false;
@@ -42,7 +86,7 @@ impl App {
                 }
             }
             Action::Browser(action) => return self.aera_browser_action(action),
-            Action::OpenAeraCatalog | Action::ScanAera | Action::SelectAera(_) | Action::StartAera | Action::AeraButton(_) => (),
+            Action::OpenAeraCatalog | Action::ScanAera | Action::SelectAera(_) | Action::AeraButton(_) | Action::ResetAeraFont => (),
             Action::BrowseFiles(location) => return self.browse_files(location),
             Action::AudioToggle => return self.audio_toggle(),
             Action::AudioSkip(next) => return self.audio_skip(next),
@@ -120,15 +164,34 @@ impl App {
                 self.state.remember_credential = !self.state.remember_credential;
                 self.refresh();
             }
+            Action::Toggle(Switch::AeraPlugins) => {
+                if self.screen() == Screen::AeraSettings {
+                    self.state.allow_aera_plugins = !self.state.allow_aera_plugins;
+                    if !self.state.allow_aera_plugins {
+                        self.state.allow_unofficial_aera_plugins = false;
+                    }
+                    self.state.aera_catalog = None;
+                    self.refresh();
+                }
+            }
+            Action::Toggle(Switch::UnofficialAeraPlugins) => {
+                if self.screen() == Screen::AeraSettings && self.state.allow_aera_plugins {
+                    self.state.allow_unofficial_aera_plugins = !self.state.allow_unofficial_aera_plugins;
+                    self.state.aera_catalog = None;
+                    self.refresh();
+                }
+            }
             Action::Toggle(switch) => {
                 let on = match switch {
                     Switch::Vibrate => &mut self.state.vibrate,
                     Switch::FileTransfer => &mut self.state.file_transfer,
                     Switch::Compress => &mut self.state.compress,
                     Switch::Verify => &mut self.state.verify,
+                    Switch::Signature => &mut self.state.check_signature,
                     Switch::KeepRecovery => &mut self.state.keep_recovery,
                     Switch::ShowPassword => &mut self.state.show_password,
-                    Switch::Wlan | Switch::SystemTimeZone | Switch::RememberCredential => unreachable!("the switch is turned above"),
+                    Switch::Wlan | Switch::SystemTimeZone | Switch::RememberCredential
+                    | Switch::AeraPlugins | Switch::UnofficialAeraPlugins => unreachable!("the switch is turned above"),
                 };
                 *on = !*on;
                 self.refresh();
@@ -152,6 +215,15 @@ impl App {
             Action::RebootTarget(i) => {
                 self.state.reboot = i;
                 self.refresh();
+            }
+            Action::BootTarget(target) => {
+                if self.screen() == Screen::BootSwitch && self.state.raphael_boot_switch
+                    && self.state.boot_catalog.profiles.get(target).is_some()
+                {
+                    self.state.boot_target = Some(target);
+                    self.state.confirm = 0.0;
+                    self.refresh();
+                }
             }
             Action::LayoutTarget(target) => {
                 if self.screen() == Screen::PartitionLayout && self.state.raphael_layout.is_some() {
@@ -187,6 +259,14 @@ impl App {
                     (false, _) => self.state.wipe[k] = false,
                 }
                 self.refresh();
+            }
+            Action::PostInstallData | Action::PostInstallCache => {
+                let cache = action == Action::PostInstallCache;
+                if self.screen() == Screen::Installing && self.state.offers_post_install_wipe() && (!cache || self.state.cache_partition) {
+                    let i = usize::from(cache);
+                    self.state.post_install_wipe[i] = !self.state.post_install_wipe[i];
+                    self.refresh();
+                }
             }
             Action::Confirm(_) => self.say(l.pick(texts::toast::SLIDE_RIGHT), now),
             Action::Slider(_) | Action::Pattern => {}
@@ -345,6 +425,7 @@ impl App {
             }
             Action::ToggleBackupEncryption => self.state.encrypt_backup = !self.state.encrypt_backup,
             Action::BackupPart(SYSTEM_PART) if !self.state.system_backup_available => (),
+            Action::BackupPart(MEDIA_PART) if self.state.raphael_staging => (),
             Action::BackupImage(index) => {
                 if let Some((name, _, _)) = self.state.backup_images.get(index) {
                     if !self.state.backup_images_selected.remove(name) {
@@ -361,10 +442,12 @@ impl App {
                 self.state.backup_to = place;
                 self.refresh();
             }
-            // All a backup holds is ticked to restore at first.
+            // Preserve the ordinary group defaults, but require an explicit
+            // selection before overwriting radio identity or calibration.
             Action::OpenBackup(i) => {
                 let entry = self.state.backups[i].clone();
-                let parts = entry.restorable_parts(&self.state);
+                let mut parts = entry.restorable_parts(&self.state);
+                parts[EFS_PART] = false;
                 self.state.restore = Some((entry, parts));
                 self.state.restore_images.clear();
                 self.state.asking_delete = false;
@@ -373,7 +456,7 @@ impl App {
             Action::RestorePart(k) => {
                 let (_, parts) = self.state.restore.as_mut().expect("the restore page shows a backup");
                 parts[k].toggle();
-                self.state.restore_images.retain(|name| !skyward_backup::raphael_image_conflicts(name, parts[0], parts[SYSTEM_PART]));
+                self.state.restore_images.retain(|name| !skyward_backup::raphael_image_conflicts(name, parts[0], parts[SYSTEM_PART], parts[EFS_PART]));
                 self.refresh();
             }
             Action::RestoreImage(index) => {
@@ -381,8 +464,9 @@ impl App {
                 if let Some(name) = entry.restorable_images(&self.state).get(index).map(|name| (*name).to_owned()) {
                     if !self.state.restore_images.remove(&name) {
                         let (_, parts) = self.state.restore.as_mut().expect("the restore page shows a backup");
-                        if skyward_backup::raphael_image_conflicts(&name, true, false) { parts[0] = false; }
-                        if skyward_backup::raphael_image_conflicts(&name, false, true) { parts[SYSTEM_PART] = false; }
+                        if skyward_backup::raphael_image_conflicts(&name, true, false, false) { parts[0] = false; }
+                        if skyward_backup::raphael_image_conflicts(&name, false, true, false) { parts[SYSTEM_PART] = false; }
+                        if skyward_backup::raphael_image_conflicts(&name, false, false, true) { parts[EFS_PART] = false; }
                         self.state.restore_images.insert(name);
                     }
                 }
@@ -876,6 +960,12 @@ impl App {
         Vec::new()
     }
 
+    fn root_module_change(&self, action: ModuleAction) -> Option<Effect> {
+        let module = self.state.selected_root_module()?;
+        self.state.can_change_root_module(module, action)
+            .then(|| Effect::ChangeRootModule { id: module.id.clone(), action })
+    }
+
     /// What a swipe-to-confirm control slid to its end does.
     pub(super) fn confirmed(&mut self, which: Confirm, now: u64) -> Vec<Effect> {
         self.confirmed_with_password(which, None, now)
@@ -913,6 +1003,30 @@ impl App {
         let (l, mut fx) = (self.state.lang, Vec::new());
         match which {
             Confirm::Reboot => fx.push(Effect::Reboot(TARGETS[self.state.reboot])),
+            Confirm::PatchBoot | Confirm::RestoreBoot => {
+                let restore = which == Confirm::RestoreBoot;
+                if self.screen() == Screen::RootProvider(RootProvider::Magisk)
+                    && if restore { self.state.can_restore_boot() } else { self.state.can_patch_boot() }
+                {
+                    fx.push(Effect::RootBoot { restore });
+                }
+            }
+            Confirm::RemoveRootModule => {
+                if self.screen() == Screen::RootModule
+                    && let Some(effect) = self.root_module_change(ModuleAction::Remove)
+                {
+                    fx.push(effect);
+                }
+            }
+            Confirm::BootSwitch => {
+                if self.screen() == Screen::BootSwitch && self.state.raphael_boot_switch
+                    && let Some(target) = self.state.boot_target.take()
+                    && let Some(profile) = self.state.boot_catalog.profiles.get(target)
+                {
+                    fx.push(Effect::BootSwitch(profile.name.clone()));
+                    self.refresh();
+                }
+            }
             Confirm::SwitchLayout => {
                 if self.screen() == Screen::PartitionLayout && let Some(current) = self.state.raphael_layout {
                     let mask = self.state.layout_resize_mask();
@@ -934,6 +1048,15 @@ impl App {
                 match chosen.is_empty() {
                     true => self.say(l.pick(texts::toast::CHOOSE_WIPE), now),
                     false => fx.push(Effect::Wipe(chosen)),
+                }
+            }
+            Confirm::PostInstallWipe => {
+                if self.screen() == Screen::Installing && self.state.offers_post_install_wipe() {
+                    let [data, cache] = self.state.post_install_wipe;
+                    let cache = cache && self.state.cache_partition;
+                    if data || cache {
+                        fx.push(Effect::PostInstallWipe { data, cache });
+                    }
                 }
             }
             Confirm::Install | Confirm::InstallWipe => {
@@ -998,7 +1121,7 @@ impl App {
                 let available = entry.restorable_images(&self.state);
                 let images = &self.state.restore_images;
                 if parts.iter().zip(allowed).any(|(&chosen, allowed)| chosen && !allowed)
-                    || images.iter().any(|name| !available.contains(&name.as_str()) || skyward_backup::raphael_image_conflicts(name, parts[0], parts[SYSTEM_PART])) {
+                    || images.iter().any(|name| !available.contains(&name.as_str()) || skyward_backup::raphael_image_conflicts(name, parts[0], parts[SYSTEM_PART], parts[EFS_PART])) {
                     self.say(l.pick(texts::restore::STOCK_NOTE), now);
                 } else if !parts.contains(&true) && images.is_empty() {
                     self.say(l.pick(texts::toast::CHOOSE_RESTORE), now);

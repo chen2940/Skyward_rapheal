@@ -13,6 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 static HELPER: Mutex<Option<Child>> = Mutex::new(None);
+// Teardown must drain even a queued prewarm before releasing its mounts.
+static PREWARM: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 const STOP_TIMEOUT: Duration = Duration::from_secs(3);
 const LOG: &str = "/skyward/run/raphael-keys.log";
 const BY_NAME: &str = "/dev/block/bootdevice/by-name";
@@ -115,28 +117,74 @@ pub fn private_mounts() -> std::io::Result<()> {
 
 pub struct Services;
 
-fn modern_sdk() -> Result<Option<u32>> {
-    if skyward_sys::prop("ro.product.device").as_deref() != Some("raphael")
-        || !Path::new("/vendor/bin/hw/android.hardware.keymaster@4.1-service-qti").is_file()
-        || Path::new("/vendor/bin/hw/android.hardware.keymaster@4.0-service-qti").is_file()
-    {
+fn modern_profile() -> Result<Option<(u32, &'static str)>> {
+    use crate::raphael_key_profile::{self as profile, KM40, KM41};
+    if skyward_sys::prop("ro.product.device").as_deref() != Some("raphael") {
         return Ok(None);
     }
+    let has_40 = Path::new(KM40).is_file();
+    let has_41 = Path::new(KM41).is_file();
+    if !has_40 && !has_41 { return Ok(None); }
     let table = skyward_block::fstab::read("/data")?;
-    if !table.iter().any(|entry| {
-        entry.extra("metadata_encryption") == Some("aes-256-xts:wrappedkey_v0")
-            && entry.extra("fileencryption").is_some_and(|mode| mode.split('+').any(|flag| flag == "wrappedkey_v0"))
-    }) {
+    if !profile::encrypted_data(&table) {
         return Ok(None);
     }
-    let system = fs::read_to_string("/system_root/system/build.prop").context("read the ROM's Keymaster runtime version")?;
-    let sdk = system.lines().find_map(|line| line.strip_prefix("ro.system.build.version.sdk="))
-        .or_else(|| system.lines().find_map(|line| line.strip_prefix("ro.build.version.sdk=")))
-        .context("the ROM does not declare its Android SDK")?.trim().parse()?;
-    Ok(Some(sdk))
+    let system = fs::read_to_string("/system_root/system/build.prop");
+    // Keep the previous wrapped-key path and its diagnostic if System is missing.
+    let previous = has_41 && profile::previous_wrapped_profile(has_40, &table);
+    let sdk = match system {
+        Ok(props) => profile::android_sdk(&props),
+        Err(err) if previous => return Err(err).context("read the ROM's SDK from /system_root/system/build.prop"),
+        Err(_) => None,
+    };
+    if previous && sdk.is_none() {
+        anyhow::bail!("the installed ROM does not declare a valid Android SDK");
+    }
+    let Some(sdk) = sdk.filter(|&sdk| sdk >= 31 || previous) else { return Ok(None) };
+    let (mut declares_40, mut declares_41) = (false, false);
+    if has_40 && has_41 {
+        for path in ["/vendor/etc/init", "/odm/etc/init"] {
+            for entry in fs::read_dir(path).into_iter().flatten().flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "rc") && path.is_file()
+                    && let Ok(init) = fs::read_to_string(path)
+                {
+                    for hal in profile::declared_hal(&init) {
+                        declares_40 |= hal == KM40;
+                        declares_41 |= hal == KM41;
+                    }
+                }
+            }
+        }
+    }
+    Ok(profile::select_hal(has_40, has_41, declares_40, declares_41).map(|hal| (sdk, hal)))
 }
 
 impl Services {
+    pub fn for_device(cfg: &skyward_config::DeviceConfig) -> Option<Self> {
+        (cfg.device.codename == "raphael" && (cfg.raphael_retrofit || crate::standalone::enabled(cfg))).then_some(Self)
+    }
+
+    pub fn prewarm(modern_only: bool) -> Result<()> {
+        let mut pending = PREWARM.lock().map_err(|_| anyhow::anyhow!("Raphael Keymaster prewarm lock was poisoned"))?;
+        if pending.as_ref().is_some_and(|thread| !thread.is_finished()) {
+            return Ok(());
+        }
+        *pending = Some(thread::Builder::new().name("raphael-keywarm".into()).spawn(move || {
+            let start = || -> Result<()> {
+                if !modern_only || modern_profile()?.is_some() {
+                    let _ = skyward_sys::kmsg("Raphael Keymaster prewarm starting");
+                    Self::ensure_started()?;
+                }
+                Ok(())
+            };
+            if let Err(error) = start() {
+                let _ = skyward_sys::kmsg(&format!("Raphael Keymaster prewarm unavailable; decryption can retry: {error:#}"));
+            }
+        }).context("start Raphael Keymaster prewarm thread")?);
+        Ok(())
+    }
+
     pub fn ensure_started() -> Result<()> {
         let mut helper = HELPER.lock().map_err(|_| anyhow::anyhow!("Raphael Keymaster service lock was poisoned"))?;
         if let Some(child) = helper.as_mut() {
@@ -151,18 +199,18 @@ impl Services {
         command.args(["-c", include_str!("raphael_keys.sh"), "raphael-keys"])
             .process_group(0).stdin(Stdio::null()).stdout(log.try_clone()?).stderr(log.try_clone()?);
         let parent = std::process::id() as libc::pid_t;
-        let modern = modern_sdk()?.is_some();
-        if modern {
+        command.arg("--parent").arg(parent.to_string());
+        if let Some((_, hal)) = modern_profile()? {
             stop_recovery_hal()?;
             stop_init_service("keystore2")?;
-            command.arg("--modern").arg(parent.to_string());
+            command.arg("--modern").arg(hal);
         } else if let Err(error) = old_system_args(&mut command) {
             use std::io::Write;
             let _ = writeln!(&log, "Raphael expanded layout probe failed: {error:#}");
         }
         unsafe {
             command.pre_exec(move || {
-                if (!modern && libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) < 0) || libc::getppid() != parent {
+                if libc::getppid() != parent {
                     return Err(std::io::Error::other("could not bind Keymaster services to recovery"));
                 }
                 private_mounts()
@@ -173,6 +221,10 @@ impl Services {
     }
 
     pub fn stop() -> Result<()> {
+        let mut pending = PREWARM.lock().map_err(|_| anyhow::anyhow!("Raphael Keymaster prewarm lock was poisoned"))?;
+        if let Some(thread) = pending.take() && thread.join().is_err() {
+            let _ = skyward_sys::kmsg("Raphael Keymaster prewarm thread panicked");
+        }
         let mut helper = HELPER.lock().map_err(|_| anyhow::anyhow!("Raphael Keymaster service lock was poisoned"))?;
         if let Some(child) = helper.as_mut() {
             stop_child(child).context("stop the stock Raphael Keymaster services")?;
@@ -252,6 +304,7 @@ fn stop_init_service(service: &str) -> Result<()> {
 
 pub fn with_binder<T>(work: impl FnOnce(&Binder) -> Result<T>) -> Result<T, String> {
     (|| {
+        Services::ensure_started()?;
         let helper = HELPER.lock().map_err(|_| anyhow::anyhow!("Raphael Keymaster service lock was poisoned"))?;
         let pid = helper.as_ref().context("the Raphael Keymaster services were not started")?.id();
         let root = format!("/proc/{pid}/root");
@@ -275,14 +328,7 @@ pub fn with_binder<T>(work: impl FnOnce(&Binder) -> Result<T>) -> Result<T, Stri
 }
 
 pub fn modern_key_sdk() -> Result<Option<u32>, String> {
-    modern_sdk().map_err(|error| format!("{error:#}"))
-}
-
-pub fn prewarm_modern() -> Result<()> {
-    if modern_sdk()?.is_some() {
-        Services::ensure_started()?;
-    }
-    Ok(())
+    modern_profile().map(|profile| profile.map(|(sdk, _)| sdk)).map_err(|error| format!("{error:#}"))
 }
 
 pub fn with_modern_keys<T>(sdk: u32, work: impl FnOnce(&KeyMint) -> Result<T>) -> Result<T, String> {

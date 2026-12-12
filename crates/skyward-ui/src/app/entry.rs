@@ -83,14 +83,8 @@ impl App {
         }
     }
 
-    pub fn aera_review(&mut self, title: String, version: String) {
-        self.review_aera(title, version, false);
-    }
-
-    pub fn review_aera(&mut self, title: String, version: String, browser: bool) {
-        self.state.aera = Some(AeraPage { title, body: version, ..Default::default() });
-        self.state.aera_review = true;
-        self.state.aera_browser_review = browser;
+    pub fn open_aera(&mut self, page: AeraPage) {
+        self.state.aera = Some(page);
         self.state.aera_browser = None;
         self.open(Screen::Aera);
     }
@@ -98,7 +92,6 @@ impl App {
     pub fn aera_page(&mut self, page: AeraPage) {
         if self.screen() != Screen::Aera { return }
         self.state.aera = Some(page);
-        self.state.aera_review = false;
         self.refresh();
     }
 

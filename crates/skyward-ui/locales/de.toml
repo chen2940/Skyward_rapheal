@@ -10,6 +10,18 @@ lowercase_after_first = false
 day = "{d}. {month} {year}"
 at = "{date}, {clock}"
 
+lock = "{date} · {weekday}"
+swipe_to_unlock = "Zum Entsperren nach oben wischen"
+
+[date.weekday]
+monday = "Montag"
+tuesday = "Dienstag"
+wednesday = "Mittwoch"
+thursday = "Donnerstag"
+friday = "Freitag"
+saturday = "Samstag"
+sunday = "Sonntag"
+
 [date.month]
 january = "Januar"
 february = "Februar"
@@ -682,6 +694,7 @@ checking = "Wird geprüft"
 to_see_files = "Entschlüsseln, um die Dateien zu sehen"
 
 [install]
+verify_signatures = "Zip-Signaturen prüfen"
 current_system = "Aktuelles System"
 security_patch = "Sicherheitspatch"
 slot_detail = "{slot}, ein Systemupdate wird in Slot {other} installiert"

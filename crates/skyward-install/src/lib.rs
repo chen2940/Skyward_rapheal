@@ -74,6 +74,10 @@ pub struct Options {
     /// This recovery goes back into the recovery partitions an install
     /// writes over.
     pub keep: bool,
+    /// Verify the whole-file signature of Android OTA and script ZIPs.
+    pub check_signature: bool,
+    /// Use the original Raphael Recovery trust store rather than the base ramdisk's.
+    pub raphael_ota_keys: bool,
     /// Prepare the read-only system alias for Magisk on Raphael retrofit.
     /// Presence of this callback also enables retrofit package and image handling.
     pub prepare_raphael_system: Option<fn() -> anyhow::Result<RaphaelSystem>>,
@@ -249,10 +253,10 @@ pub enum Refusal {
     Pending(SnapshotState),
     /// The computer's adb is too old to send a package a block at a time.
     OldHost,
-    /// A zip with an install script that has no signature of the whole of
+    /// An install ZIP that has no signature of the whole of
     /// it, where the screen asked for one.
     Unsigned,
-    /// A zip with an install script whose signature was made with none of
+    /// An install ZIP whose signature was made with none of
     /// the phone's update keys, or not of the zip as it is, where the
     /// screen asked for one made with them.
     Unverified,

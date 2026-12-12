@@ -2,22 +2,32 @@ use crate::canvas::Canvas;
 use anyhow::Result;
 
 #[cfg(any(target_os = "android", test))]
-#[derive(Default)]
-struct DamageHistory {
-    viewport: Option<crate::geom::Rect>,
-    current: [bool; 3],
+struct DamageHistory([PendingDamage; 3]);
+
+#[cfg(any(target_os = "android", test))]
+#[derive(Clone, Copy)]
+enum PendingDamage { Clean, Partial(crate::geom::Rect), Full }
+
+#[cfg(any(target_os = "android", test))]
+impl Default for DamageHistory {
+    fn default() -> Self { Self([PendingDamage::Full; 3]) }
 }
 
 #[cfg(any(target_os = "android", test))]
 impl DamageHistory {
     fn update(&mut self, slot: usize, damage: Option<crate::geom::Rect>) -> Option<crate::geom::Rect> {
-        if damage.is_none() || self.viewport != damage {
-            self.viewport = damage;
-            self.current = [false; 3];
+        // Each back buffer must catch up with all damage since its last use.
+        for pending in &mut self.0 {
+            *pending = match (*pending, damage) {
+                (PendingDamage::Full, _) | (_, None) => PendingDamage::Full,
+                (PendingDamage::Clean, Some(new)) => PendingDamage::Partial(new),
+                (PendingDamage::Partial(old), Some(new)) => PendingDamage::Partial(old.union(new)),
+            };
         }
-        let partial = self.current[slot];
-        self.current[slot] = true;
-        damage.filter(|_| partial)
+        match std::mem::replace(&mut self.0[slot], PendingDamage::Clean) {
+            PendingDamage::Partial(rect) => Some(rect),
+            _ => None,
+        }
     }
 }
 
@@ -36,9 +46,27 @@ fn viewport_damage_requires_current_chrome_in_each_buffer() {
     assert_eq!(history.update(0, None), None);
     assert_eq!(history.update(1, viewport), None);
     let clipped = Some(Rect::new(10.0, 100.0, 300.0, 300.0));
-    assert_eq!(history.update(1, clipped), None);
     assert_eq!(history.update(1, clipped), clipped);
     assert_eq!(history.update(2, clipped), None);
+    assert_eq!(history.update(0, clipped), viewport);
+}
+
+#[cfg(test)]
+#[test]
+fn moving_damage_catches_up_every_back_buffer() {
+    use crate::geom::Rect;
+    let mut history = DamageHistory::default();
+    for slot in 0..3 { assert_eq!(history.update(slot, None), None); }
+    // Establish current chrome in the remaining two buffers.
+    let a = Rect::new(10.0, 20.0, 30.0, 20.0);
+    let b = Rect::new(20.0, 5.0, 25.0, 20.0);
+    let c = Rect::new(50.0, 20.0, 10.0, 50.0);
+    assert_eq!(history.update(0, Some(a)), None);
+    assert_eq!(history.update(1, Some(a)), None);
+    assert_eq!(history.update(2, Some(a)), Some(a));
+    assert_eq!(history.update(0, Some(b)), Some(a.union(b)));
+    assert_eq!(history.update(1, Some(c)), Some(a.union(b).union(c)));
+    assert_eq!(history.update(2, Some(c)), Some(b.union(c)));
 }
 
 /// A present target. The device backend scans out through KMS; the host
@@ -906,7 +934,7 @@ pub mod kms {
         /// A display turned off comes on again with the frame, in the
         /// panel's preferred mode, as it first came up.
         fn present(&mut self, canvas: &Canvas) -> Result<()> {
-            self.present_damage(canvas, None)
+            self.present_damage(canvas, None).map(|_| ())
         }
 
         fn settle(&mut self) -> Result<()> {
@@ -919,10 +947,11 @@ pub mod kms {
     }
 
     impl KmsSurface {
-        pub fn present_damage(&mut self, canvas: &Canvas, damage: Option<crate::geom::Rect>) -> Result<()> {
+        pub fn present_damage(&mut self, canvas: &Canvas, damage: Option<crate::geom::Rect>) -> Result<(std::time::Duration, std::time::Duration)> {
             if (canvas.w, canvas.h) != (self.w, self.h) {
                 return Err(anyhow!("canvas {}x{} does not match the display {}x{}", canvas.w, canvas.h, self.w, self.h));
             }
+            let start = std::time::Instant::now();
             let damage = self.damage.update(self.back, damage.filter(|rect| self.power == Power::On && rect.w > 0.0 && rect.h > 0.0));
             let (left, top, right, bottom) = damage.map_or((0, 0, self.w as usize, self.h as usize), |rect| (
                 (rect.x.round() as usize).min(self.w as usize),
@@ -947,6 +976,7 @@ pub mod kms {
                     }
                 }
             }
+            let copied = start.elapsed();
             let mut req = atomic::AtomicModeReq::new();
             for &(plane, fb_prop) in &self.planes {
                 req.add_property(plane, fb_prop, property::Value::Framebuffer(Some(buf.fb)));
@@ -979,7 +1009,7 @@ pub mod kms {
             self.power = Power::On;
             self.flipping = !self.synchronous;
             self.back = (self.back + 1) % self.bufs.len();
-            Ok(())
+            Ok((copied, start.elapsed().saturating_sub(copied)))
         }
 
     }

@@ -10,6 +10,18 @@ lowercase_after_first = false
 day = "{year}年{month}{d}日"
 at = "{date} {clock}"
 
+lock = "{date} {weekday}"
+swipe_to_unlock = "上にスワイプしてロック解除"
+
+[date.weekday]
+monday = "月曜日"
+tuesday = "火曜日"
+wednesday = "水曜日"
+thursday = "木曜日"
+friday = "金曜日"
+saturday = "土曜日"
+sunday = "日曜日"
+
 [date.month]
 january = "1月"
 february = "2月"
@@ -677,6 +689,7 @@ checking = "確認中"
 to_see_files = "復号するとデバイス内のファイルを表示できます"
 
 [install]
+verify_signatures = "zip の署名を検証"
 current_system = "現在のシステム"
 security_patch = "セキュリティパッチ"
 slot_detail = "{slot}、システムアップデートはスロット {other} にインストール"

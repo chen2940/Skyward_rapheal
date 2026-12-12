@@ -9,11 +9,19 @@ pub struct AeraPage {
     pub status: String,
     pub buttons: Vec<(u32, String, bool)>,
     pub metrics: Vec<(u32, String, String)>,
+    pub back_action: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AeraCatalogEntry {
+    pub name: String,
+    pub details: String,
+    pub launchable: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AeraCatalog {
-    pub plugins: Vec<(String, String)>,
+    pub plugins: Vec<AeraCatalogEntry>,
     pub rejected: usize,
     pub truncated: bool,
 }
@@ -63,8 +71,15 @@ pub struct State {
     /// A computer connected over USB is offered internal storage.
     pub file_transfer: bool,
     pub reboot: usize,
+    pub raphael_boot_switch: bool,
+    pub boot_catalog: BootCatalog,
+    pub root: RootState,
+    pub boot_discovering: bool,
+    pub boot_target: Option<usize>,
+    pub boot_switch_recovery_only: bool,
     /// What the wipe page has chosen, by place in [`WIPES`].
     pub wipe: [bool; WIPES.len()],
+    pub(crate) post_install_wipe: [bool; 2],
     /// The phone has a cache partition, which the wipe page then offers.
     pub cache_partition: bool,
     /// How many folders of its own the phone keeps logs in on the data
@@ -86,6 +101,7 @@ pub struct State {
     /// Skyward goes back into the recovery partitions an install writes
     /// over.
     pub keep_recovery: bool,
+    pub check_signature: bool,
     /// How Skyward went back into the recovery partitions the install
     /// wrote over, where it did.
     pub reflash: Option<Reflash>,
@@ -106,6 +122,8 @@ pub struct State {
     pub layout_resize: [bool; 2],
     pub layout_resize_choices: [Option<bool>; 2],
     pub layout_resize_valid: [bool; 4],
+    /// Recovery is using its own storage because Android media does not exist yet.
+    pub raphael_staging: bool,
     /// Where a backup goes.
     pub backup_to: Place,
     pub compress: bool,
@@ -186,10 +204,12 @@ pub struct State {
     /// The text file the editor page shows, as typed so far.
     pub editor: Option<Editor>,
     pub aera: Option<AeraPage>,
-    pub aera_review: bool,
-    pub aera_browser_review: bool,
+    pub allow_aera_plugins: bool,
+    pub allow_unofficial_aera_plugins: bool,
     pub aera_browser: Option<AeraBrowser>,
     pub aera_catalog: Option<Result<AeraCatalog, String>>,
+    pub aera_font: Option<String>,
+    pub aera_font_selection: Option<crate::settings::SavedAeraFont>,
     pub media: Option<crate::media::View>,
     pub(crate) audio: Option<audio::Audio>,
     /// Deleting the entry the file page shows, or the backup the restore
@@ -267,7 +287,14 @@ impl Default for State {
             media_volume: 1.0,
             file_transfer: false,
             reboot: 0,
+            raphael_boot_switch: false,
+            boot_catalog: BootCatalog::default(),
+            root: RootState::default(),
+            boot_discovering: false,
+            boot_target: None,
+            boot_switch_recovery_only: false,
             wipe: [false; WIPES.len()],
+            post_install_wipe: [false; 2],
             cache_partition: false,
             phone_logs: 0,
             pattern: Vec::new(),
@@ -278,6 +305,7 @@ impl Default for State {
             script_output: Vec::new(),
             recovery_partitions: false,
             keep_recovery: true,
+            check_signature: false,
             reflash: None,
             mounts: Ok(Vec::new()),
             mount_failure: None,
@@ -293,6 +321,7 @@ impl Default for State {
             layout_resize: [false; 2],
             layout_resize_choices: [None; 2],
             layout_resize_valid: [false; 4],
+            raphael_staging: false,
             backup_to: Place::Storage,
             compress: false,
             verify: true,
@@ -334,10 +363,12 @@ impl Default for State {
             new_name: String::new(),
             editor: None,
             aera: None,
-            aera_review: false,
-            aera_browser_review: false,
+            allow_aera_plugins: false,
+            allow_unofficial_aera_plugins: false,
             aera_browser: None,
             aera_catalog: None,
+            aera_font: None,
+            aera_font_selection: None,
             media: None,
             audio: None,
             asking_delete: false,

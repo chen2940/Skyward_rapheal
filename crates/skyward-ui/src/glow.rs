@@ -155,6 +155,10 @@ impl GlowClock {
         }
     }
 
+    pub fn resume_at(&mut self, now: u64) {
+        self.last = now;
+    }
+
     fn step(&mut self, dt: f32) {
         let g = self.look;
         self.clock += dt * self.dir;
@@ -400,6 +404,34 @@ pub fn paint(out: &mut Canvas, field: &Field, fade: f32, layer: &Layer, dither: 
                     lay_span(px, &src[x0..x1]);
                 }
                 _ => field_span(px, &noise[x0..x1], x0, field.cell, &start, &step, shade),
+            }
+        }
+    }
+}
+
+/// With the field fully faded, keep the same card blending without
+/// sampling the field or running its interpolator on every pixel.
+pub fn paint_flat(out: &mut Canvas, bg: Rgba, layer: &Layer) {
+    let w = out.w as usize;
+    assert!(out.whole() && layer.canvas.whole());
+    let bg = [bg.r, bg.g, bg.b, 255];
+    for (y, row) in out.data.chunks_exact_mut(w * 4).enumerate() {
+        let row = row.as_chunks_mut::<4>().0;
+        let Some(p) = usize::try_from(y as isize + layer.offset).ok().filter(|&p| p < layer.runs.len()) else {
+            row.fill(bg);
+            continue;
+        };
+        let src = layer.canvas.data[p * w * 4..(p + 1) * w * 4].as_chunks::<4>().0;
+        for run in &layer.runs[p] {
+            let (x0, x1) = (run.x0 as usize, run.x1 as usize);
+            let px = &mut row[x0..x1];
+            match run.cover {
+                Cover::Solid => px.copy_from_slice(&src[x0..x1]),
+                Cover::Clear => px.fill(bg),
+                Cover::Partial => {
+                    px.fill(bg);
+                    lay_span(px, &src[x0..x1]);
+                }
             }
         }
     }
@@ -651,5 +683,24 @@ mod tests {
         assert!(gone.rgb.iter().all(|c| c.iter().all(|&v| (v - 243.0).abs() < 1e-3)));
         let top = full.rgb[full.cols * 10 + full.cols / 2];
         assert!(top.iter().any(|&v| (v - 243.0).abs() > 10.0), "colour at the top: {top:?}");
+    }
+
+    #[test]
+    fn faded_field_fast_path_preserves_card_compositing() {
+        let (w, h) = (80, 100);
+        let bg = Rgba::rgb(235, 241, 252);
+        let mut cards = Canvas::new(w, h);
+        cards.fill_round_rect(8.0, 6.0, 50.0, 70.0, 11.0, Rgba::rgb(123, 44, 78));
+        cards.fill_round_rect(35.0, 30.0, 40.0, 60.0, 12.0, Rgba::rgb(34, 120, 179).with_alpha(128));
+        let runs = cards.runs();
+        let field = sample(&GlowClock::new(&LIGHT, 0), w as usize, h as usize, 24, 0.54, bg, 0.0);
+        let dither = Dither::new(w as usize, h as usize);
+        let (mut old, mut new) = (Canvas::new(w, h), Canvas::new(w, h));
+        for offset in [-30, 0, 35] {
+            let layer = Layer { canvas: &cards, runs: &runs, offset };
+            paint(&mut old, &field, 0.0, &layer, &dither);
+            paint_flat(&mut new, bg, &layer);
+            assert!(old.data == new.data);
+        }
     }
 }

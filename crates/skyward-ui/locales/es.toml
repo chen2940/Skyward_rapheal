@@ -10,6 +10,18 @@ lowercase_after_first = true
 day = "{d} de {month} de {year}"
 at = "{date}, {clock}"
 
+lock = "{date} · {weekday}"
+swipe_to_unlock = "Desliza hacia arriba para desbloquear"
+
+[date.weekday]
+monday = "lunes"
+tuesday = "martes"
+wednesday = "miércoles"
+thursday = "jueves"
+friday = "viernes"
+saturday = "sábado"
+sunday = "domingo"
+
 [date.month]
 january = "enero"
 february = "febrero"
@@ -687,6 +699,7 @@ checking = "Comprobando"
 to_see_files = "Descifra para ver los archivos del teléfono"
 
 [install]
+verify_signatures = "Verificar firmas de zips"
 current_system = "Sistema actual"
 security_patch = "Parche de seguridad"
 slot_detail = "{slot}, y una actualización del sistema se instala en la ranura {other}"

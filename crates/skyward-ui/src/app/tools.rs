@@ -314,27 +314,58 @@ mod tests {
     }
 
     #[test]
-    fn aera_requires_a_separate_root_confirmation() {
-        use crate::app::{AeraCatalog, AeraPage, Data};
+    fn aera_uses_settings_instead_of_launch_confirmation() {
+        use crate::{app::{AeraCatalog, AeraCatalogEntry, AeraPage, Switch}, widgets::Glyph};
         let mut app = App::new(Screen::Tools, W, H, PPD);
         let (fonts, device) = (fonts(), info());
         assert!(tap(&mut app, &fonts, &device, Action::OpenAeraCatalog).is_empty());
         assert_eq!(app.screen(), Screen::AeraCatalog);
         assert!(app.act(Action::ScanAera, 0).is_empty());
-        assert!(app.frame(&fonts, &device).hits.is_empty());
-        app.state.data = Data::Open;
-        assert_eq!(app.act(Action::ScanAera, 1), vec![Effect::ScanAera]);
-        app.set_aera_catalog(Ok(AeraCatalog { plugins: vec![("Example".into(), "1.0".into())], ..Default::default() }));
-        assert!(app.act(Action::SelectAera(1), 2).is_empty());
-        assert_eq!(tap(&mut app, &fonts, &device, Action::SelectAera(0)), vec![Effect::SelectAera(0)]);
+        assert!(app.frame(&fonts, &device).button.is_none());
+        app.data_waiting(None);
+        assert!(app.act(Action::ScanAera, 1).is_empty());
+        assert!(app.act(Action::SelectAera(0), 1).is_empty());
+        assert!(tap(&mut app, &fonts, &device, Action::Open(Screen::AeraSettings)).is_empty());
+        assert_eq!(app.screen(), Screen::AeraSettings);
+        assert!(app.act(Action::Toggle(Switch::UnofficialAeraPlugins), 2).is_empty());
+        assert!(!app.state.allow_unofficial_aera_plugins);
+        assert!(tap(&mut app, &fonts, &device, Action::Toggle(Switch::AeraPlugins)).is_empty());
+        assert!(tap(&mut app, &fonts, &device, Action::Toggle(Switch::UnofficialAeraPlugins)).is_empty());
+        assert!(app.state.allow_unofficial_aera_plugins);
+        assert_eq!(app.key(Key::Back, 30), vec![Effect::ScanAera]);
+        assert_eq!(app.frame(&fonts, &device).button, Some((Glyph::Refresh, Action::ScanAera)));
+        assert_eq!(tap_button(&mut app, &fonts, &device, 1000), vec![Effect::ScanAera]);
+        app.set_aera_catalog(Ok(AeraCatalog { plugins: vec![
+            AeraCatalogEntry { name: "Legacy".into(), details: "Unsupported".into(), launchable: false },
+            AeraCatalogEntry { name: "Example".into(), details: "1.0".into(), launchable: true },
+        ], ..Default::default() }));
+        assert!(app.act(Action::SelectAera(0), 1000).is_empty());
+        assert!(!app.frame(&fonts, &device).hits.iter().any(|hit| hit.action == Action::SelectAera(0)));
+        assert!(app.act(Action::SelectAera(2), 1000).is_empty());
+        assert_eq!(tap(&mut app, &fonts, &device, Action::SelectAera(1)), vec![Effect::SelectAera(1)]);
+        app.open_aera(AeraPage { buttons: vec![(42, "Example".into(), false)], back_action: Some(42), ..Default::default() });
+        assert_eq!(app.screen(), Screen::Aera);
+        assert_eq!(tap(&mut app, &fonts, &device, Action::AeraButton(42)), vec![Effect::AeraButton(42)]);
+        assert_eq!(app.edge_back(1100), vec![Effect::AeraButton(42)]);
+        assert_eq!(app.screen(), Screen::Aera);
+        assert_eq!(app.key(Key::Back, 1200), vec![Effect::CloseAera]);
         assert_eq!(app.screen(), Screen::AeraCatalog);
-        app.aera_review("Example".into(), "1.0".into());
-        assert_eq!(app.act(Action::StartAera, 10), vec![Effect::StartAera]);
-        assert!(app.act(Action::AeraButton(42), 15).is_empty());
-        app.aera_page(AeraPage::default());
-        assert!(app.act(Action::StartAera, 20).is_empty());
-        assert_eq!(app.key(Key::Back, 30), vec![Effect::CloseAera]);
-        assert_eq!(app.screen(), Screen::AeraCatalog);
+    }
+
+    #[test]
+    fn aera_debug_settings_can_revoke_both_permissions_while_storage_is_locked() {
+        use crate::app::Switch;
+        let mut app = App::new(Screen::Settings, W, H, PPD);
+        let (fonts, device) = (fonts(), info());
+        assert!(!app.state.data.storage_open());
+        assert!(tap(&mut app, &fonts, &device, Action::Open(Screen::AeraSettings)).is_empty());
+        assert_eq!(app.screen(), Screen::AeraSettings);
+        app.act(Action::Toggle(Switch::AeraPlugins), 1);
+        app.act(Action::Toggle(Switch::UnofficialAeraPlugins), 2);
+        assert!(app.state.allow_unofficial_aera_plugins);
+        app.act(Action::Toggle(Switch::AeraPlugins), 3);
+        assert!(!app.state.allow_aera_plugins);
+        assert!(!app.state.allow_unofficial_aera_plugins);
     }
 
     #[test]
@@ -351,8 +382,7 @@ mod tests {
         use crate::app::AeraPage;
         use crate::pages::{self, Band, Ctx};
         let mut app = App::new(Screen::Files, W, H, PPD);
-        app.aera_review("Example".into(), "1.0".into());
-        app.aera_page(AeraPage {
+        app.open_aera(AeraPage {
             metrics: (1..=64).map(|id| (id, format!("Metric {id}"), "Value".into())).collect(),
             ..Default::default()
         });

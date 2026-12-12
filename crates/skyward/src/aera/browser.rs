@@ -1,7 +1,10 @@
 use anyhow::{Context, Result, ensure};
 #[path = "browser_downloads.rs"]
-mod downloads;
+pub(crate) mod downloads;
 use downloads::Downloads;
+#[cfg(any(target_os = "android", test))]
+#[path = "browser_audio.rs"]
+mod audio;
 use skyward_ui::{app::{BrowserDownload, WebInput}, media::BrowserFrame};
 use std::{
     io,
@@ -141,24 +144,56 @@ pub struct BrowserSession {
     retry_address: Option<String>,
     awaiting_retry_uri: bool,
     downloads: Option<Downloads>,
+    #[cfg(target_os = "android")]
+    audio: Option<audio::AudioBridge>,
+}
+
+#[cfg(any(target_os = "android", test))]
+fn stage_font(root: &std::path::Path, bytes: &[u8], family: &str) -> Result<()> {
+    use std::{fs, io::Write, os::unix::fs::{OpenOptionsExt, PermissionsExt}};
+
+    ensure!(!family.is_empty() && !family.chars().any(char::is_control), "invalid browser font family");
+    let family = family.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let directory = root.join("skyward-font");
+    fs::create_dir(&directory)?;
+    fs::set_permissions(&directory, fs::Permissions::from_mode(0o755))?;
+    let write = |name: &str, bytes: &[u8]| -> Result<()> {
+        let mut file = fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(directory.join(name))?;
+        file.write_all(bytes)?;
+        file.set_permissions(fs::Permissions::from_mode(0o644))?;
+        Ok(())
+    };
+    let extension = if bytes.starts_with(b"OTTO") { "otf" } else { "ttf" };
+    write(&format!("selected.{extension}"), bytes)?;
+    let mut config = String::from("<?xml version=\"1.0\"?>\n<!DOCTYPE fontconfig SYSTEM \"urn:fontconfig:fonts.dtd\">\n<fontconfig>\n  <include>/etc/fonts/fonts.conf</include>\n  <dir>/skyward-font</dir>\n");
+    for generic in ["sans-serif", "system-ui", "serif"] {
+        config.push_str(&format!("  <alias binding=\"strong\"><family>{generic}</family><prefer><family>{family}</family></prefer></alias>\n"));
+    }
+    config.push_str("</fontconfig>\n");
+    write("fonts.conf", config.as_bytes())
 }
 
 impl BrowserSession {
     #[cfg(target_os = "android")]
-    pub fn start(mut package: super::Package, dns: std::net::Ipv4Addr, retry_address: Option<String>) -> Result<Self> {
+    pub fn start(mut package: super::Package, dns: std::net::Ipv4Addr, retry_address: Option<String>, font: Option<(&[u8], &str)>, speaker_volume: Option<u8>) -> Result<Self> {
         const JAIL: &str = "/system/bin/skyward-aera-browser-jail";
         ensure!(package.plugin.kind == super::Kind::Browser && !dns.is_unspecified(), "invalid browser launch configuration");
         ensure!(std::path::Path::new(JAIL).is_file(), "AERA Browser isolation is not packaged in this Recovery");
         let meminfo = std::fs::read_to_string("/proc/meminfo")?;
         let available = meminfo.lines().find_map(|line| line.strip_prefix("MemAvailable:")
             .and_then(|text| text.split_whitespace().next()).and_then(|size| size.parse::<u64>().ok())).unwrap_or(0);
-        ensure!(available >= (package.plugin.expanded + SHARED as u64 + (256 << 20)).div_ceil(1024), "not enough available RAM for AERA Browser");
+        let font_bytes = font.map_or(0, |(bytes, _)| bytes.len() as u64);
+        ensure!(available >= (package.plugin.expanded + font_bytes + SHARED as u64 + (256 << 20)).div_ceil(1024), "not enough available RAM for AERA Browser");
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::Builder::new().prefix("skyward-aera-web-")
             .permissions(std::fs::Permissions::from_mode(0o700)).tempdir_in("/tmp")?;
         package.stage(root.path()).context("stage signed AERA Browser")?;
         let mut command = Command::new(JAIL);
         command.arg(root.path()).arg(dns.to_string());
+        if let Some((bytes, family)) = font {
+            stage_font(root.path(), bytes, family).context("stage the applied AERA font for the browser")?;
+            command.arg("--font");
+        }
         let storage = std::path::Path::new(skyward_crypto::data::SDCARD);
         let downloads = if !package.plugin.download_storage { None } else { match (|| {
             ensure!(skyward_block::mount::visible(storage)?.is_some_and(|volume| !volume.read_only),
@@ -171,7 +206,16 @@ impl BrowserSession {
                 None
             }
         } };
+        let audio = speaker_volume.filter(|_| package.plugin.official && package.plugin.audio_output
+            && std::path::Path::new(crate::media::PLAYER).is_file()).and_then(|volume| match audio::AudioBridge::start(volume) {
+            Ok(bridge) => Some(bridge),
+            Err(error) => {
+                let _ = skyward_sys::kmsg(&format!("AERA audio: cannot start bridge: {error}"));
+                None
+            }
+        });
         let mut session = Self::launch(command, root, downloads)?;
+        session.audio = audio;
         session.awaiting_retry_uri = retry_address.is_some();
         session.retry_address = retry_address;
         Ok(session)
@@ -216,7 +260,10 @@ impl BrowserSession {
         let child = command.spawn().context("start trusted AERA Browser launcher")?;
         Ok(Self { channel, frames, _root: root, child, reaped: false, closing: None,
             forced: false, started: Instant::now(), framed: false, sequence: 0,
-            report: ExitReport::default(), retry_address: None, awaiting_retry_uri: false, downloads })
+            report: ExitReport::default(), retry_address: None, awaiting_retry_uri: false, downloads,
+            #[cfg(target_os = "android")]
+            audio: None,
+        })
     }
 
     fn send(&self, bytes: [u8; PACKET]) -> io::Result<()> {
@@ -386,6 +433,8 @@ impl BrowserSession {
     pub fn close(&mut self) {
         if self.is_closing() || self.reaped { return; }
         self.closing = Some(Instant::now());
+        #[cfg(target_os = "android")]
+        if let Some(audio) = &self.audio { audio.stop(); }
         let _ = self.send(packet(11, 0, 0, 0, 0, ""));
     }
 
@@ -423,6 +472,21 @@ impl Drop for BrowserSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stages_selected_font_and_escaped_generic_family_aliases() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        stage_font(root.path(), b"OTTO example", "Example & <Family>")?;
+        let directory = root.path().join("skyward-font");
+        assert_eq!(std::fs::read(directory.join("selected.otf"))?, b"OTTO example");
+        let config = std::fs::read_to_string(directory.join("fonts.conf"))?;
+        assert!(config.contains("<include>/etc/fonts/fonts.conf</include>"));
+        assert!(config.contains("<dir>/skyward-font</dir>"));
+        assert!(config.contains("<family>sans-serif</family><prefer><family>Example &amp; &lt;Family&gt;</family>"));
+        assert!(stage_font(root.path(), b"OTTO other", "Other").is_err());
+        assert_eq!(std::fs::read(directory.join("selected.otf"))?, b"OTTO example");
+        Ok(())
+    }
 
     #[test]
     fn validates_worker_direction_geometry_and_sequence() -> Result<()> {

@@ -74,6 +74,15 @@ impl App {
         self.dirty = true;
     }
 
+    pub(super) fn edge_back(&mut self, now: u64) -> Vec<Effect> {
+        if self.screen() == Screen::Aera && self.state.allow_aera_plugins && self.state.data.storage_open()
+            && let Some(id) = self.state.aera.as_ref().and_then(|page| page.back_action)
+        {
+            return vec![Effect::AeraButton(id)];
+        }
+        self.back(now)
+    }
+
     /// Go back a page. Leaving the installing page stops what can be
     /// stopped; while a package is being read or written, the page stays.
     /// In the file manager, back climbs a folder until it reaches the root,
@@ -100,8 +109,6 @@ impl App {
         match left {
             Screen::Aera => {
                 self.state.aera = None;
-                self.state.aera_review = false;
-                self.state.aera_browser_review = false;
                 self.state.aera_browser = None;
                 fx.push(Effect::CloseAera);
             }
@@ -188,6 +195,9 @@ impl App {
             // partition may hold another filesystem, and what is to be done
             // to it is chosen afresh.
             Screen::PartWork => {
+                if self.state.boot_switch_recovery_only {
+                    return fx;
+                }
                 if self.state.part_work.as_ref().is_some_and(|w| w.kind == PartKind::SwitchLayout && w.outcome.is_some()) {
                     self.say(l.among("请先重启到恢复模式。", "請先重新啟動到復原模式。", "Restart into recovery first."), now);
                     return fx;
@@ -242,7 +252,7 @@ impl App {
                     self.say(l.pick(texts::toast::back::READING), now);
                     return fx;
                 }
-                Install::Updating { .. } | Install::Scripting { .. } => {
+                Install::Updating { .. } | Install::Scripting { .. } | Install::PatchingBoot => {
                     self.say(l.pick(texts::toast::back::INSTALLING), now);
                     return fx;
                 }
@@ -298,8 +308,12 @@ impl App {
         // coming back to the partitions after work on one, which may have
         // changed what it holds.
         match self.screen() {
+            Screen::RootModules if left == Screen::Decrypt => fx.push(Effect::ReadRootModules),
             Screen::Restore => fx.push(self.find_backups()),
+            Screen::BootSwitch => fx.push(Effect::ReadBootTargets),
             Screen::Wallpaper if left == Screen::Decrypt => fx.push(Effect::ReadWallpapers),
+            Screen::AeraCatalog if left == Screen::AeraSettings && self.state.allow_aera_plugins
+                && self.state.data.storage_open() => fx.push(Effect::ScanAera),
             Screen::Filesystem | Screen::Filesystems if left == Screen::PartWork => fx.push(Effect::ReadFilesystems),
             _ => {}
         }
@@ -316,6 +330,9 @@ impl App {
     /// how it learns which control a user's screen lock is answered with.
     pub(super) fn arrive_at(&mut self, s: Screen) -> Vec<Effect> {
         match s {
+            Screen::BootSwitch => vec![Effect::ReadBootTargets],
+            Screen::Root => vec![Effect::ReadRoot],
+            Screen::RootModules => vec![Effect::ReadRootModules],
             Screen::Wallpaper => vec![Effect::ReadWallpapers],
             Screen::Mount => vec![Effect::ReadMounts],
             Screen::Filesystems => vec![Effect::ReadFilesystems],

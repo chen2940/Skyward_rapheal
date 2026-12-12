@@ -253,7 +253,7 @@ pub fn select_raphael_layout(mut cfg: skyward_config::DeviceConfig) -> Result<sk
     Ok(cfg)
 }
 
-#[cfg(target_os = "android")]
+#[cfg(all(target_os = "android", test))]
 pub(crate) fn probe_raphael_layout() -> Result<(bool, bool)> {
     probe_raphael_layout_for_recovery(false)
 }
@@ -264,7 +264,7 @@ fn standalone_wlan(cfg: &skyward_config::DeviceConfig) -> bool {
 }
 
 #[cfg(target_os = "android")]
-fn probe_raphael_layout_for_recovery(allow_unavailable_rom: bool) -> Result<(bool, bool)> {
+pub(crate) fn probe_raphael_layout_for_recovery(allow_unavailable_rom: bool) -> Result<(bool, bool)> {
     use skyward_lp::raphael::{EXPANDED_CAPACITIES, LEGACY_CAPACITIES};
     use skyward_block::size_bytes;
     names_are_static(skyward_block::slot_suffix()?.as_deref(), present)?;
@@ -432,9 +432,9 @@ pub fn release_for_install() -> Result<()> {
 pub(crate) fn backup_names(boot: bool, system: bool, efs: bool) -> Vec<(skyward_backup::Part, &'static str)> {
     use skyward_backup::Part;
     [
-        (boot, Part::Boot, &["boot", "recovery", "dtbo", "vbmeta"][..]),
-        (system, Part::System, &["system", "vendor"][..]),
-        (efs, Part::Efs, &["modemst1", "modemst2", "fsg", "fsc", "persist"][..]),
+        (boot, Part::Boot, skyward_backup::RAPHAEL_BOOT),
+        (system, Part::System, skyward_backup::RAPHAEL_SYSTEM),
+        (efs, Part::Efs, skyward_backup::RAPHAEL_EFS),
     ]
     .into_iter()
     .filter(|(selected, _, _)| *selected)

@@ -85,7 +85,7 @@ mod tests {
         assert!(unlock(on_disk.clone(), Some("wrong password")).is_err());
         let (unlocked, key) = unlock(on_disk.clone(), Some(password))?;
         assert_eq!(unlocked, manifest);
-        let selected = unlocked.raphael_restore_images(crate::RAPHAEL_STANDARD_SLOT, &["boot".into()], false, false)?;
+        let selected = unlocked.raphael_restore_images(crate::RAPHAEL_STANDARD_SLOT, &["boot".into()], false, false, false)?;
         assert_eq!(selected[0], (&unlocked.items[0], crate::RaphaelImageTarget::Physical));
         let key = key.as_ref();
         for item in &unlocked.items {

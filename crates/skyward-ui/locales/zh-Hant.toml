@@ -10,6 +10,18 @@ lowercase_after_first = false
 day = "{year}年{month}{d}日"
 at = "{date} {clock}"
 
+lock = "{date} {weekday}"
+swipe_to_unlock = "向上滑動解鎖"
+
+[date.weekday]
+monday = "星期一"
+tuesday = "星期二"
+wednesday = "星期三"
+thursday = "星期四"
+friday = "星期五"
+saturday = "星期六"
+sunday = "星期日"
+
 [date.month]
 january = "1月"
 february = "2月"
@@ -677,6 +689,7 @@ checking = "正在驗證"
 to_see_files = "解密後可查看本機檔案"
 
 [install]
+verify_signatures = "驗證刷機包簽章"
 current_system = "目前系統"
 security_patch = "安全性修補程式"
 slot_detail = "{slot}，系統更新將安裝到槽位 {other}"

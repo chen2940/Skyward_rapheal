@@ -109,6 +109,15 @@ pub fn mah(uah: u64) -> String {
     format!("{}mAh", uah / 1000)
 }
 
+pub fn battery_capacity(l: Lang, b: &Battery) -> Option<(&'static str, String)> {
+    if let Some(design) = b.design.filter(|&v| v > 0) {
+        return Some((l.pick(texts::specs::BATTERY_CAPACITY), mah(design)));
+    }
+    b.full.filter(|&v| v > 0).map(|full| (
+        l.among("满充容量", "滿充容量", "Full charge capacity"), mah(full),
+    ))
+}
+
 pub fn charge(l: Lang, c: Charge) -> &'static str {
     l.pick(match c {
         Charge::Charging => texts::battery::CHARGING,
@@ -471,6 +480,7 @@ impl Verb {
             PartKind::Unshare => Verb::Unshare,
             PartKind::Repair => Verb::Repair,
             PartKind::Remake(_) | PartKind::SwitchLayout => Verb::Format,
+            PartKind::BootSwitch(_) => unreachable!("boot switching has its own progress page"),
         }
     }
 
@@ -655,6 +665,16 @@ pub fn utc_offset(unix: i64, zone: &TimeZone) -> String {
 pub fn date(l: Lang, unix: i64, zone: &TimeZone) -> String {
     let d = local(unix, zone);
     day(l, d.year().into(), d.month().into(), d.day().into())
+}
+
+/// The full local date with its weekday, as shown under the lock clock.
+pub fn lock_date(l: Lang, unix: i64, zone: &TimeZone) -> String {
+    use texts::date::weekday::*;
+    let d = local(unix, zone);
+    let weekday = [MONDAY, TUESDAY, WEDNESDAY, THURSDAY, FRIDAY, SATURDAY, SUNDAY]
+        [d.weekday().to_monday_zero_offset() as usize];
+    let date = day(l, d.year().into(), d.month().into(), d.day().into());
+    texts::date::lock(l, l.pick(weekday), date)
 }
 
 /// When a list entry last changed, as the stock file manager tells it
@@ -1235,7 +1255,7 @@ mod tests {
     // Xiaomi 13 Ultra battery as `skyward info` read it.
     #[test]
     fn battery_lines() {
-        let b = Battery {
+        let mut b = Battery {
             level: 100,
             charge: Charge::Full,
             temp: Some(338),
@@ -1253,8 +1273,14 @@ mod tests {
         assert_eq!([degrees(352), degrees(400), degrees(-5)], ["35.2", "40.0", "-0.5"], "to the tenth, a whole degree too");
         assert_eq!(wear(HANS, &b).unwrap(), "良好 · 剩余容量 93%");
         assert_eq!(wear(Lang::En, &b).unwrap(), "Good · Maximum capacity 93%");
-        assert_eq!(mah(b.design.unwrap()), "5500mAh");
+        assert_eq!(battery_capacity(Lang::En, &b), Some(("Battery capacity", "5500mAh".into())));
         assert_eq!(volts(b.voltage.unwrap()), "4.48V");
+        b.design = None;
+        b.full = Some(3_979_000);
+        assert_eq!(battery_capacity(HANS, &b), Some(("满充容量", "3979mAh".into())));
+        assert_eq!(wear(Lang::En, &b).as_deref(), Some("Good"));
+        b.full = None;
+        assert_eq!(battery_capacity(HANS, &b), None);
     }
 
     // Xiaomi 17 Ultra build and panel, as its stock settings print them.
@@ -1644,6 +1670,14 @@ mod tests {
         assert_eq!(term_end(HANS, &TermEnd::Exited(0)), "shell 已退出，退出码 0");
         assert_eq!(term_end(Lang::Hant, &TermEnd::Signalled(9)), "shell 已被訊號 9 終止");
         assert_eq!(term_end(Lang::En, &TermEnd::Exited(127)), "The shell exited with code 127");
+    }
+
+    #[test]
+    fn lock_date_uses_the_local_day_and_weekday() {
+        let unix = "2026-12-10T16:00:00Z".parse::<Timestamp>().unwrap().as_second();
+        assert_eq!(lock_date(Lang::Hans, unix - 1, china()), "2026年12月10日 星期四");
+        assert_eq!(lock_date(Lang::Hant, unix, china()), "2026年12月11日 星期五");
+        assert_eq!(lock_date(Lang::En, unix, &TimeZone::UTC), "Thursday, December 10, 2026");
     }
 
     #[test]

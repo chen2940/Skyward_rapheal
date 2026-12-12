@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AERA 媒体对照</title>
+<style>
+  body { margin: 1rem auto; padding: 0 .75rem; max-width: 44rem; font: 1rem/1.45 system-ui, sans-serif; color: #20272c; background: #f7f9f8; }
+  h1 { font-size: 1.2rem; }
+  video { display: block; width: 100%; aspect-ratio: 16 / 9; background: #121416; }
+  nav { display: flex; flex-wrap: wrap; gap: .5rem; margin: .75rem 0; }
+  button { font: inherit; padding: .45rem .65rem; }
+  pre { padding: .5rem 0; margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+</style>
+<h1>AERA 媒体对照</h1>
+<video id="video" controls playsinline preload="metadata"></video>
+<nav>
+  <button id="mp4" type="button">普通 MP4</button>
+  <button id="blob" type="button">内存 MP4</button>
+  <button id="mse" type="button">MSE 分轨</button>
+</nav>
+<pre id="support"></pre>
+<pre id="status" role="status"></pre>
+<pre id="events"></pre>
+<script>
+  'use strict';
+  const byId = id => document.getElementById(id);
+  const video = byId('video');
+  const mp4Button = byId('mp4');
+  const blobButton = byId('blob');
+  const mseButton = byId('mse');
+  const types = [
+    ['H.264', 'video/mp4; codecs="avc1.4d401f"'],
+    ['AAC-LC', 'audio/mp4; codecs="mp4a.40.2"'],
+    ['HEVC', 'video/mp4; codecs="hvc1.1.6.L93.B0"'],
+    ['AV1', 'video/mp4; codecs="av01.0.05M.08"'],
+  ];
+  const mse = window.MediaSource;
+  const supported = mime => !!mse && mse.isTypeSupported(mime);
+  byId('support').textContent = types.map(([name, mime]) =>
+    `${name}: MP4 ${video.canPlayType(mime) || '-'} / MSE ${supported(mime) ? 'yes' : 'no'}`).join('\n');
+  let mode = '-', url;
+  const log = [];
+  function report(message) {
+    log.push(`${mode} ${message}`);
+    byId('events').textContent = log.slice(-12).join('\n');
+  }
+  function refresh() {
+    const frames = video.getVideoPlaybackQuality?.();
+    byId('status').textContent = `${mode}: ${video.currentTime.toFixed(2)}s / ${video.videoWidth}x${video.videoHeight}`
+      + ` / readyState ${video.readyState}`
+      + (frames ? ` / dropped ${frames.droppedVideoFrames}/${frames.totalVideoFrames}` : '');
+  }
+  for (const event of ['loadedmetadata', 'playing', 'waiting', 'ended', 'error']) {
+    video.addEventListener(event, () => {
+      report(event === 'error' ? `error ${video.error?.code}: ${video.error?.message || '-'}` : event);
+      refresh();
+    });
+  }
+  video.addEventListener('timeupdate', refresh);
+  function reset(name) {
+    mode = name;
+    log.length = 0;
+    byId('events').textContent = '';
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+    if (url) URL.revokeObjectURL(url);
+    url = undefined;
+    refresh();
+  }
+  function append(source, mime, bytes) {
+    const buffer = source.addSourceBuffer(mime);
+    return new Promise((resolve, reject) => {
+      buffer.addEventListener('updateend', resolve, {once: true});
+      buffer.addEventListener('error', () => reject(new Error(`append ${mime}`)), {once: true});
+      buffer.addEventListener('abort', () => reject(new Error(`abort ${mime}`)), {once: true});
+      buffer.appendBuffer(bytes);
+    });
+  }
+  mp4Button.onclick = () => {
+    reset('MP4');
+    video.src = 'sync.mp4?range=1';
+    video.play().catch(error => report(error.name));
+  };
+  function busy(active) {
+    mp4Button.disabled = blobButton.disabled = mseButton.disabled = active;
+  }
+  blobButton.onclick = async () => {
+    reset('内存 MP4');
+    busy(true);
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 12000);
+    try {
+      const response = await fetch('sync.mp4?range=1', {signal: controller.signal});
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = await response.blob();
+      video.src = url = URL.createObjectURL(data);
+      report(`Blob ${data.size} bytes`);
+    } catch (error) {
+      report(`${error.name}: ${error.message}`);
+    } finally {
+      clearTimeout(timeout);
+      busy(false);
+    }
+  };
+  mseButton.onclick = async () => {
+    reset('MSE');
+    if (!types.slice(0, 2).every(([, mime]) => supported(mime))) {
+      report('H.264/AAC SourceBuffer unavailable');
+      return;
+    }
+    busy(true);
+    const controller = new AbortController();
+    let timeout;
+    try {
+      await Promise.race([
+        (async () => {
+          const files = await Promise.all(['video.mp4', 'audio.mp4'].map(async file => {
+            const response = await fetch(file, {signal: controller.signal});
+            if (!response.ok) throw new Error(`${file}: HTTP ${response.status}`);
+            return response.arrayBuffer();
+          }));
+          const source = new MediaSource();
+          const opened = new Promise(resolve => source.addEventListener('sourceopen', resolve, {once: true}));
+          video.src = url = URL.createObjectURL(source);
+          await opened;
+          if (controller.signal.aborted) return;
+          await Promise.all(files.map((bytes, i) => append(source, types[i][1], bytes)));
+          if (controller.signal.aborted) return;
+          source.endOfStream();
+          report('SourceBuffer OK');
+        })(),
+        new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error('timeout')), 12000); }),
+      ]);
+    } catch (error) {
+      controller.abort();
+      video.removeAttribute('src');
+      video.load();
+      if (url) URL.revokeObjectURL(url);
+      url = undefined;
+      report(`${error.name}: ${error.message}`);
+    } finally {
+      clearTimeout(timeout);
+      busy(false);
+    }
+  };
+  refresh();
+</script>
+</html>

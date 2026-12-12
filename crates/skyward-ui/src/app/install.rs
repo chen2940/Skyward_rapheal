@@ -24,6 +24,11 @@ pub enum Source {
 }
 
 impl State {
+    pub(crate) fn offers_post_install_wipe(&self) -> bool {
+        !matches!(self.source, Source::Rescue | Source::Asked { .. })
+            && matches!(self.install, Install::Finished { outcome: Outcome::Installed { .. } | Outcome::Ran { .. }, damage: None })
+    }
+
     pub(crate) fn install_log_destination(&self) -> Option<Place> {
         let usb = self.place_open(Place::UsbDrive).then_some(Place::UsbDrive);
         let storage = self.place_open(Place::Storage).then_some(Place::Storage);
@@ -109,6 +114,7 @@ pub enum Install {
     /// Its install script is made ready and then, once `running`, runs; how
     /// far it says it is, once it says.
     Scripting { stage: Option<Stage>, running: bool },
+    PatchingBoot,
     /// `damage` is what a failure may have left broken.
     Finished { outcome: Outcome, damage: Option<Damage> },
     /// In rescue, all user data is being erased, as the computer asked.
@@ -213,7 +219,9 @@ impl App {
         let s = &mut self.state;
         (s.install, s.source, s.package_name) = (install, source, name);
         s.script_output.clear();
+        s.post_install_wipe = [false; 2];
         s.reflash = None;
+        s.root.post_install_message = None;
     }
 
     /// What the system asked of the recovery before it started.
@@ -336,6 +344,43 @@ mod tests {
     use super::*;
     use crate::app::testing::*;
     use skyward_install::Failure;
+
+    #[test]
+    fn post_install_wipe_requires_explicit_selection_and_a_swipe() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Installing, W, H, PPD);
+        app.state.install = Install::Finished { outcome: Outcome::Ran { wipe_cache: false }, damage: None };
+        app.state.cache_partition = true;
+        let confirm = Confirm::PostInstallWipe;
+        assert!(!app.frame(&f, &i).hits.iter().any(|h| h.action == Action::Confirm(confirm)));
+        assert!(app.confirmed(confirm, 0).is_empty());
+
+        assert!(tap(&mut app, &f, &i, Action::PostInstallData).is_empty());
+        assert_eq!(swipe(&mut app, &f, &i, confirm), [Effect::PostInstallWipe { data: true, cache: false }]);
+        assert!(tap(&mut app, &f, &i, Action::PostInstallCache).is_empty());
+        assert_eq!(swipe(&mut app, &f, &i, confirm), [Effect::PostInstallWipe { data: true, cache: true }]);
+        assert!(tap(&mut app, &f, &i, Action::PostInstallData).is_empty());
+        assert_eq!(swipe(&mut app, &f, &i, confirm), [Effect::PostInstallWipe { data: false, cache: true }]);
+        app.begin_install(Install::Waiting, Source::Computer, None);
+        assert_eq!(app.state.post_install_wipe, [false; 2]);
+    }
+
+    #[test]
+    fn post_install_wipe_hides_cache_without_a_partition_and_hides_on_failure() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Installing, W, H, PPD);
+        app.state.install = Install::Finished { outcome: Outcome::Installed { slot: Slot::A, wipe: false }, damage: None };
+        assert!(app.frame(&f, &i).hits.iter().any(|h| h.action == Action::PostInstallData));
+        assert!(!app.frame(&f, &i).hits.iter().any(|h| h.action == Action::PostInstallCache));
+        app.act(Action::PostInstallCache, 0);
+        assert!(app.confirmed(Confirm::PostInstallWipe, 0).is_empty());
+        app.state.install = Install::Finished { outcome: Outcome::Failed(Failure::Script(1)), damage: Some(Damage::Script) };
+        app.state.cache_partition = true;
+        app.refresh();
+        assert!(!app.frame(&f, &i).hits.iter().any(|h| matches!(h.action, Action::PostInstallCache | Action::PostInstallData)));
+        app.act(Action::PostInstallData, 0);
+        assert!(app.confirmed(Confirm::PostInstallWipe, 0).is_empty());
+    }
 
     #[test]
     fn leaving_while_waiting_cancels_and_the_end_clears_it() {
@@ -629,6 +674,18 @@ mod tests {
         assert!(app.state.keep_recovery, "on until turned off");
         tap(&mut app, &f, &i, Action::Toggle(Switch::KeepRecovery));
         assert!(!app.state.keep_recovery);
+    }
+
+    #[test]
+    fn the_install_page_has_a_persistent_signature_switch() {
+        let (f, i) = (fonts(), info());
+        let mut app = opened(Screen::Install, &f, &i);
+        assert!(!app.state.check_signature);
+        assert!(app.frame(&f, &i).hits.iter().any(|h| h.action == Action::Toggle(Switch::Signature)));
+        tap(&mut app, &f, &i, Action::Toggle(Switch::Signature));
+        assert!(app.state.check_signature && app.settings().install.check_signature);
+        tap(&mut app, &f, &i, Action::Toggle(Switch::Signature));
+        assert!(!app.settings().install.check_signature);
     }
 
     #[test]

@@ -61,19 +61,33 @@ pub enum RaphaelImageTarget {
     Logical,
 }
 
+pub const RAPHAEL_BOOT: &[&str] = &["boot", "recovery", "dtbo", "vbmeta"];
+pub const RAPHAEL_SYSTEM: &[&str] = &["system", "vendor"];
+pub const RAPHAEL_EFS: &[&str] = &["modemst1", "modemst2", "fsg", "fsc", "persist"];
+
+pub fn raphael_image_needs_rom(name: &str) -> bool {
+    matches!(name, "system" | "vendor" | "product" | "system_ext" | "odm" | "cust")
+}
+
+pub fn raphael_restore_groups(parts: [bool; 5], same_layout: bool, system_available: bool) -> [bool; 5] {
+    let [boot, system, data, media, efs] = parts;
+    [boot && same_layout, system && same_layout && system_available, data, media, efs && same_layout]
+}
+
 pub fn raphael_image_target(dynamic: bool, name: &str) -> Option<RaphaelImageTarget> {
     use RaphaelImageTarget::{Logical, Physical};
     match (dynamic, name) {
-        (_, "boot" | "recovery" | "dtbo" | "vbmeta" | "cust") => Some(Physical),
+        (_, "boot" | "recovery" | "dtbo" | "vbmeta" | "cust" | "persist") => Some(Physical),
         (false, "system" | "vendor" | "odm") => Some(Physical),
         (true, "system" | "product" | "system_ext") => Some(Logical),
         _ => None,
     }
 }
 
-pub fn raphael_image_conflicts(name: &str, boot: bool, system: bool) -> bool {
-    (boot && matches!(name, "boot" | "recovery" | "dtbo" | "vbmeta"))
-        || (system && matches!(name, "system" | "vendor" | "product" | "system_ext"))
+pub fn raphael_image_conflicts(name: &str, boot: bool, system: bool, efs: bool) -> bool {
+    (boot && RAPHAEL_BOOT.contains(&name))
+        || (system && (RAPHAEL_SYSTEM.contains(&name) || matches!(name, "product" | "system_ext")))
+        || (efs && RAPHAEL_EFS.contains(&name))
 }
 
 impl Part {
@@ -115,7 +129,7 @@ pub struct Item {
 }
 
 impl Manifest {
-    pub fn raphael_restore_images<'a>(&'a self, layout: &str, names: &[String], boot: bool, system: bool)
+    pub fn raphael_restore_images<'a>(&'a self, layout: &str, names: &[String], boot: bool, system: bool, efs: bool)
         -> Result<Vec<(&'a Item, RaphaelImageTarget)>>
     {
         let mut selected = Vec::new();
@@ -124,11 +138,19 @@ impl Manifest {
             ensure!(self.device == "raphael" && self.slot == layout && matches!(layout, RAPHAEL_STANDARD_SLOT | RAPHAEL_RETROFIT_SLOT),
                 "custom image restore requires the same Raphael layout as the backup");
             ensure!(seen.insert(name), "duplicate image selection: {name}");
-            ensure!(!raphael_image_conflicts(name, boot, system), "image {name} conflicts with a selected backup group");
+            ensure!(!raphael_image_conflicts(name, boot, system, efs), "image {name} conflicts with a selected backup group");
             let target = raphael_image_target(layout == RAPHAEL_RETROFIT_SLOT, name)
                 .with_context(|| format!("{name} is not a custom restore target on this layout"))?;
             let label = format!("image-{name}");
             let mut found = self.items.iter().filter(|item| item.part == Part::Image && item.name == label);
+            // Older EFS backups already contain a separate, full persist image.
+            if name == "persist" && found.clone().next().is_none() {
+                let mut persist = self.items.iter().filter(|item| item.part == Part::Efs && item.name == "persist");
+                let item = persist.next().context("the backup does not contain persist")?;
+                ensure!(persist.next().is_none() && item.stored.size > 0, "invalid or duplicate persist image in the backup");
+                selected.push((item, target));
+                continue;
+            }
             let item = found.next().with_context(|| format!("the backup does not contain {name}"))?;
             ensure!(found.next().is_none() && item.stored.size > 0, "invalid or duplicate {name} image in the backup");
             selected.push((item, target));
@@ -232,23 +254,44 @@ mod tests {
         let mut manifest = Manifest { format: FORMAT, device: "raphael".into(), made: 0, slot: RAPHAEL_STANDARD_SLOT.into(),
             system: None, android: None, data_key: None, items: ["boot", "system", "vendor", "product", "persist", "modemst1", "super"].map(item).to_vec(), sealed: None };
         let standard = |manifest: &Manifest, name: &str| {
-            manifest.raphael_restore_images(RAPHAEL_STANDARD_SLOT, &[name.into()], false, false).map(|chosen| chosen[0].1)
+            manifest.raphael_restore_images(RAPHAEL_STANDARD_SLOT, &[name.into()], false, false, false).map(|chosen| chosen[0].1)
         };
         assert_eq!(standard(&manifest, "system")?, RaphaelImageTarget::Physical);
-        for name in ["product", "persist", "modemst1", "super", "missing", "../system"] {
+        assert_eq!(standard(&manifest, "persist")?, RaphaelImageTarget::Physical);
+        for name in ["product", "modemst1", "super", "missing", "../system"] {
             assert!(standard(&manifest, name).is_err(), "{name}");
         }
-        assert!(manifest.raphael_restore_images(RAPHAEL_STANDARD_SLOT, &["boot".into()], true, false).is_err());
-        assert!(manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &["boot".into()], false, false).is_err());
+        assert!(manifest.raphael_restore_images(RAPHAEL_STANDARD_SLOT, &["boot".into()], true, false, false).is_err());
+        assert!(manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &["boot".into()], false, false, false).is_err());
+        let persist = vec!["persist".into()];
+        let mut grouped_persist = item("persist");
+        grouped_persist.part = Part::Efs;
+        grouped_persist.name = "persist".into();
+        manifest.items.push(grouped_persist.clone());
+        for layout in [RAPHAEL_STANDARD_SLOT, RAPHAEL_RETROFIT_SLOT] {
+            manifest.slot = layout.into();
+            let chosen = manifest.raphael_restore_images(layout, &persist, false, false, false)?;
+            assert_eq!(chosen[0].0.part, Part::Image);
+            assert!(manifest.raphael_restore_images(layout, &persist, false, false, true).is_err());
+        }
+        manifest.items.retain(|item| item.name != "image-persist");
+        for layout in [RAPHAEL_STANDARD_SLOT, RAPHAEL_RETROFIT_SLOT] {
+            manifest.slot = layout.into();
+            let chosen = manifest.raphael_restore_images(layout, &persist, false, false, false)?;
+            assert_eq!(chosen, [(&grouped_persist, RaphaelImageTarget::Physical)]);
+            assert!(manifest.raphael_restore_images(layout, &persist, false, false, true).is_err());
+        }
+        manifest.slot = STATIC_SLOT.into();
+        assert!(manifest.raphael_restore_images(RAPHAEL_STANDARD_SLOT, &persist, false, false, false).is_err());
         manifest.slot = RAPHAEL_RETROFIT_SLOT.into();
         let names = vec!["system".into(), "product".into()];
-        assert!(manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &names, false, true).is_err());
-        let chosen = manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &names, false, false)?;
+        assert!(manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &names, false, true, false).is_err());
+        let chosen = manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &names, false, false, false)?;
         assert_eq!(chosen.iter().map(|(_, target)| *target).collect::<Vec<_>>(), vec![RaphaelImageTarget::Logical; 2]);
-        assert!(manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &["vendor".into()], false, false).is_err());
-        assert!(manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &["system".into(), "system".into()], false, false).is_err());
+        assert!(manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &["vendor".into()], false, false, false).is_err());
+        assert!(manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &["system".into(), "system".into()], false, false, false).is_err());
         manifest.items.push(item("system"));
-        assert!(manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &names, false, false).is_err());
+        assert!(manifest.raphael_restore_images(RAPHAEL_RETROFIT_SLOT, &names, false, false, false).is_err());
         Ok(())
     }
 }

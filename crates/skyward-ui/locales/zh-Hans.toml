@@ -10,6 +10,18 @@ lowercase_after_first = false
 day = "{year}年{month}{d}日"
 at = "{date} {clock}"
 
+lock = "{date} {weekday}"
+swipe_to_unlock = "向上滑动解锁"
+
+[date.weekday]
+monday = "星期一"
+tuesday = "星期二"
+wednesday = "星期三"
+thursday = "星期四"
+friday = "星期五"
+saturday = "星期六"
+sunday = "星期日"
+
 [date.month]
 january = "1月"
 february = "2月"
@@ -677,6 +689,7 @@ checking = "正在验证"
 to_see_files = "解密后可查看本机文件"
 
 [install]
+verify_signatures = "校验刷机包签名"
 current_system = "当前系统"
 security_patch = "安全补丁"
 slot_detail = "{slot}，系统更新将安装到槽位 {other}"

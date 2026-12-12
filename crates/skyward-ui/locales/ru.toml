@@ -10,6 +10,18 @@ lowercase_after_first = true
 day = "{d} {month} {year} г."
 at = "{date}, {clock}"
 
+lock = "{date} · {weekday}"
+swipe_to_unlock = "Проведите вверх, чтобы разблокировать"
+
+[date.weekday]
+monday = "понедельник"
+tuesday = "вторник"
+wednesday = "среда"
+thursday = "четверг"
+friday = "пятница"
+saturday = "суббота"
+sunday = "воскресенье"
+
 [date.month]
 january = "января"
 february = "февраля"
@@ -692,6 +704,7 @@ checking = "Проверка"
 to_see_files = "Расшифруйте, чтобы увидеть файлы"
 
 [install]
+verify_signatures = "Проверять подписи zip"
 current_system = "Текущая система"
 security_patch = "Патч безопасности"
 slot_detail = "{slot}, обновление системы устанавливается в слот {other}"

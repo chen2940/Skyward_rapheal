@@ -24,6 +24,13 @@ const USB_DRIVE: &str = "usb_drive";
 const LOGS: [&str; 2] = ["recovery", "kernel"];
 const LOG_PLACES: [&str; 3] = ["temporary", "storage", "usb_drive"];
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedAeraFont {
+    pub filename: String,
+    pub manifest_hash: [u8; 32],
+    pub official: bool,
+}
+
 /// The settings as they are kept. A value missing is the one a recovery
 /// starts with, and one this version does not know is left out.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -56,6 +63,10 @@ pub struct Settings {
     pub media_volume: f32,
     /// Keep data unlock credentials across Recovery starts.
     pub remember_credential: bool,
+    pub allow_aera_plugins: bool,
+    pub allow_unofficial_aera_plugins: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aera_font_selection: Option<SavedAeraFont>,
     pub install: Install,
     pub backup: Backup,
     pub logs: Logs,
@@ -65,6 +76,7 @@ pub struct Settings {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Install {
+    pub check_signature: bool,
     /// Skyward goes back into the recovery partitions an install writes
     /// over.
     pub keep_recovery: bool,
@@ -133,7 +145,10 @@ impl Settings {
             vibration: state.vibration,
             media_volume: state.media_volume,
             remember_credential: state.remember_credential,
-            install: Install { keep_recovery: state.keep_recovery },
+            allow_aera_plugins: state.allow_aera_plugins,
+            allow_unofficial_aera_plugins: state.allow_aera_plugins && state.allow_unofficial_aera_plugins,
+            aera_font_selection: state.aera_font_selection.clone(),
+            install: Install { keep_recovery: state.keep_recovery, check_signature: state.check_signature },
             backup: Backup {
                 parts: names(&state.backup, &PARTS),
                 to: match state.backup_to {
@@ -198,7 +213,11 @@ impl Settings {
             state.media_volume = self.media_volume;
         }
         state.remember_credential = self.remember_credential;
+        state.allow_aera_plugins = self.allow_aera_plugins;
+        state.allow_unofficial_aera_plugins = self.allow_aera_plugins && self.allow_unofficial_aera_plugins;
+        state.aera_font_selection = self.aera_font_selection.clone();
         state.keep_recovery = self.install.keep_recovery;
+        state.check_signature = self.install.check_signature;
         state.backup = picked(&self.backup.parts, &PARTS);
         match self.backup.to.as_str() {
             STORAGE => state.backup_to = Place::Storage,
@@ -331,6 +350,7 @@ mod tests {
             media_volume: 0.65,
             remember_credential: true,
             keep_recovery: false,
+            check_signature: true,
             backup: [false, true, true, true, false],
             backup_to: Place::UsbDrive,
             compress: true,
@@ -444,5 +464,37 @@ mod tests {
         keeper.remade();
         keeper.due(dark.clone(), 20_000);
         assert_eq!(keeper.due(dark.clone(), 22_000), Some(dark), "erasing takes the file with it, so it is written again");
+    }
+
+    #[test]
+    fn aera_permissions_round_trip_and_default_to_denied() {
+        let mut state = State::default();
+        let old = Settings::read("{}").unwrap();
+        old.apply(&mut state);
+        assert!(!state.allow_aera_plugins && !state.allow_unofficial_aera_plugins);
+
+        state.allow_aera_plugins = true;
+        state.allow_unofficial_aera_plugins = true;
+        let saved = Settings::read(&Settings::of(&state).text()).unwrap();
+        let mut restored = State::default();
+        saved.apply(&mut restored);
+        assert!(restored.allow_aera_plugins && restored.allow_unofficial_aera_plugins);
+
+        let inconsistent = Settings::read(r#"{"allow_unofficial_aera_plugins":true}"#).unwrap();
+        inconsistent.apply(&mut restored);
+        assert!(!restored.allow_aera_plugins && !restored.allow_unofficial_aera_plugins);
+    }
+
+    #[test]
+    fn aera_font_selection_survives_restart_without_marking_the_font_as_loaded() {
+        let mut state = State::default();
+        let font = SavedAeraFont { filename: "MiSans.aerap".into(), manifest_hash: [9; 32], official: false };
+        state.aera_font_selection = Some(font.clone());
+        state.aera_font = Some("MiSans".into());
+        let mut restarted = State::default();
+        Settings::read(&Settings::of(&state).text()).unwrap().apply(&mut restarted);
+        assert_eq!(restarted.aera_font_selection, Some(font));
+        assert!(restarted.aera_font.is_none());
+        assert!(!restarted.allow_unofficial_aera_plugins);
     }
 }

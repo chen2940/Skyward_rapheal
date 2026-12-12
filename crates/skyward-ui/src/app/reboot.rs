@@ -16,6 +16,23 @@ pub enum Target {
 
 pub const TARGETS: [Target; 6] = [Target::System, Target::Recovery, Target::Fastboot, Target::Bootloader, Target::Edl, Target::PowerOff];
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootProfile {
+    pub name: String,
+    pub with_dtbo: bool,
+    pub revision: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BootCatalog {
+    pub profiles: Vec<BootProfile>,
+    pub current: Option<String>,
+    pub last: Option<String>,
+}
+
+pub const BOOT_TARGET_FOLDER: &str = "Skyward/Boot";
+pub const SETBOOT_CONFIG: &str = "/data/setboot/file.txt";
+
 /// Where the fastboot page goes, in the order it lists them: the volume
 /// keys move between them and the power key takes one.
 pub const FASTBOOT_CHOICES: [(Text, Action); 4] = [
@@ -45,6 +62,26 @@ pub struct Fastboot {
 }
 
 impl App {
+    pub fn find_boot_targets(&mut self) {
+        self.set_boot_targets(BootCatalog::default());
+        self.state.boot_discovering = self.state.raphael_boot_switch && self.state.data.storage_open();
+    }
+
+    pub fn set_boot_targets(&mut self, catalog: BootCatalog) {
+        self.state.boot_discovering = false;
+        self.state.boot_catalog = catalog;
+        self.state.boot_target = None;
+        self.state.confirm = 0.0;
+        self.refresh();
+    }
+
+    pub fn set_current_boot(&mut self, current: Option<String>) {
+        if self.screen() == Screen::BootSwitch && self.state.boot_catalog.current != current {
+            self.state.boot_catalog.current = current;
+            self.refresh();
+        }
+    }
+
     /// The runtime read whether fastbootd runs and how far a computer has
     /// the port: keep it and show it if it changed.
     pub fn set_fastboot(&mut self, running: bool, link: UsbLink) {
@@ -66,6 +103,25 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn boot_switch_requires_a_ready_target_and_explicit_swipe() {
+        let (f, i) = (fonts(), info());
+        let mut app = App::new(Screen::Reboot, W, H, PPD);
+        let entry = Action::Open(Screen::BootSwitch);
+        assert!(!app.frame(&f, &i).hits.iter().any(|h| h.action == entry));
+        app.state.raphael_boot_switch = true;
+        app.refresh();
+        assert_eq!(tap(&mut app, &f, &i, entry), vec![Effect::ReadBootTargets]);
+        app.set_boot_targets(BootCatalog { profiles: vec![BootProfile { name: "Desktop Linux".into(), with_dtbo: false, revision: None }], ..Default::default() });
+        assert!(app.act(Action::BootTarget(1), 0).is_empty());
+        assert!(app.confirmed(Confirm::BootSwitch, 0).is_empty());
+        assert!(tap(&mut app, &f, &i, Action::BootTarget(0)).is_empty());
+        app.set_current_boot(Some("Desktop Linux".into()));
+        assert_eq!(app.state.boot_target, Some(0), "background identification keeps the selected profile");
+        assert_eq!(swipe(&mut app, &f, &i, Confirm::BootSwitch), vec![Effect::BootSwitch("Desktop Linux".into())]);
+        assert!(app.confirmed(Confirm::BootSwitch, 0).is_empty());
+    }
+
     #[test]
     fn raphael_layout_switch_needs_an_explicit_choice_and_full_swipe() {
         let (fonts, info) = (fonts(), info());

@@ -580,8 +580,7 @@ pub fn battery_now() -> Result<Option<Battery>> {
     battery(Path::new(POWER_SUPPLY))
 }
 
-/// The first power supply whose type is `Battery`; `None` while no fuel-gauge
-/// driver is loaded.
+/// A battery with a usable state of charge, preferring the Android battery node.
 fn battery(root: &Path) -> Result<Option<Battery>> {
     let entries = match fs::read_dir(root) {
         Ok(e) => e,
@@ -590,40 +589,65 @@ fn battery(root: &Path) -> Result<Option<Battery>> {
     };
     let mut dirs: Vec<_> = entries.map(|e| e.map(|e| e.path())).collect::<Result<_, _>>()?;
     dirs.sort();
+    dirs.sort_by_key(|dir| dir.file_name().is_none_or(|name| name != "battery"));
     let mut first = None;
+    let mut capacity_error = None;
     let mut plugged = false;
     for dir in dirs {
-        match read_opt(dir.join("type"))?.as_deref() {
-            Some("Battery") => {
-                first.get_or_insert(dir);
+        let named_bms = dir.file_name().is_some_and(|name| name == "bms");
+        match battery_text(&dir, "type").as_deref() {
+            Some("Mains") if named_bms => {},
+            Some("Battery") if first.is_none() => {
+                match parse_opt::<u8>(dir.join("capacity"), "capacity") {
+                    Ok(Some(level @ 0..=100)) => first = Some((dir, level)),
+                    Ok(Some(level)) => { capacity_error.get_or_insert_with(|| anyhow!("{}: invalid battery capacity {level}", dir.display())); }
+                    Err(error) => { capacity_error.get_or_insert(error); }
+                    Ok(None) => {}
+                }
             }
-            Some(_) => plugged |= online(&dir)?,
+            Some("Battery" | "BMS") => {}
+            Some(_) => plugged |= online(&dir).unwrap_or(false),
             None => {}
         }
     }
-    let Some(dir) = first else { return Ok(None) };
-    let charge = match read(dir.join("status"))?.as_str() {
-        "Charging" => Charge::Charging,
-        "Discharging" => Charge::Discharging,
-        "Not charging" => Charge::NotCharging,
-        "Full" => Charge::Full,
-        "Unknown" => Charge::Unknown,
-        other => bail!("{}: status {other:?}", dir.display()),
+    let Some((dir, level)) = first else { return capacity_error.map_or(Ok(None), Err) };
+    let charge = match battery_text(&dir, "status").as_deref() {
+        Some("Charging") => Charge::Charging,
+        Some("Discharging") => Charge::Discharging,
+        Some("Not charging") => Charge::NotCharging,
+        Some("Full") => Charge::Full,
+        _ => Charge::Unknown,
+    };
+    // Qualcomm FG Gen4 registers `bms` as Mains, not BMS.
+    let bms = root.join("bms");
+    let bms = (dir.file_name().is_some_and(|name| name == "battery")
+        && matches!(battery_text(&bms, "type").as_deref(), Some("BMS" | "Mains"))).then_some(bms.as_path());
+    let gauge = |name, valid: fn(u64) -> bool| {
+        battery_value(&dir, name).filter(|&v| valid(v))
+            .or_else(|| battery_value(bms?, name).filter(|&v| valid(v)))
     };
     Ok(Some(Battery {
-        level: parse(&read(dir.join("capacity"))?, "capacity")?,
+        level,
         charge,
-        temp: parse_opt(dir.join("temp"), "temp")?,
-        health: read_opt(dir.join("health"))?,
-        cycles: parse_opt(dir.join("cycle_count"), "cycle_count")?,
-        design: parse_opt(dir.join("charge_full_design"), "charge_full_design")?,
-        full: parse_opt(dir.join("charge_full"), "charge_full")?,
-        voltage: parse_opt(dir.join("voltage_now"), "voltage_now")?,
+        temp: battery_value(&dir, "temp").or_else(|| battery_value(bms?, "temp")),
+        health: battery_text(&dir, "health"),
+        cycles: gauge("cycle_count", |n| u32::try_from(n).is_ok()).map(|n| n as u32),
+        design: gauge("charge_full_design", |n| n > 0),
+        full: gauge("charge_full", |n| n > 0),
+        voltage: gauge("voltage_now", |n| n > 0),
         // How quickly the charger charges: 0 normally, then fast, flash,
         // turbo and super, which the stock SystemUI all counts quick.
-        quick: parse_opt::<u8>(root.with_file_name("qcom-battery").join("quick_charge_type"), "quick_charge_type")?.is_some_and(|k| (1..=4).contains(&k)),
+        quick: battery_value::<u8>(&root.with_file_name("qcom-battery"), "quick_charge_type").is_some_and(|k| (1..=4).contains(&k)),
         plugged,
     }))
+}
+
+fn battery_text(dir: &Path, name: &str) -> Option<String> {
+    read(dir.join(name)).ok().filter(|value| !value.is_empty())
+}
+
+fn battery_value<T: FromStr>(dir: &Path, name: &str) -> Option<T> {
+    battery_text(dir, name)?.parse().ok()
 }
 
 /// Whether the power supply in `dir` says a charger or a computer is
@@ -800,6 +824,52 @@ mod tests {
     #[test]
     fn kernel_release_is_readable() {
         assert!(!kernel_release().unwrap().is_empty());
+    }
+
+    #[test]
+    fn raphael_keeps_battery_when_individual_sysfs_reads_fail() -> Result<()> {
+        let class = tempfile::tempdir()?;
+        let supplies = class.path().join("power_supply");
+        let add = |name: &str, attrs: &[(&str, &str)]| -> Result<()> {
+            let dir = supplies.join(name);
+            fs::create_dir_all(&dir)?;
+            for (file, value) in attrs {
+                fs::write(dir.join(file), value)?;
+            }
+            Ok(())
+        };
+        add("aux-battery", &[("type", "Battery"), ("capacity", "100")])?;
+        add("battery", &[("type", "Battery"), ("capacity", "62"), ("status", "Discharging"), ("temp", "329"), ("charge_full", "0"), ("voltage_now", "4012000")])?;
+        add("bms", &[("type", "BMS"), ("cycle_count", "277"), ("charge_full_design", "4000000"), ("charge_full", "3550000"), ("voltage_now", "3900000")])?;
+        add("usb", &[("type", "USB")])?;
+        // A directory in place of an attribute gives an actual I/O error,
+        // unlike a missing file (which was already treated as optional).
+        fs::create_dir(supplies.join("usb/online"))?;
+        fs::create_dir(supplies.join("battery/cycle_count"))?;
+        let reading = battery(&supplies)?.expect("usable primary battery");
+        assert_eq!((reading.level, reading.charge, reading.temp), (62, Charge::Discharging, Some(329)));
+        assert_eq!((reading.cycles, reading.design, reading.full, reading.voltage), (Some(277), Some(4_000_000), Some(3_550_000), Some(4_012_000)));
+        assert!(!reading.plugged);
+        add("battery", &[("charge_full_design", "0")])?;
+        add("bms", &[("type", "Mains"), ("online", "1"), ("charge_full_design", "0"), ("charge_full", "3979000")])?;
+        let reading = battery(&supplies)?.unwrap();
+        assert_eq!((reading.design, reading.full, reading.cycles), (None, Some(3_979_000), Some(277)));
+        assert!(!reading.plugged, "the fuel gauge is not a charger");
+        add("battery", &[("status", "Driver initializing")])?;
+        assert_eq!(battery(&supplies)?.unwrap().charge, Charge::Unknown);
+        Ok(())
+    }
+
+    #[test]
+    fn no_battery_level_is_invented_for_a_missing_or_invalid_capacity() -> Result<()> {
+        let class = tempfile::tempdir()?;
+        let dir = class.path().join("battery");
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("type"), "Battery")?;
+        assert!(battery(class.path())?.is_none());
+        fs::write(dir.join("capacity"), "255")?;
+        assert!(battery(class.path()).is_err());
+        Ok(())
     }
 
     #[test]

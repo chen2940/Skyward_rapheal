@@ -9,7 +9,7 @@ pub enum WebInput {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BrowserAction {
     Close, Address, ClearAddress, Keyboard, Back, Forward, Reload, ZoomOut, ZoomIn,
-    Manager, Stop, CancelDownload(u32), DownloadPage(usize),
+    Manager, Stop, CancelDownload(u32), DownloadPage(usize), BilibiliPlayer,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -55,6 +55,11 @@ pub struct AeraBrowser {
 }
 
 impl AeraBrowser {
+    pub(crate) fn bilibili_player(&self) -> Option<String> {
+        if self.stopped || self.frame.is_none() { return None; }
+        bilibili_player_url(&self.address)
+    }
+
     pub fn toolbar(theme: &Theme) -> Rect {
         let metrics = theme.m;
         let top = (metrics.status_cy + metrics.status_px + metrics.dp(2.0)).ceil();
@@ -99,20 +104,51 @@ impl AeraBrowser {
     }
 }
 
+fn bilibili_player_url(url: &str) -> Option<String> {
+    let url = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let (host, path) = url.split_once('/')?;
+    if !["www.bilibili.com", "m.bilibili.com", "bilibili.com"].iter().any(|name| host.eq_ignore_ascii_case(name)) {
+        return None;
+    }
+    let path = path.split('#').next()?;
+    let (path, query) = path.split_once('?').unwrap_or((path, ""));
+    let id = path.strip_prefix("video/")?.trim_end_matches('/');
+    let (key, id) = if let Some(suffix) = id.strip_prefix("BV").filter(|s| s.len() == 10 && s.bytes().all(|b| b.is_ascii_alphanumeric())) {
+        ("bvid", format!("BV{suffix}"))
+    } else if let Some(aid) = id.strip_prefix("av").and_then(|s| s.parse::<u64>().ok()).filter(|&id| id != 0) {
+        ("aid", aid.to_string())
+    } else { return None; };
+    let page = query.split('&').filter_map(|field| field.split_once('=')).find(|(name, _)| *name == "p")
+        .and_then(|(_, value)| value.parse::<u32>().ok()).filter(|&p| p != 0).unwrap_or(1);
+    Some(format!("https://player.bilibili.com/player.html?{key}={id}&page={page}&autoplay=0"))
+}
+
 impl App {
     pub fn begin_aera_browser(&mut self, notice: String) {
         if self.screen() != Screen::Aera { return; }
-        self.state.aera_review = false;
         self.state.aera_browser = Some(AeraBrowser { notice, zoom: DEFAULT_ZOOM, ..Default::default() });
         self.refresh();
     }
 
     pub fn aera_browser_update(&mut self, frame: Option<BrowserFrame>, uri: Option<String>, notice: Option<String>, keyboard: Option<bool>) {
         let Some(browser) = self.state.aera_browser.as_mut() else { return; };
-        let new_pixels = frame.is_some();
-        let mut chrome_changed = new_pixels && browser.frame.is_none();
+        let mut pixels_damage = None;
+        let mut chrome_changed = false;
         if let Some(frame) = frame {
-            if browser.frame.is_none() && notice.is_none() { browser.notice.clear(); }
+            match &browser.frame {
+                Some(previous) if !browser.manager => {
+                    if frame.size() == previous.size() {
+                        pixels_damage = frame.changed_area(previous);
+                    } else {
+                        chrome_changed = true;
+                    }
+                }
+                None => {
+                    chrome_changed = true;
+                    if notice.is_none() { browser.notice.clear(); }
+                }
+                _ => (),
+            }
             browser.frame = Some(frame);
         }
         if let Some(uri) = uri.filter(|uri| *uri != browser.address) {
@@ -129,8 +165,13 @@ impl App {
         }
         if chrome_changed {
             self.refresh();
-        } else if new_pixels && !browser.manager {
+        } else if let Some(damage) = pixels_damage {
             self.layer = None;
+            self.aera_pixels_damage = Some(if self.aera_pixels_dirty {
+                self.aera_pixels_damage.map_or(damage, |pending| pending.union(damage))
+            } else {
+                damage
+            });
             self.aera_pixels_dirty = true;
         }
     }
@@ -168,7 +209,7 @@ impl App {
     }
 
     pub fn aera_viewport_damage(&self, now: u64) -> Option<Rect> {
-        if self.dirty || !self.aera_pixels_dirty || self.screen() != Screen::Aera
+        if self.dirty || self.knob.is_some() || self.slider.is_some() || !self.aera_pixels_dirty || self.screen() != Screen::Aera
             || self.wake_locked || self.turn.is_some() || self.morph.is_some()
             || self.toast.is_some() || self.cue.is_some() || matches!(self.drag, super::Drag::Edge { .. })
             || self.charging.as_ref().is_some_and(|charge| charge.shown.level(now) > 0.0)
@@ -179,9 +220,20 @@ impl App {
         }
         let browser = self.state.aera_browser.as_ref()?;
         if browser.manager { return None; }
-        browser.frame.as_ref()?;
-        let damage = browser.visible_viewport(&self.theme());
-        (damage.w > 0.0 && damage.h > 0.0).then_some(damage)
+        let pixels = self.aera_pixels_damage?;
+        let (width, height) = browser.frame.as_ref()?.size();
+        let theme = self.theme();
+        let bounds = browser.viewport(&theme);
+        let visible = browser.visible_viewport(&theme);
+        let (sx, sy) = (bounds.w / width as f32, bounds.h / height as f32);
+        // Include a destination pixel of slack for centre-based sampling and rounding.
+        let left = (bounds.x + pixels.x * sx - 1.0).floor().max(visible.x.round());
+        let top = (bounds.y + pixels.y * sy - 1.0).floor().max(visible.y.round());
+        let right = (bounds.x + (pixels.x + pixels.w) * sx + 1.0).ceil().min((visible.x + visible.w).round());
+        let bottom = (bounds.y + (pixels.y + pixels.h) * sy + 1.0).ceil().min((visible.y + visible.h).round());
+        let damage = Rect::new(left, top, right - left, bottom - top);
+        if damage.w > 0.0 && damage.h > 0.0 { Some(damage) }
+        else { (visible.w > 0.0 && visible.h > 0.0).then_some(visible) }
     }
 
     pub fn paint_aera_viewport_damage(&self, canvas: &mut crate::Canvas, damage: Rect) {
@@ -246,7 +298,14 @@ impl App {
             }
             BrowserAction::CancelDownload(id) if browser.manager && !browser.stopped && browser.downloads.iter()
                 .any(|(number, status)| *number == id && status.active()) => return vec![Effect::WebInput(WebInput::CancelDownload(id))],
-            BrowserAction::DownloadPage(_) | BrowserAction::Stop | BrowserAction::CancelDownload(_) => return Vec::new(),
+            BrowserAction::BilibiliPlayer if browser.manager => {
+                let Some(uri) = browser.bilibili_player() else { return Vec::new(); };
+                browser.manager = false;
+                browser.notice.clear();
+                self.refresh();
+                return vec![Effect::WebInput(WebInput::Navigate(uri))];
+            }
+            BrowserAction::DownloadPage(_) | BrowserAction::Stop | BrowserAction::CancelDownload(_) | BrowserAction::BilibiliPlayer => return Vec::new(),
             _ if browser.manager => return Vec::new(),
             _ => (),
         }
@@ -257,7 +316,7 @@ impl App {
         }
         if browser.frame.is_none() { return Vec::new(); }
         let input = match action {
-            BrowserAction::Manager | BrowserAction::DownloadPage(_) | BrowserAction::Stop | BrowserAction::CancelDownload(_) => unreachable!(),
+            BrowserAction::Manager | BrowserAction::DownloadPage(_) | BrowserAction::Stop | BrowserAction::CancelDownload(_) | BrowserAction::BilibiliPlayer => unreachable!(),
             BrowserAction::Close => return Vec::new(),
             BrowserAction::Back => WebInput::Back,
             BrowserAction::Forward => WebInput::Forward,
@@ -369,7 +428,7 @@ mod tests {
 
     fn running_browser() -> App {
         let mut app = App::new(Screen::AeraCatalog, W, H, PPD);
-        app.review_aera("AERA Browser".into(), "1.5.6".into(), true);
+        app.open_aera(crate::app::AeraPage { title: "AERA Browser".into(), ..Default::default() });
         app.begin_aera_browser(String::new());
         let frame = BrowserFrame::bgrx((1, 1), vec![0, 0, 0, 255]).unwrap();
         app.aera_browser_update(Some(frame), Some("https://example.org".into()), None, None);
@@ -462,7 +521,7 @@ mod tests {
     fn raphael_layout_uses_most_of_the_panel_and_keeps_web_touch_coordinates() {
         let theme = Theme::light(1080, 2340, 440.0 / 160.0);
         let mut app = App::new(Screen::AeraCatalog, 1080, 2340, 440.0 / 160.0);
-        app.review_aera("AERA Browser".into(), "1.5.6".into(), true);
+        app.open_aera(crate::app::AeraPage { title: "AERA Browser".into(), ..Default::default() });
         app.begin_aera_browser(String::new());
         let frame = BrowserFrame::bgrx((1080, 2100), vec![0; 1080 * 2100 * 4]).unwrap();
         app.aera_browser_update(Some(frame), None, None, None);
@@ -508,6 +567,37 @@ mod tests {
         app.aera_browser_update(None, None, Some("Connection failed".into()), None);
         assert!(app.frame.is_none());
         assert!(app.aera_viewport_damage(5032).is_none());
+    }
+
+    #[test]
+    fn moving_video_damage_matches_full_composition_and_identical_frames_do_not_repaint() {
+        let mut app = running_browser();
+        let (fonts, info) = (super::super::testing::fonts(), super::super::testing::info());
+        let size = (257, 191);
+        let mut pixels = vec![0; (size.0 * size.1 * 4) as usize];
+        let frame = |pixels: &[u8]| Some(BrowserFrame::bgrx(size, pixels.to_vec()).unwrap());
+        app.aera_browser_update(frame(&pixels), None, None, None);
+        let mut partial = crate::Canvas::new(W, H);
+        app.compose(&mut partial, &fonts, &info, "12:00", 5000);
+        app.take_dirty();
+
+        app.aera_browser_update(frame(&pixels), None, None, None);
+        assert!(!app.take_dirty());
+        // Two frames arrive before paint. The last update must not lose the
+        // first one's damage, including the short block at the right edge.
+        for (x, y) in [(256, 21), (87, 75)] {
+            let offset = ((y * size.0 + x) * 4) as usize;
+            pixels[offset..offset + 4].copy_from_slice(&[40, 100, 250, 0]);
+            app.aera_browser_update(frame(&pixels), None, None, None);
+        }
+        let damage = app.aera_viewport_damage(5016).unwrap();
+        let visible = app.state.aera_browser.as_ref().unwrap().visible_viewport(&app.theme());
+        assert!(damage.w < visible.w && damage.h < visible.h);
+        assert!(app.take_dirty());
+        app.paint_aera_viewport_damage(&mut partial, damage);
+        let mut full = crate::Canvas::new(W, H);
+        app.compose(&mut full, &fonts, &info, "12:00", 5016);
+        assert!(partial.data == full.data);
     }
 
     #[test]

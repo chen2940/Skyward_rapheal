@@ -428,7 +428,8 @@ mod tests {
         let nearby = vec![network("Skyward", -34, Security::Psk), network("Skyward-Open", -72, Security::Open)];
         app.state.wlan = Some(Wlan { power: Power::On, networks: nearby, joined: None });
         app.act(Action::Open(Screen::Wlan), 0);
-        assert_eq!(tap(&mut app, &f, &i, Action::Rescan), vec![Effect::ScanWlan]);
+        assert_eq!(app.frame(&f, &i).button, Some((widgets::Glyph::Refresh, Action::Rescan)));
+        assert_eq!(tap_button(&mut app, &f, &i, 0), vec![Effect::ScanWlan]);
         tap(&mut app, &f, &i, Action::NetworkDetails(1));
         assert_eq!(app.screen(), Screen::WlanNetwork);
         assert_eq!(app.state.details.as_ref().map(|n| n.name.as_str()), Some("Skyward-Open"));

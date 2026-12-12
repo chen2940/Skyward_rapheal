@@ -34,6 +34,12 @@ mod pty;
 mod raphael_radio;
 #[cfg(target_os = "android")]
 mod raphael_keys;
+#[cfg(any(test, target_os = "android"))]
+mod raphael_key_profile;
+#[cfg(any(target_os = "android", test))]
+mod raphael_boot;
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
+mod root_management;
 #[cfg(target_os = "android")]
 mod readings;
 #[cfg(all(target_os = "android", feature = "ab"))]
@@ -504,6 +510,7 @@ fn main() -> Result<()> {
         #[cfg(target_os = "android")]
         Cmd::Ui { config, font, mono, unlock, dump } => {
             let cfg = DeviceConfig::load(&config)?;
+            let _raphael_keys = raphael_keys::Services::for_device(&cfg);
             let start = if unlock { skyward_ui::app::Screen::Decrypt } else { skyward_ui::app::Screen::Home };
             // The programs the recovery service started for the phone's
             // keys are read from the partitions again, as it read them;
@@ -998,21 +1005,15 @@ fn recovery() -> Result<()> {
             let programs = cfg.services.clone();
             #[cfg(feature = "ab")]
             let mut programs = programs;
-            let _raphael_keys = (cfg.device.codename == "raphael" && standalone::enabled(&cfg))
-                .then(|| raphael_keys::Services);
+            let _raphael_keys = raphael_keys::Services::for_device(&cfg);
             #[cfg(feature = "ab")]
             if cfg.device.ab && !matches!(request.work, bcb::Work::Fastboot | bcb::Work::WipeAb { .. } | bcb::Work::UnshareBlocks) {
                 programs.extend(prepare(&cfg, booted_slot()?)?);
             }
             if !cfg.device.ab && !cfg.raphael_waiting_for_rom && !matches!(request.work, bcb::Work::Fastboot)
-                && let Err(e) = prepare_unslotted(&cfg)
+                && let Err(e) = prepare_unslotted(&cfg, !matches!(request.work, bcb::Work::Menu))
             {
                 skyward_sys::kmsg(&format!("unslotted ROM mounts and services not prepared: {e:#}"))?;
-            }
-            if cfg.raphael_retrofit && !cfg.raphael_waiting_for_rom && matches!(request.work, bcb::Work::Menu)
-                && let Err(error) = raphael_keys::prewarm_modern()
-            {
-                skyward_sys::kmsg(&format!("Raphael Keymaster prewarm unavailable: {error:#}"))?;
             }
             let root = Path::new("/");
             let mut font = root.join(ramdisk::FONT);
@@ -1037,7 +1038,7 @@ fn recovery() -> Result<()> {
 }
 
 #[cfg(target_os = "android")]
-fn prepare_unslotted(cfg: &DeviceConfig) -> Result<()> {
+fn prepare_unslotted(cfg: &DeviceConfig, start_keys: bool) -> Result<()> {
     if cfg.raphael_retrofit {
         return prepare_raphael_retrofit(cfg);
     }
@@ -1054,7 +1055,7 @@ fn prepare_unslotted(cfg: &DeviceConfig) -> Result<()> {
         {
             skyward_sys::kmsg(&format!("Raphael standard system not mounted for ROM information: {error:#}"))?;
         }
-        if let Err(error) = raphael_keys::Services::ensure_started() {
+        if start_keys && let Err(error) = raphael_keys::Services::ensure_started() {
             skyward_sys::kmsg(&format!("Raphael Keymaster setup failed: {error:#}"))?;
         }
     }

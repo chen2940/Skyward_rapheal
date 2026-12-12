@@ -81,7 +81,11 @@ static bool DownloadSessionName(const std::string &name) {
            name.find_first_not_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz", 6) == std::string::npos;
 }
 
-static void BindDownloads(int inherited, const std::string &source, const std::string &dest) {
+static bool IsRamFilesystem(const struct statfs &fs) {
+    return fs.f_type == 0x01021994 || fs.f_type == 0x858458f6; // tmpfs or ramfs
+}
+
+static bool BindDownloads(int inherited, const std::string &source, const std::string &dest) {
     struct stat original{}, current{};
     Check(fstat(inherited, &original) == 0 && S_ISDIR(original.st_mode) && original.st_uid == kUid &&
           (original.st_mode & 0777) == 0700, "validate browser download staging descriptor");
@@ -92,11 +96,23 @@ static void BindDownloads(int inherited, const std::string &source, const std::s
         errno = ESTALE;
         Check(false, "download staging changed during browser setup");
     }
+    struct statfs fs{};
+    Check(fstatfs(local, &fs) == 0, "inspect browser download filesystem");
     const auto local_path = "/proc/self/fd/" + std::to_string(local);
     Check(mount(local_path.c_str(), dest.c_str(), nullptr, MS_BIND, nullptr) == 0, "bind browser download staging");
     Check(mount(nullptr, dest.c_str(), nullptr, MS_BIND | MS_REMOUNT | kPrivate, nullptr) == 0, "restrict browser download mount");
     close(local);
     close(inherited);
+    return !IsRamFilesystem(fs);
+}
+
+static void LimitBrowserFiles(bool disk_downloads) {
+    // RLIMIT_FSIZE also covers disk downloads; writable RAM mounts keep their quotas.
+    if (!disk_downloads) {
+        const struct rlimit size{256U << 20, 256U << 20};
+        Check(setrlimit(RLIMIT_FSIZE, &size) == 0, "browser file size limit");
+    }
+    Check(signal(SIGXFSZ, SIG_IGN) != SIG_ERR, "report oversized browser files as I/O errors");
 }
 
 static int ExitCode(int status) {
@@ -153,8 +169,10 @@ static void Supervise(bool downloads) {
 }
 
 int main(int argc, char **argv) {
-    const bool downloads = argc == 4 && DownloadSessionName(argv[3]);
-    if ((argc != 3 && !downloads) || getuid() != 0 || geteuid() != 0) return kJailSetup;
+    const bool font = argc > 3 && strcmp(argv[3], "--font") == 0;
+    const int next = font ? 4 : 3;
+    const bool downloads = argc == next + 1 && DownloadSessionName(argv[next]);
+    if ((argc != next && !downloads) || getuid() != 0 || geteuid() != 0) return kJailSetup;
     const std::string root = argv[1];
     const std::string prefix = "/tmp/skyward-aera-web-";
     if (root.compare(0, prefix.size(), prefix) || root.size() != prefix.size() + 6 ||
@@ -165,7 +183,7 @@ int main(int argc, char **argv) {
     struct statfs fs{};
     Check(lstat(root.c_str(), &info) == 0 && S_ISDIR(info.st_mode) && info.st_uid == 0 &&
           (info.st_mode & 0777) == 0700 && statfs(root.c_str(), &fs) == 0 &&
-          (fs.f_type == 0x01021994 || fs.f_type == 0x858458f6), "private RAM runtime");
+          IsRamFilesystem(fs), "private RAM runtime");
     Supervise(downloads);
     umask(0022);
     for (const auto *name : {"/etc", "/proc", "/dev", "/tmp", "/run"}) Directory(root + name);
@@ -176,10 +194,11 @@ int main(int argc, char **argv) {
           mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) == 0 &&
           sethostname("skyward-browser", 15) == 0, "private browser namespace");
     Check(mount(root.c_str(), root.c_str(), nullptr, MS_BIND, nullptr) == 0, "bind verified runtime");
+    bool disk_downloads = false;
     if (downloads) {
         const auto dest = root + "/downloads";
         Directory(dest);
-        BindDownloads(5, std::string("/sdcard/Skyward/Download/") + argv[3] + "/incoming", dest);
+        disk_downloads = BindDownloads(5, std::string("/sdcard/Skyward/Download/") + argv[next] + "/incoming", dest);
     }
     BindRecoveryFont(root);
     MountTmp(root + "/tmp", kPrivate, "size=256M,mode=1777");
@@ -204,10 +223,10 @@ int main(int argc, char **argv) {
           lstat("/sys", &info) != 0 && errno == ENOENT && lstat("/dev/block", &info) != 0 && errno == ENOENT,
           "validate inaccessible recovery paths");
 
-    const struct rlimit no_core{0, 0}, files{512, 512}, processes{256, 256}, size{256U << 20, 256U << 20};
+    const struct rlimit no_core{0, 0}, files{512, 512}, processes{256, 256};
     Check(setrlimit(RLIMIT_CORE, &no_core) == 0 && setrlimit(RLIMIT_NOFILE, &files) == 0 &&
-          setrlimit(RLIMIT_NPROC, &processes) == 0 && setrlimit(RLIMIT_FSIZE, &size) == 0, "browser resource limits");
-    Check(signal(SIGXFSZ, SIG_IGN) != SIG_ERR, "report oversized browser files as I/O errors");
+          setrlimit(RLIMIT_NPROC, &processes) == 0, "browser resource limits");
+    LimitBrowserFiles(disk_downloads);
     for (int capability = 0; ; ++capability) {
         if (prctl(PR_CAPBSET_READ, capability, 0, 0, 0) < 0) {
             Check(errno == EINVAL, "read capability bounds");
@@ -232,7 +251,10 @@ int main(int argc, char **argv) {
         "EGL_PLATFORM=surfaceless", "ZINK_DESCRIPTORS=lazy", "ZINK_DEBUG=sync,flushsync", "MESA_SHADER_CACHE_DISABLE=true",
         "GST_PLUGIN_SYSTEM_PATH=/usr/lib/gstreamer-1.0", "GST_PLUGIN_SCANNER=/usr/libexec/gstreamer-1.0/gst-plugin-scanner",
         "GST_REGISTRY=/tmp/gstreamer-registry.bin", "GST_REGISTRY_REUSE_PLUGIN_SCANNER=no",
-        "ICU_DATA=/usr/share/icu/76.1", "FONTCONFIG_PATH=/etc/fonts", "XKB_CONFIG_ROOT=/usr/share/X11/xkb", nullptr,
+        // Match the pipeline WebKit 2.52 already uses for MSE and blob media.
+        "WEBKIT_GST_USE_PLAYBIN3=1",
+        "ICU_DATA=/usr/share/icu/76.1", "FONTCONFIG_PATH=/etc/fonts", "XKB_CONFIG_ROOT=/usr/share/X11/xkb",
+        font ? "FONTCONFIG_FILE=/skyward-font/fonts.conf" : "FONTCONFIG_FILE=/etc/fonts/fonts.conf", nullptr,
     };
     execve(args[0], const_cast<char *const *>(args), const_cast<char *const *>(environment));
     Check(false, "exec verified AERA Browser", kWorkerExec);

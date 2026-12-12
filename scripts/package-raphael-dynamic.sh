@@ -42,7 +42,9 @@ upstream = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["wor
 version = (out / "VERSION").read_text(encoding="utf-8").strip()
 if not re.fullmatch(rf"{re.escape(upstream)}\.raphael\.(?:r|test)[1-9][0-9]{{0,9}}", version):
     raise SystemExit("Invalid Raphael build version")
-name = f"skyward-v{version}-raphael-{edition}-helium"
+name = f"skyward-v{version}-raphael"
+if edition == "dynamic":
+    name += "-dynamic-helium"
 asset = out / f"{name}.zip"
 with zipfile.ZipFile(asset, "x", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
     archive.write(image, f"{name}.img")

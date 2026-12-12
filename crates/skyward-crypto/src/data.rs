@@ -31,6 +31,7 @@ pub const OLD_USERDATA: &str = "skyward-raphael-old-data";
 /// phone shows them to apps.
 pub const SHARED_STORAGE: &str = "/data/media";
 pub const SDCARD: &str = "/sdcard";
+pub const RAPHAEL_STAGING_ROOT: &str = "/.skyward-staging/0";
 
 /// The phone's owner, the first of its users.
 const OWNER: u32 = 0;
@@ -217,6 +218,14 @@ pub(crate) fn prepare_raphael_storage(entries: &[Entry], standard_staging: bool)
     let media = point.join(raphael_media_directory(standard_staging));
     let owner = media.join(OWNER.to_string());
     let sdcard = Path::new(SDCARD);
+    if standard_staging {
+        anyhow::ensure!(!crate::fscrypt::has_policy(point)?, "userdata root has a file encryption policy");
+        for path in [&media, &owner] {
+            if direct_directory(path)? {
+                anyhow::ensure!(!crate::fscrypt::has_policy(path)?, "{} has a file encryption policy", path.display());
+            }
+        }
+    }
     anyhow::ensure!(!mount::is_mount_point(&media)? && !mount::is_mount_point(&owner)?,
         "another filesystem is mounted over shared storage");
     if let Some(shown) = mount::visible(sdcard)? {
@@ -251,6 +260,19 @@ pub fn open_waiting_for_raphael_rom(retrofit: bool) -> Result<Opening> {
         return Err(error);
     }
     Ok(Opening { mounted, closed: Vec::new() })
+}
+
+/// Keep Recovery folders available on standard Raphael before Android has
+/// created its media tree. Never substitute staging for locked media.
+pub fn prepare_raphael_staging() -> Result<()> {
+    let entries = table()?;
+    if encryption::plain_data(&entries)?
+        && !direct_directory(Path::new(SHARED_STORAGE))?
+        && !mount::is_mount_point(Path::new(SDCARD))?
+    {
+        prepare_raphael_storage(&entries, true)?;
+    }
+    Ok(())
 }
 
 /// Close what opening the partition opened, where the recovery opened it:

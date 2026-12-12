@@ -129,7 +129,7 @@ jobs:
         if: needs.base.result == 'success'
         with:
           name: raphael-recovery-assets
-          path: ${{ runner.temp }}/raphael-dual-out/skyward-${{ github.ref_name }}-raphael-dual-helium.zip
+          path: ${{ runner.temp }}/raphael-dual-out/skyward-${{ github.ref_name }}-raphael.zip
           if-no-files-found: error
 
   release:
@@ -151,7 +151,7 @@ jobs:
         working-directory: release
         shell: bash
         run: |
-          dual="skyward-$GITHUB_REF_NAME-raphael-dual-helium.zip"
-          sha256sum -- "$dual" > SHA256SUMS
+          asset="skyward-$GITHUB_REF_NAME-raphael.zip"
+          sha256sum -- "$asset" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes \
-            "$dual#Redmi K20 Pro (raphael, standard and dynamic partitions)" SHA256SUMS
+            "$asset#Redmi K20 Pro (raphael, standard and dynamic partitions)" SHA256SUMS

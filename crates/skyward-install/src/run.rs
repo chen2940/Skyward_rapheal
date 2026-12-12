@@ -21,6 +21,7 @@ use crate::package::{self, Package, RetrofitScript};
 use crate::package::{Build, Phone, Update};
 use crate::script::{self, Bar, Request};
 use crate::script_stage::{ExecutableStage, InstallScratch};
+use crate::signature::{self, Verdict};
 use crate::{Command, Event, Failure, Options, Outcome, RaphaelSystem, Refusal, Stage, SCRIPT_LOG};
 #[cfg(feature = "ab")]
 use crate::{Reflash, ENGINE_LOG};
@@ -280,7 +281,7 @@ fn receive(ctx: &mut Context, mut conn: Connection<Endpoints>, offer: Offer, res
         }
     };
     let mount = mounted.serve(conn);
-    let done = install(ctx, &mount, None).unwrap_or_else(Done::Error);
+    let done = install(ctx, &mount, offer.size, None).unwrap_or_else(Done::Error);
     let (mut conn, served) = mount.unmount();
     let outcome = conclude(done, served, ctx.origin);
     finish(&mut conn, ending(&outcome));
@@ -323,7 +324,7 @@ fn serve_local<S: fuse::Source + Send + 'static>(ctx: &mut Context, source: S, o
         Err(e) => return failed(e),
     };
     let mount = mounted.serve(source);
-    let done = install(ctx, &mount, file_name).unwrap_or_else(Done::Error);
+    let done = install(ctx, &mount, offer.size, file_name).unwrap_or_else(Done::Error);
     let (_, served) = mount.unmount();
     conclude(done, served, ctx.origin)
 }
@@ -449,11 +450,19 @@ fn conclude(done: Done, served: Result<Option<Fault>>, origin: Origin) -> Outcom
 
 /// Install the package being served; `file_name` is the name
 /// of its file, where it is one on the phone.
-fn install<S>(ctx: &mut Context, _mount: &Mount<S>, file_name: Option<&str>) -> Result<Done> {
+fn install<S>(ctx: &mut Context, _mount: &Mount<S>, size: u64, file_name: Option<&str>) -> Result<Done> {
     let file = File::open(fuse::PACKAGE).context("open the package")?;
     let retrofit = ctx.options.prepare_raphael_system.is_some();
     let package = package::identify_for(BufReader::with_capacity(1 << 16, file), retrofit)?;
     let _ = kmsg(&format!("install: {}", describe(&package)));
+    if ctx.options.check_signature && checks_zip_signature(&package) {
+        match verify_signature(ctx, size)? {
+            Verdict::Signed => {}
+            Verdict::Unsigned => return Ok(Done::Decided(Outcome::Refused(Refusal::Unsigned))),
+            Verdict::Unverified => return Ok(Done::Decided(Outcome::Refused(Refusal::Unverified))),
+            Verdict::Stopped => return Ok(Done::Decided(Outcome::Cancelled)),
+        }
+    }
     match package {
         #[cfg(feature = "ab")]
         Package::Update(update) => update_system(ctx, _mount, &update),
@@ -478,6 +487,36 @@ fn install<S>(ctx: &mut Context, _mount: &Mount<S>, file_name: Option<&str>) -> 
         Package::System(contents) => install_system(ctx, &contents),
         Package::Unknown => Ok(Done::Decided(Outcome::Refused(Refusal::Unknown))),
     }
+}
+
+fn checks_zip_signature(package: &Package) -> bool {
+    match package {
+        Package::Script => true,
+        #[cfg(feature = "ab")]
+        Package::Update(_) => true,
+        _ => false,
+    }
+}
+
+fn verify_signature(ctx: &Context, size: u64) -> Result<Verdict> {
+    if ctx.shared.cancelled() { return Ok(Verdict::Stopped); }
+    let keys = if ctx.options.raphael_ota_keys {
+        signature::raphael_keys().context("load the official Raphael OTA certificate")?
+    } else {
+        let certificates = File::open(signature::CERTIFICATES).with_context(|| format!("open {}", signature::CERTIFICATES))?;
+        signature::keys(BufReader::new(certificates)).with_context(|| format!("read {}", signature::CERTIFICATES))?
+    };
+    // Verify through the same FUSE mount as installation. Its block hashes
+    // reject changes to the bytes if they are read again during installation.
+    let package = File::open(fuse::PACKAGE).context("open the package for signature verification")?;
+    let mut told: Option<Instant> = None;
+    signature::verify(package, size, &keys, |done, total| {
+        if done == total || told.is_none_or(|at| at.elapsed() >= PROGRESS_EVERY) {
+            ctx.send(Event::Progress(Stage::Signature { done, total }));
+            told = Some(Instant::now());
+        }
+        !ctx.shared.cancelled()
+    })
 }
 
 /// Install the system in the package beside the installed one, once the

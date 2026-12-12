@@ -107,6 +107,9 @@ impl App {
 
     pub fn data_unmounted(&mut self) {
         self.state.data = Data::Closed;
+        self.state.root.modules = None;
+        self.state.root.selected_module = None;
+        self.state.raphael_staging = false;
         self.state.file_transfer = false;
         self.state.code.clear();
         self.state.pattern.clear();

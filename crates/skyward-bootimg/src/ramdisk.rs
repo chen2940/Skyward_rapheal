@@ -103,6 +103,11 @@ impl Ramdisk {
         compress_tool("xz", &["--format=lzma", "-6", "-c"], self.archive()?)
     }
 
+    /// Use a 16 MiB LZMA dictionary for space-constrained ramdisk experiments.
+    pub fn encode_lzma_compact(&self) -> Result<Vec<u8>> {
+        compress_tool("xz", &["--format=lzma", "--lzma1=dict=16MiB,nice=273,depth=512", "-c"], self.archive()?)
+    }
+
     /// Keep the image's ramdisk compression when rebuilding it.
     pub fn encode_like(&self, stock: &[u8]) -> Result<Vec<u8>> {
         if stock.starts_with(&LZMA_MAGIC) {
@@ -333,6 +338,14 @@ mod tests {
         let bytes = rd.encode_like(&[0x1f, 0x8b]).unwrap();
         assert!(bytes.starts_with(&[0x1f, 0x8b]));
         assert_eq!(Ramdisk::decode(&bytes).unwrap().find("init").unwrap().data, b"program");
+    }
+
+    #[test]
+    fn a_compact_lzma_ramdisk_round_trips() {
+        let rd = Ramdisk { entries: vec![mine("init", S_IFREG | 0o750, b"program")] };
+        let bytes = rd.encode_lzma_compact().unwrap();
+        assert_eq!(u32::from_le_bytes(bytes[1..5].try_into().unwrap()), 16 << 20);
+        assert_eq!(Ramdisk::decode(&bytes).unwrap().archive().unwrap(), rd.archive().unwrap());
     }
 
     #[test]

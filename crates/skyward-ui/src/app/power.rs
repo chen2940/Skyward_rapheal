@@ -3,9 +3,14 @@
 
 use super::*;
 
+const UNLOCK_MIN_RISE: f32 = 0.30;
+const UNLOCK_HINT_RETURN_MS: u64 = 200;
+
 pub(super) struct UnlockSwipe {
     start: (f32, f32),
     qualifies: bool,
+    hint_start: f32,
+    hint_rise: f32,
 }
 
 impl App {
@@ -17,23 +22,57 @@ impl App {
         match event {
             Touch::Down(x, y) => {
                 self.stir(now);
-                self.unlock_swipe = (!self.just_woke(now) && y >= self.h as f32 * 0.5)
-                    .then_some(UnlockSwipe { start: (x, y), qualifies: false });
+                if !self.just_woke(now) && y >= self.h as f32 * 0.5 {
+                    let hint_start = self.unlock_hint_rise(now);
+                    self.unlock_hint_return = None;
+                    self.unlock_swipe = Some(UnlockSwipe {
+                        start: (x, y), qualifies: false, hint_start, hint_rise: hint_start,
+                    });
+                }
             }
             Touch::Move(x, y) => {
                 if let Some(swipe) = &mut self.unlock_swipe {
                     let rise = swipe.start.1 - y;
                     let side = (swipe.start.0 - x).abs();
-                    swipe.qualifies = rise >= self.h as f32 * 0.15 && side <= rise * 0.6;
+                    let limit = self.h as f32 * UNLOCK_MIN_RISE;
+                    swipe.qualifies = rise >= limit && side <= rise * 0.6;
+                    let hint_rise = (swipe.hint_start + rise).clamp(0.0, limit);
+                    if hint_rise != swipe.hint_rise {
+                        swipe.hint_rise = hint_rise;
+                        self.dirty = true;
+                    }
                 }
             }
             Touch::Up => {
-                if self.unlock_swipe.take().is_some_and(|swipe| swipe.qualifies) {
-                    self.wake_locked = false;
-                    self.stir(now);
-                    self.dirty = true;
+                if let Some(swipe) = self.unlock_swipe.take() {
+                    if swipe.qualifies {
+                        self.wake_locked = false;
+                        self.stir(now);
+                        self.dirty = true;
+                    } else if swipe.hint_rise > 0.0 {
+                        self.unlock_hint_return = Some((swipe.hint_rise, now));
+                    }
                 }
             }
+        }
+    }
+
+    pub(super) fn unlock_hint_rise(&self, now: u64) -> f32 {
+        if let Some(swipe) = &self.unlock_swipe {
+            swipe.hint_rise
+        } else if let Some((rise, since)) = self.unlock_hint_return {
+            rise * (1.0 - Ease::Out(UNLOCK_HINT_RETURN_MS, 3).progress(now.saturating_sub(since)))
+        } else {
+            0.0
+        }
+    }
+
+    pub(super) fn tick_unlock_hint(&mut self, now: u64) {
+        if let Some((_, since)) = self.unlock_hint_return {
+            if now.saturating_sub(since) >= UNLOCK_HINT_RETURN_MS {
+                self.unlock_hint_return = None;
+            }
+            self.dirty = true;
         }
     }
 
@@ -80,6 +119,8 @@ impl App {
     /// panel lit for it, which then goes dark again.
     pub fn plugged(&mut self, now: u64, cable_in: bool) {
         if cable_in {
+            self.unlock_swipe = None;
+            self.unlock_hint_return = None;
             let dark = !self.display_on;
             let mut shown = self.charging.take().map_or(Fade::hidden(CHARGE_SHOW, CHARGE_HIDE), |c| c.shown);
             if dark {
@@ -132,6 +173,7 @@ impl App {
         self.curtain.set(false, now);
         self.display_on = false;
         self.unlock_swipe = None;
+        self.unlock_hint_return = None;
         self.bright = full_brightness();
         match std::mem::replace(&mut self.drag, Drag::Idle) {
             Drag::Confirm { .. } => {
@@ -173,6 +215,36 @@ mod tests {
     use skyward_info::Charge;
 
     #[test]
+    fn unlock_hint_tracks_the_finger_and_eases_back_without_unlocking() {
+        let fonts = fonts();
+        let mut app = App::new(Screen::Home, W, H, PPD);
+        app.wake_locked = true;
+        app.take_dirty();
+        let (x, y) = (W as f32 * 0.5, H as f32 * 0.9);
+        app.touch(Touch::Down(x, y), &fonts, 1000);
+        app.touch(Touch::Move(x, y + 20.0), &fonts, 1010);
+        assert_eq!(app.unlock_hint_rise(1010), 0.0);
+        assert!(!app.take_dirty());
+        app.touch(Touch::Move(x, y - 50.0), &fonts, 1020);
+        assert_eq!(app.unlock_hint_rise(1020), 50.0);
+        assert!(app.take_dirty());
+        app.touch(Touch::Move(x, y - 30.0), &fonts, 1030);
+        assert_eq!(app.unlock_hint_rise(1030), 30.0);
+        app.touch(Touch::Up, &fonts, 1040);
+        assert!(app.wake_locked);
+        assert_eq!(app.unlock_hint_rise(1040), 30.0);
+        assert_eq!(app.deadline(1040), Some(0));
+        app.take_dirty();
+        app.tick(1140);
+        assert!((0.0..30.0).contains(&app.unlock_hint_rise(1140)) && app.unlock_hint_rise(1140) > 0.0);
+        assert!(app.take_dirty());
+        app.tick(1240);
+        assert_eq!(app.unlock_hint_rise(1240), 0.0);
+        assert!(app.take_dirty(), "paint the final resting position");
+        assert_ne!(app.deadline(1240), Some(0));
+    }
+
+    #[test]
     fn wake_lock_consumes_taps_and_unlocks_only_with_an_upward_swipe() {
         let (fonts, info) = (fonts(), info());
         let mut app = App::new(Screen::Home, W, H, PPD);
@@ -180,12 +252,20 @@ mod tests {
         app.frame(&fonts, &info);
         app.sleep(1000);
         app.wake(2000);
-        let down = Touch::Down(W as f32 * 0.5, H as f32 * 0.8);
-        for event in [down, Touch::Up, down, Touch::Move(W as f32 * 0.95, H as f32 * 0.5), Touch::Up] {
-            assert!(app.touch(event, &fonts, 3000).is_empty());
+        let (x, h) = (W as f32 * 0.5, H as f32);
+        let down = Touch::Down(x, h * 0.9);
+        for moves in [
+            vec![],
+            vec![Touch::Move(x, h * 0.7)], // Would have met the old 15% threshold.
+            vec![Touch::Move(x * 1.9, h * 0.58)],
+            vec![Touch::Move(x, h * 0.55), Touch::Move(x, h * 0.7)],
+        ] {
+            for event in [down].into_iter().chain(moves).chain([Touch::Up]) {
+                assert!(app.touch(event, &fonts, 3000).is_empty());
+            }
+            assert!(app.wake_locked);
         }
-        assert!(app.wake_locked);
-        for event in [down, Touch::Move(W as f32 * 0.5, H as f32 * 0.5), Touch::Up] {
+        for event in [down, Touch::Move(x, h * 0.59), Touch::Up] {
             assert!(app.touch(event, &fonts, 3100).is_empty());
         }
         assert!(!app.wake_locked);

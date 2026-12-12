@@ -17,6 +17,39 @@ fn check_mount_tree(points: &[&Path], mounts: &[(i32, PathBuf)]) -> Result<()> {
     Ok(())
 }
 
+fn check_auxiliary_mount(
+    name: &str, device: (u32, u32), point: &Path, visible: &Visible, mounts: &[(i32, PathBuf)],
+) -> Result<()> {
+    let known: &[&str] = match name {
+        "persist" => &["/persist", "/mnt/vendor/persist"],
+        "odm" => &["/odm"],
+        "cust" => &["/cust"],
+        _ => &[],
+    };
+    ensure!(known.iter().any(|path| point == Path::new(path)) && visible.device == device
+        && visible.root == Path::new("/") && visible.read_only,
+        "{name} has an unexpected or writable mount at {}", point.display());
+    ensure!(mounts.iter().filter(|(_, path)| path == point).count() == 1,
+        "expected exactly one mount at {}", point.display());
+    check_mount_tree(&[point], mounts)
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn auxiliary_mounts(name: &str, device: (u32, u32)) -> Result<Vec<PathBuf>> {
+    use anyhow::Context;
+    use skyward_block::mount;
+
+    let points = mount::points_of(device)?;
+    if !points.is_empty() {
+        let mounts = mount::mount_ids()?;
+        for point in &points {
+            let visible = mount::visible(point)?.with_context(|| format!("mount changed at {}", point.display()))?;
+            check_auxiliary_mount(name, device, point, &visible, &mounts)?;
+        }
+    }
+    Ok(points)
+}
+
 fn firmware_unmount_order(
     device: (u32, u32), child: &Visible, alias: Option<&Visible>, mounts: &[(i32, PathBuf)],
 ) -> Result<Vec<&'static Path>> {
@@ -93,6 +126,28 @@ mod tests {
 
     fn modem() -> Visible {
         Visible { device: (259, 53), filesystem: "vfat".into(), read_only: true, root: "/".into() }
+    }
+
+    #[test]
+    fn auxiliary_restore_releases_only_known_read_only_mounts() {
+        let mut visible = Visible { device: (259, 40), filesystem: "ext4".into(), read_only: true, root: "/".into() };
+        for (name, path) in [("persist", "/persist"), ("persist", "/mnt/vendor/persist"), ("cust", "/cust"), ("odm", "/odm")] {
+            assert!(check_auxiliary_mount(name, visible.device, Path::new(path), &visible, &mounts(&[path])).is_ok());
+        }
+        let verify = |visible: &Visible, table: &[&str]| {
+            check_auxiliary_mount("persist", (259, 40), Path::new("/persist"), visible, &mounts(table))
+        };
+        assert!(verify(&visible, &["/persist", "/persist"]).is_err());
+        assert!(verify(&visible, &["/persist", "/persist/submount"]).is_err());
+        assert!(check_auxiliary_mount("persist", visible.device, Path::new("/elsewhere"), &visible, &mounts(&["/elsewhere"])).is_err());
+        visible.read_only = false;
+        assert!(verify(&visible, &["/persist"]).is_err());
+        visible.read_only = true;
+        visible.root = "/subdir".into();
+        assert!(verify(&visible, &["/persist"]).is_err());
+        visible.root = "/".into();
+        visible.device = (259, 41);
+        assert!(verify(&visible, &["/persist"]).is_err());
     }
 
     #[test]

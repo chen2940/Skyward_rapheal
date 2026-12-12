@@ -1,8 +1,6 @@
 //! Where the settings the pages keep between starts live: a file of the
-//! recovery's own on /metadata, which every phone here has, which needs no
-//! screen lock to open, and which is there before the data partition opens,
-//! in fastboot too. Skyward keeps /metadata read-only; it is writable only
-//! while the file is written.
+//! recovery's own on /metadata (or /cache on Raphael without metadata).
+//! This does not require a screen lock or an open data partition.
 
 use anyhow::{Context, Result};
 use aes_gcm::{aead::{Aead, KeyInit, Payload}, Aes256Gcm, Nonce};
@@ -21,11 +19,10 @@ use std::path::Path;
 
 const METADATA: &str = "/metadata";
 const FOLDER: &str = "/metadata/skyward";
-const FILE: &str = "/metadata/skyward/settings.json";
-const CREDENTIALS: &str = "/metadata/skyward/credentials.bin";
+const CACHE: &str = "/cache";
+const CREDENTIALS: &str = "credentials.bin";
+const CREDENTIALS_LIMIT: u64 = 256 * 1024;
 const WALLPAPER: &str = "/metadata/skyward/wallpaper.bin";
-/// What a write goes into first, to be moved over the file whole.
-const WRITING: &str = "/metadata/skyward/settings.json.new";
 const DATA_WLAN_FOLDER: &str = "/data/.skyward-wlan";
 pub const WLAN_LIMIT: usize = 24;
 const WLAN_FILE_MAX: u64 = 64 * 1024;
@@ -93,7 +90,7 @@ fn decode_wlan(text: &str) -> Result<SavedWlan> {
 
 pub fn read_wlan(data_open: bool) -> Result<Option<SavedWlan>> {
     wlan_storage(data_open, false, |folder| {
-        if !check_wlan_folder(folder, false)? {
+        if !check_private_folder(folder, false)? {
             return Ok(Vec::new());
         }
         let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(folder.join("wlan.conf")) {
@@ -113,7 +110,7 @@ pub fn read_wlan(data_open: bool) -> Result<Option<SavedWlan>> {
 pub fn write_wlan(entries: &SavedWlan, data_open: bool) -> Result<bool> {
     let text = encode_wlan(entries)?;
     Ok(wlan_storage(data_open, true, |folder| {
-        check_wlan_folder(folder, true)?;
+        check_private_folder(folder, true)?;
         let mut file = tempfile::NamedTempFile::new_in(folder)?;
         file.as_file().set_permissions(fs::Permissions::from_mode(0o600))?;
         file.write_all(text.as_bytes())?;
@@ -123,27 +120,27 @@ pub fn write_wlan(entries: &SavedWlan, data_open: bool) -> Result<bool> {
     })?.is_some())
 }
 
-fn check_wlan_folder(folder: &Path, create: bool) -> Result<bool> {
+fn check_private_folder(folder: &Path, create: bool) -> Result<bool> {
     if create {
         match fs::DirBuilder::new().mode(0o700).create(folder) {
             Ok(()) => File::open(folder.parent().context("missing saved WLAN parent")?)?.sync_all()?,
             Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error).context("create saved WLAN folder"),
+            Err(error) => return Err(error).with_context(|| format!("create {}", folder.display())),
         }
     }
     let meta = match fs::symlink_metadata(folder) {
         Ok(meta) => meta,
         Err(error) if !create && error.kind() == ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error).context("inspect saved WLAN folder"),
+        Err(error) => return Err(error).with_context(|| format!("inspect {}", folder.display())),
     };
-    anyhow::ensure!(meta.is_dir() && meta.uid() == 0 && meta.permissions().mode() & 0o022 == 0, "unsafe saved WLAN folder");
+    anyhow::ensure!(meta.is_dir() && meta.uid() == 0 && meta.permissions().mode() & 0o022 == 0, "unsafe folder {}", folder.display());
     Ok(true)
 }
 
 /// What the file holds. The recovery starts as well where it cannot be
 /// read, as with /metadata damaged, so why goes to the kernel log.
-pub fn read() -> Result<Kept> {
-    match with_metadata(read_file) {
+pub fn read(raphael: bool) -> Result<Kept> {
+    match settings_storage(raphael, false, |folder| read_file(&folder.join("settings.json"))) {
         Ok(kept) => Ok(kept),
         Err(e) => {
             skyward_sys::kmsg(&format!("the settings were not read: {e:#}"))?;
@@ -152,29 +149,26 @@ pub fn read() -> Result<Kept> {
     }
 }
 
-fn read_file() -> Result<Kept> {
-    match fs::read_to_string(FILE) {
+fn read_file(path: &Path) -> Result<Kept> {
+    match fs::read_to_string(path) {
         Ok(text) => match Settings::read(&text) {
             Ok(settings) => Ok(Kept::Settings(Box::new(settings))),
             Err(e) => {
-                skyward_sys::kmsg(&format!("{FILE} does not read as settings, and is written afresh: {e:#}"))?;
+                skyward_sys::kmsg(&format!("{} does not read as settings, and is written afresh: {e:#}", path.display()))?;
                 Ok(Kept::Nothing)
             }
         },
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(Kept::Nothing),
-        Err(e) => Err(e).with_context(|| format!("read {FILE}")),
+        Err(e) => Err(e).with_context(|| format!("read {}", path.display())),
     }
 }
 
 /// Write `settings` whole: into a file beside theirs, flushed, then moved
-/// over it, with /metadata writable only meanwhile.
-pub fn write(settings: &Settings) -> Result<()> {
-    with_metadata(|| {
-        skyward_vab::metadata_writable(true)?;
-        let wrote = write_file(settings);
-        let back = skyward_vab::metadata_writable(false);
-        wrote?;
-        back
+/// over it, with a read-only volume writable only meanwhile.
+pub fn write(settings: &Settings, raphael: bool) -> Result<()> {
+    settings_storage(raphael, true, |folder| {
+        check_private_folder(folder, true)?;
+        replace_private_file(folder, "settings.json", settings.text().as_bytes())
     })
 }
 
@@ -268,69 +262,102 @@ fn write_wallpaper(selected: Option<&SavedWallpaper>) -> Result<()> {
 }
 
 /// Read the credentials the user explicitly chose to remember. They are
-/// encrypted with a key derived from the device's metadata encryption key,
+/// encrypted with a key derived from the hardware-protected userdata key,
 /// so the settings file never contains a reusable screen-lock secret.
-pub fn read_credentials() -> Result<(Credentials, bool)> {
-    with_metadata(|| {
-        let bytes = match fs::read(CREDENTIALS) {
-            Ok(bytes) => bytes,
+pub fn read_credentials(raphael: bool) -> Result<(Credentials, bool)> {
+    settings_storage(raphael, false, |folder| {
+        if !check_private_folder(folder, false)? {
+            return Ok((Credentials::new(), false));
+        }
+        let path = folder.join(CREDENTIALS);
+        let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&path) {
+            Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok((Credentials::new(), false)),
-            Err(e) => return Err(e).with_context(|| format!("read {CREDENTIALS}")),
+            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
         };
-        let plain = open_credentials(&bytes)?;
+        let meta = file.metadata()?;
+        anyhow::ensure!(meta.is_file() && meta.uid() == 0 && meta.permissions().mode() & 0o077 == 0,
+            "unsafe saved credentials file");
+        let mut bytes = Vec::new();
+        file.take(CREDENTIALS_LIMIT + 1).read_to_end(&mut bytes)?;
+        anyhow::ensure!(bytes.len() as u64 <= CREDENTIALS_LIMIT, "saved credentials file is too large");
+        let plain = open_credentials(&bytes, &credentials_key()?)?;
         remembered::decode(&plain)
     })
 }
 
 /// Write all remembered credentials atomically; an empty map removes them.
-pub fn write_credentials(credentials: &Credentials) -> Result<()> {
-    with_metadata(|| {
-        skyward_vab::metadata_writable(true)?;
-        let wrote = write_credentials_file(credentials);
-        let back = skyward_vab::metadata_writable(false);
-        wrote?;
-        back
+pub fn write_credentials(credentials: &Credentials, raphael: bool) -> Result<()> {
+    let encrypted = if credentials.is_empty() { None } else {
+        // Unwrap while metadata still has its usual mount flags. Do not write
+        // any password if the current ROM's hardware key is unavailable.
+        Some(settings_storage(raphael, false, |_| seal_credentials(&remembered::encode(credentials)?, &credentials_key()?))?)
+    };
+    settings_storage(raphael, true, |folder| {
+        if let Some(bytes) = encrypted {
+            check_private_folder(folder, true)?;
+            return replace_private_file(folder, CREDENTIALS, &bytes);
+        }
+        if check_private_folder(folder, false)? {
+            let path = folder.join(CREDENTIALS);
+            match fs::remove_file(&path) {
+                Ok(()) => File::open(folder)?.sync_all().context("sync removal of remembered credentials")?,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("remove {}", path.display())),
+            }
+        }
+        Ok(())
     })
 }
 
-fn write_credentials_file(credentials: &Credentials) -> Result<()> {
-    fs::create_dir_all(FOLDER).with_context(|| format!("make {FOLDER}"))?;
-    if credentials.is_empty() {
-        match fs::remove_file(CREDENTIALS) {
-            Ok(()) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(e).with_context(|| format!("remove {CREDENTIALS}")),
-        }
-        return File::open(FOLDER)?.sync_all().context("sync removal of remembered credentials");
-    }
-    let plain = remembered::encode(credentials)?;
-    let encrypted = seal_credentials(&plain)?;
-    let writing = format!("{CREDENTIALS}.new");
-    let mut file = OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&writing)
-        .with_context(|| format!("make {writing}"))?;
-    file.write_all(&encrypted).with_context(|| format!("write {writing}"))?;
-    file.sync_all().with_context(|| format!("write {writing}"))?;
-    file.set_permissions(fs::Permissions::from_mode(0o600)).with_context(|| format!("protect {writing}"))?;
-    fs::rename(&writing, CREDENTIALS).with_context(|| format!("move {writing} over {CREDENTIALS}"))?;
-    File::open(FOLDER).and_then(|folder| folder.sync_all()).with_context(|| format!("write {FOLDER}"))
+fn replace_private_file(folder: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(folder)?;
+    file.as_file().set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(folder.join(name)).with_context(|| format!("replace {name}"))?;
+    File::open(folder)?.sync_all().with_context(|| format!("sync {}", folder.display()))
 }
 
 fn credentials_key() -> Result<[u8; 32]> {
-    let stored = skyward_crypto::keystore::StoredKey::load(Path::new("/metadata/vold/metadata_encryption/key"))
-        .context("read the device metadata encryption key")?;
-    let metadata_key = crate::decrypt::with_key_service(|service| {
-        stored.unwrap(skyward_crypto::keystore::Unwrap::Hardware(service))
-    })
-    .map_err(anyhow::Error::msg)?;
+    use skyward_crypto::keystore::{StoredKey, Unwrap};
+    let table = skyward_block::fstab::read(skyward_crypto::data::MOUNT)?;
+    let (path, legacy_ice) = credential_key_location(&table)?;
+    if path.starts_with(skyward_crypto::data::MOUNT) {
+        anyhow::ensure!(mount::is_mount_point(Path::new(skyward_crypto::data::MOUNT))?, "open userdata before accessing its encryption key");
+    }
+    let stored = StoredKey::load(&path).context("read the userdata encryption key")?;
+    let key = if legacy_ice {
+        crate::raphael_keys::with_binder(|binder| {
+            let service = skyward_crypto::keymaster::Keymaster::open(binder)?;
+            stored.unwrap(Unwrap::Hardware(&service))
+        })
+    } else {
+        crate::decrypt::with_key_service(|service| stored.unwrap(Unwrap::Hardware(service)))
+    }.map_err(anyhow::Error::msg)?;
+    anyhow::ensure!(!key.is_empty(), "empty userdata encryption key");
     let mut hash = Sha256::new();
     hash.update(b"skyward remembered credentials\0");
-    hash.update(metadata_key);
+    hash.update(key);
     Ok(hash.finalize().into())
 }
 
-fn seal_credentials(plain: &[u8]) -> Result<Vec<u8>> {
-    let key = credentials_key()?;
-    let cipher = Aes256Gcm::new_from_slice(&key).expect("AES-256 key has the right size");
+fn credential_key_location(table: &[skyward_block::fstab::Entry]) -> Result<(std::path::PathBuf, bool)> {
+    use skyward_crypto::encryption;
+    let legacy_ice = encryption::legacy_qti_ice(table);
+    if !legacy_ice && let Some((entry, _)) = encryption::whole(table)? {
+        let path = encryption::key_dir(entry)?;
+        anyhow::ensure!(path.starts_with(METADATA) && !path.components().any(|c| c == std::path::Component::ParentDir),
+            "metadata encryption key must be on /metadata");
+        return Ok((path, false));
+    }
+    anyhow::ensure!(encryption::files(table), "no file encryption key is configured");
+    Ok(("/data/unencrypted/key".into(), legacy_ice))
+}
+
+fn seal_credentials(plain: &[u8], key: &[u8; 32]) -> Result<Vec<u8>> {
+    anyhow::ensure!(plain.len() as u64 <= CREDENTIALS_LIMIT - 12 - 16, "too many saved credentials");
+    let cipher = Aes256Gcm::new_from_slice(key).expect("AES-256 key has the right size");
     let mut nonce = [0u8; 12];
     File::open("/dev/urandom").context("open the device random source")?.read_exact(&mut nonce).context("read the credential nonce")?;
     let body = cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: plain, aad: b"skyward-credentials-v1" })
@@ -338,10 +365,9 @@ fn seal_credentials(plain: &[u8]) -> Result<Vec<u8>> {
     Ok([nonce.as_slice(), body.as_slice()].concat())
 }
 
-fn open_credentials(stored: &[u8]) -> Result<Vec<u8>> {
+fn open_credentials(stored: &[u8], key: &[u8; 32]) -> Result<Vec<u8>> {
     anyhow::ensure!(stored.len() >= 12 + 16, "remembered credentials are too short");
-    let key = credentials_key()?;
-    let cipher = Aes256Gcm::new_from_slice(&key).expect("AES-256 key has the right size");
+    let cipher = Aes256Gcm::new_from_slice(key).expect("AES-256 key has the right size");
     cipher.decrypt(Nonce::from_slice(&stored[..12]), Payload { msg: &stored[12..], aad: b"skyward-credentials-v1" })
         .map_err(|_| anyhow::anyhow!("decrypt remembered credentials"))
 }
@@ -364,13 +390,39 @@ mod tests {
 
 }
 
-fn write_file(settings: &Settings) -> Result<()> {
-    fs::create_dir_all(FOLDER).with_context(|| format!("make {FOLDER}"))?;
-    let mut file = File::create(WRITING).with_context(|| format!("make {WRITING}"))?;
-    file.write_all(settings.text().as_bytes()).with_context(|| format!("write {WRITING}"))?;
-    file.sync_all().with_context(|| format!("write {WRITING}"))?;
-    fs::rename(WRITING, FILE).with_context(|| format!("move {WRITING} over {FILE}"))?;
-    File::open(FOLDER).and_then(|folder| folder.sync_all()).with_context(|| format!("write {FOLDER}"))
+fn settings_storage<T>(raphael: bool, write: bool, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    if !raphael || crate::standalone::present("metadata")? {
+        return with_metadata(|| with_writable_storage(Path::new(METADATA), write, || work(Path::new(FOLDER))));
+    }
+    let at = Path::new(CACHE);
+    let device = crate::raphael_parts::device("cache")?;
+    let existing = mount::visible(at)?;
+    if let Some(visible) = &existing {
+        anyhow::ensure!(visible.device == skyward_block::devnum(&device)? && visible.root == Path::new("/"),
+            "unexpected mount at {CACHE}");
+    } else {
+        mount::mount_ro(&device, at).context("mount Raphael cache for settings")?;
+    }
+    let done = with_writable_storage(at, write, || work(&at.join("skyward")));
+    if existing.is_none() {
+        let unmounted = mount::umount(at);
+        let value = done?;
+        unmounted?;
+        return Ok(value);
+    }
+    done
+}
+
+fn with_writable_storage<T>(volume: &Path, write: bool, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    if !write || !mount::visible(volume)?.context("settings volume is not mounted")?.read_only {
+        return work();
+    }
+    mount::remount_writable(volume, true)?;
+    let result = work();
+    let back = mount::remount_writable(volume, false);
+    let value = result?;
+    back?;
+    Ok(value)
 }
 
 /// Do `work` on /metadata, mounted read-only for the moment where it is not

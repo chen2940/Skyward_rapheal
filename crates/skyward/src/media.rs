@@ -10,7 +10,7 @@ use std::{
 
 const DECODER: &str = "/system/bin/skyward-ffmpeg";
 const PROBE: &str = "/system/bin/skyward-ffprobe";
-const PLAYER: &str = "/system/bin/skyward-tinyplay";
+pub(crate) const PLAYER: &str = "/system/bin/skyward-tinyplay";
 
 const AUDIO_FORMATS: &str = "mp3,flac,wav,mov,aac,ogg";
 const MAX_COVER_BYTES: usize = 8 << 20;

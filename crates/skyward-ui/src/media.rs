@@ -47,6 +47,37 @@ impl BrowserFrame {
         Ok(Self { size, pixels })
     }
 
+    /// A conservative source rectangle, with horizontal edges at block boundaries.
+    pub(crate) fn changed_area(&self, previous: &Self) -> Option<Rect> {
+        debug_assert_eq!(self.size, previous.size);
+        if Arc::ptr_eq(&self.pixels, &previous.pixels) { return None; }
+        const BLOCK: usize = 64 * 4;
+        let (width, height) = self.size;
+        let stride = width as usize * 4;
+        let blocks = stride.div_ceil(BLOCK);
+        let mut left = blocks;
+        let mut right = 0;
+        let mut top = height as usize;
+        let mut bottom = 0;
+        for (y, (a, b)) in self.pixels.chunks_exact(stride)
+            .zip(previous.pixels.chunks_exact(stride)).enumerate()
+        {
+            if a == b { continue; }
+            top = top.min(y);
+            bottom = y + 1;
+            let pairs = || a.chunks(BLOCK).zip(b.chunks(BLOCK));
+            if let Some(first) = pairs().take(left).position(|(a, b)| a != b) { left = first; }
+            if let Some(last) = pairs().rev().take(blocks - right).position(|(a, b)| a != b) {
+                right = blocks - last;
+            }
+        }
+        (top < bottom).then(|| {
+            let x = (left * BLOCK / 4) as u32;
+            let end = width.min((right * BLOCK / 4) as u32);
+            Rect::new(x as f32, top as f32, (end - x) as f32, (bottom - top) as f32)
+        })
+    }
+
     pub fn draw(&self, canvas: &mut Canvas, bounds: Rect, clip: Rect) {
         let (width, height) = self.size;
         if bounds.w <= 0.0 || bounds.h <= 0.0 { return; }

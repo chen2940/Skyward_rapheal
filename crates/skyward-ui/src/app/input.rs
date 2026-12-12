@@ -135,7 +135,7 @@ impl App {
                     .map(|(_, r)| r);
                 self.drag = match hit {
                     Some((Action::Slider(which), track)) => {
-                        self.set_slider(&t, which, track, x);
+                        self.set_slider(which, track, x);
                         Drag::Slider(which, track)
                     }
                     Some((Action::Confirm(which), track)) if self.on_knob(track, x) => {
@@ -210,13 +210,12 @@ impl App {
                     self.dirty = true;
                 }
                 Drag::Slider(which, track) => {
-                    self.set_slider(&t, which, track, x);
+                    self.set_slider(which, track, x);
                     self.drag = Drag::Slider(which, track);
                 }
                 Drag::Confirm { which, track, grab } => {
                     let travel = (track.w - track.h).max(1.0);
-                    self.state.confirm = ((x - grab - track.x) / travel).clamp(0.0, 1.0);
-                    self.repaint_confirm(&t, f, which, track);
+                    self.move_knob(which, track, ((x - grab - track.x) / travel).clamp(0.0, 1.0));
                     self.drag = Drag::Confirm { which, track, grab };
                 }
                 Drag::Pattern => {
@@ -272,7 +271,7 @@ impl App {
                         _ => self.settle_fold(now),
                     }
                 }
-                Drag::Edge { armed: true, .. } => fx.extend(self.back(now)),
+                Drag::Edge { armed: true, .. } => fx.extend(self.edge_back(now)),
                 Drag::Edge { start, from_left, x, cy, .. } => {
                     // Short of going back, the cue sinks back into the edge.
                     let travel = if from_left { x - start } else { start - x };
@@ -282,8 +281,7 @@ impl App {
                 }
                 Drag::Confirm { which, track, .. } => {
                     let done = self.state.confirm > SLID;
-                    self.state.confirm = 0.0;
-                    self.repaint_confirm(&t, f, which, track);
+                    self.move_knob(which, track, 0.0);
                     if done {
                         fx.extend(self.confirmed(which, now));
                     }
@@ -349,6 +347,7 @@ impl App {
         self.wake_lock = false;
         self.wake_locked = false;
         self.unlock_swipe = None;
+        self.unlock_hint_return = None;
         self.keys = true;
         self.dirty = true;
     }
@@ -496,7 +495,7 @@ impl App {
             Press::Power { spot, .. } => fx.extend(self.work(spot, now)),
             Press::Slide { which, track, .. } => {
                 let done = self.state.confirm > SLID;
-                self.let_knob_go(which, track);
+                self.move_knob(which, track, 0.0);
                 if done {
                     fx.extend(self.confirmed(which, now));
                 } else {
@@ -513,27 +512,22 @@ impl App {
     pub(super) fn drop_button(&mut self) {
         let Some((key, press)) = self.button else { return };
         if let Press::Slide { which, track, .. } = press {
-            self.let_knob_go(which, track);
+            self.move_knob(which, track, 0.0);
         }
         self.button = Some((key, Press::Spent));
     }
 
-    /// Let go of a swipe-to-confirm control's knob, which goes back to the
-    /// start of its track.
-    fn let_knob_go(&mut self, which: Confirm, track: Rect) {
-        self.state.confirm = 0.0;
-        self.knob = Some((which, track));
-        self.dirty = true;
+    /// Keep only the latest position until the display is ready to draw.
+    pub(super) fn move_knob(&mut self, which: Confirm, track: Rect, progress: f32) {
+        if self.state.confirm != progress {
+            self.state.confirm = progress;
+            self.knob = Some((which, track));
+        }
     }
 
     fn on_knob(&self, track: Rect, x: f32) -> bool {
         let knob_x = track.x + (track.w - track.h) * self.state.confirm;
         x >= knob_x && x <= knob_x + track.h
-    }
-
-    fn repaint_confirm(&mut self, t: &Theme, f: &Fonts, which: Confirm, track: Rect) {
-        self.paint_knob(t, f, which, track);
-        self.dirty = true;
     }
 
     /// Draw the swipe-to-confirm control at `track` on the page again, its

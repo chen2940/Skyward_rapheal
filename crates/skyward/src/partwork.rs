@@ -56,6 +56,7 @@ pub enum Task {
     /// Make a partition's filesystem afresh as this one.
     Remake(Part, String),
     SwitchLayout { current: Box<skyward_config::DeviceConfig>, dynamic: bool, resize: Option<[Option<bool>; 2]>, wifi: Option<crate::wlan::Interlock> },
+    BootSwitch { current: Box<skyward_config::DeviceConfig>, root: PathBuf, target: skyward_ui::app::BootProfile },
 }
 
 /// A partition the filesystem page works on.
@@ -106,6 +107,7 @@ pub enum Event {
     Ended(usize, Item, String),
     LayoutStage(usize),
     LayoutBlocked,
+    BootSwitchBlocked,
     /// Every partition has ended, or the work stopped before them.
     Done(Result<(), Stop>),
 }
@@ -128,6 +130,13 @@ impl Worker {
                 Task::Unshare { slot } => unshare(slot, &mut tell),
                 Task::Repair(part) => repair(part, &mut tell),
                 Task::Remake(part, filesystem) => remake(part, &filesystem, &mut tell),
+                Task::BootSwitch { current, root, target } => {
+                    crate::raphael_boot::switch(&current, &root, &target, |stage| tell(Event::LayoutStage(stage)))
+                        .map_err(|(error, recovery_only)| {
+                            if recovery_only { tell(Event::BootSwitchBlocked); }
+                            Stop::Failed(said(&error))
+                        })
+                }
                 Task::SwitchLayout { current, dynamic, resize, wifi } => {
                     match wifi.as_ref().map(crate::wlan::Interlock::pause).transpose() {
                         Ok(Some(guard)) => guard.until_restart(),

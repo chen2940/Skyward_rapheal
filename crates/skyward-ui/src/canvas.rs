@@ -1,6 +1,6 @@
 use crate::color::{blend_over, blend_px, Rgba};
 use crate::font::{Face, SUBPIXELS};
-use ab_glyph::{Font, GlyphId, PxScale, ScaleFont};
+use ab_glyph::{GlyphId, PxScale};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -476,24 +476,29 @@ impl Canvas {
         let (w, h) = (self.w as i32, self.h as i32);
         let (at, shift) = (at.clamp(0, w), shift.clamp(0, w));
         let keep = ((1.0 - dim.clamp(0.0, 1.0)) * 256.0).round() as u32;
+        if at == 0 && radius <= 0.0 {
+            self.data.copy_from_slice(&front.data);
+            return;
+        }
         let row = w as usize * 4;
         // Left of the front page's edge only the page behind shows; at the
         // edge, where the front page's corners round off, both do. The page
         // behind reaches the first `reach` columns, black past them.
-        let plain = (at - 1).max(0) as usize;
         let reach = (w - shift) as usize;
-        let lit = plain.min(reach);
+        let at_col = at as usize;
         for y in 0..h {
             let rows = y as usize * row..(y as usize + 1) * row;
             let line = self.data[rows.clone()].as_chunks_mut::<4>().0;
             let ahead = front.data[rows.clone()].as_chunks::<4>().0;
             let back = behind.data[rows].as_chunks::<4>().0;
-            for (d, s) in line[..lit].iter_mut().zip(&back[shift as usize..]) {
-                *d = darken(*s, keep);
-            }
+            // The leading edge is a hard pixel boundary between the corners.
+            let corner = radius > (y.min(h - 1 - y) as f32 + 0.5) && at < w;
+            let plain = if corner { at_col.saturating_sub(1) } else { at_col };
+            let lit = plain.min(reach);
+            shade_span(&mut line[..lit], &back[shift as usize..shift as usize + lit], keep);
             line[lit..plain].fill([0, 0, 0, 255]);
             let mut x = plain as i32;
-            while x < w {
+            while corner && x < w {
                 let cover = front_cover(x, y, at, h, radius);
                 if cover >= 1.0 {
                     break;
@@ -1017,17 +1022,17 @@ impl Canvas {
     }
 
     pub fn text_width(&self, face: &Face, text: &str, px: f32) -> f32 {
-        let scale = face.scale(px);
-        let sf = face.font.as_scaled(scale);
         let mut w = 0.0;
-        let mut prev: Option<GlyphId> = None;
+        let mut prev = None;
         for ch in text.chars() {
+            let face = face.for_char(ch);
+            let scale = face.scale(px);
             let (id, advance) = face.glyph(ch, scale);
-            if let Some(p) = prev {
-                w += sf.kern(p, id);
+            if let Some((prior, p)) = prev && std::ptr::eq(face, prior) {
+                w += face.kern(scale, p, id);
             }
             w += advance;
-            prev = Some(id);
+            prev = Some((face, id));
         }
         w
     }
@@ -1063,23 +1068,25 @@ impl Canvas {
     }
 
     fn text_with(&mut self, face: &Face, text: &str, x: f32, baseline: f32, px: f32, ink: Ink, max_w: Option<f32>) -> f32 {
-        let scale = face.scale(px);
-        let sf = face.font.as_scaled(scale);
-        let (ell, ell_w) = face.glyph('…', scale);
+        let ell_face = face.for_char('…');
+        let ell_scale = ell_face.scale(px);
+        let (ell, ell_w) = ell_face.glyph('…', ell_scale);
         // A text that fits is drawn whole; one that does not ends in "…".
         let limit = max_w.filter(|&m| self.text_width(face, text, px) > m).map(|m| x + m);
         let chars: Vec<char> = text.chars().collect();
         let mut pen = x;
-        let mut prev: Option<GlyphId> = None;
+        let mut prev = None;
         for (i, &ch) in chars.iter().enumerate() {
+            let face = face.for_char(ch);
+            let scale = face.scale(px);
             let (id, aw) = face.glyph(ch, scale);
-            if let Some(p) = prev {
-                pen += sf.kern(p, id);
+            if let Some((prior, p)) = prev && std::ptr::eq(face, prior) {
+                pen += face.kern(scale, p, id);
             }
             if let Some(lim) = limit {
                 let more = i + 1 < chars.len();
                 if pen + aw + if more { ell_w } else { 0.0 } > lim {
-                    self.glyph(face, ell, scale, pen, baseline, ink);
+                    self.glyph(ell_face, ell, ell_scale, pen, baseline, ink);
                     pen += ell_w;
                     watched(|w| {
                         w.cut.insert(text.to_string());
@@ -1089,7 +1096,7 @@ impl Canvas {
             }
             self.glyph(face, id, scale, pen, baseline, ink);
             pen += aw;
-            prev = Some(id);
+            prev = Some((face, id));
         }
         watched(|w| {
             let (text, canvas) = (text.to_string(), (self.w, self.h));
@@ -1215,6 +1222,39 @@ fn darken(p: [u8; 4], keep: u32) -> [u8; 4] {
     let rb = (((v & 0x00ff_00ff) * keep) >> 8) & 0x00ff_00ff;
     let g = ((((v >> 8) & 0xff) * keep) >> 8) & 0xff;
     (rb | (g << 8) | 0xff00_0000).to_le_bytes()
+}
+
+fn shade_span(dst: &mut [[u8; 4]], src: &[[u8; 4]], keep: u32) {
+    if keep == 256 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    if keep == 0 {
+        dst.fill([0, 0, 0, 255]);
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    let (dst, src) = {
+        use std::arch::aarch64::*;
+        let count = dst.len() / 16 * 16;
+        // Each load and store covers 16 full pixels, within both spans.
+        unsafe {
+            let factor = vdup_n_u8(keep as u8);
+            let opaque = vdupq_n_u8(255);
+            let scale = |lane| vcombine_u8(
+                vshrn_n_u16::<8>(vmull_u8(vget_low_u8(lane), factor)),
+                vshrn_n_u16::<8>(vmull_u8(vget_high_u8(lane), factor)),
+            );
+            for i in (0..count).step_by(16) {
+                let p = vld4q_u8(src.as_ptr().add(i).cast());
+                vst4q_u8(dst.as_mut_ptr().add(i).cast(), uint8x16x4_t(scale(p.0), scale(p.1), scale(p.2), opaque));
+            }
+        }
+        (&mut dst[count..], &src[count..])
+    };
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d = darken(s, keep);
+    }
 }
 
 /// How much of pixel (`x`, `y`) a page whose left edge stands at `front`
@@ -1451,6 +1491,37 @@ mod tests {
             assert_eq!(at(5 + 6, y), 50 + 60, "past the corner the page is whole");
         }
         assert!(at(6, 2) > 0 && at(6, 2) < 60, "the curve is smoothed: {}", at(6, 2));
+    }
+
+    #[test]
+    fn slide_spans_match_the_per_pixel_compositor() {
+        let (w, h) = (43, 19);
+        let mut front = Canvas::new(w, h);
+        let mut behind = Canvas::new(w, h);
+        for (i, (a, b)) in front.data.as_chunks_mut::<4>().0.iter_mut().zip(behind.data.as_chunks_mut::<4>().0).enumerate() {
+            *a = [i as u8, (i * 7) as u8, (i * 9) as u8, 255];
+            *b = [(i * 5) as u8, (i * 13) as u8, i as u8, 255];
+        }
+        let a = front.data.as_chunks::<4>().0;
+        let b = behind.data.as_chunks::<4>().0;
+        let mut out = Canvas::new(w, h);
+        for (at, shift, dim, radius) in [(0, 0, 0.0, 0.0), (0, 8, 0.3, 8.0), (25, 4, 0.3, 7.25), (22, 31, 0.0, 4.5), (39, 8, 1.0, 8.5), (43, 0, 0.0, 4.0)] {
+            out.slide(&front, &behind, at, shift, dim, radius);
+            let keep = ((1.0_f32 - dim) * 256.0).round() as u32;
+            for y in 0..h as i32 {
+                for x in 0..w as i32 {
+                    let row = (y * w as i32) as usize;
+                    let px = x as usize;
+                    let cover = (front_cover(x, y, at, h as i32, radius) * 256.0).round() as u32;
+                    let under = if x + shift < w as i32 { darken(b[row + px + shift as usize], keep) } else { [0, 0, 0, 255] };
+                    let expected = if cover == 0 { under } else {
+                        let over = a[row + (x - at) as usize];
+                        std::array::from_fn(|i| ((u32::from(over[i]) * cover + u32::from(under[i]) * (256 - cover) + 128) >> 8) as u8)
+                    };
+                    assert_eq!(out.data.as_chunks::<4>().0[row + px], expected, "at={at}, x={x}, y={y}");
+                }
+            }
+        }
     }
 
     #[test]

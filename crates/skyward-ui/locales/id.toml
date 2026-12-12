@@ -10,6 +10,18 @@ lowercase_after_first = true
 day = "{d} {month} {year}"
 at = "{date} pukul {clock}"
 
+lock = "{date} · {weekday}"
+swipe_to_unlock = "Usap ke atas untuk membuka kunci"
+
+[date.weekday]
+monday = "Senin"
+tuesday = "Selasa"
+wednesday = "Rabu"
+thursday = "Kamis"
+friday = "Jumat"
+saturday = "Sabtu"
+sunday = "Minggu"
+
 [date.month]
 january = "Januari"
 february = "Februari"
@@ -677,6 +689,7 @@ checking = "Memeriksa"
 to_see_files = "Dekripsi untuk melihat file ponsel"
 
 [install]
+verify_signatures = "Verifikasi tanda tangan zip"
 current_system = "Sistem saat ini"
 security_patch = "Patch keamanan"
 slot_detail = "{slot}, dan update sistem diinstal ke slot {other}"

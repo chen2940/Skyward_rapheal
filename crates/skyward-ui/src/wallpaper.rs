@@ -138,12 +138,16 @@ impl Backdrop {
     pub(crate) fn get<'cache>(cache: &'cache mut Option<Self>, source: &Wallpaper, canvas: &Canvas, background: Rgba, dark: bool) -> &'cache Self {
         let size = (canvas.w, canvas.h);
         let tint = (background.with_alpha(255), dark);
-        if cache.as_ref().is_none_or(|old| old.size != size || old.tint != tint || !Arc::ptr_eq(&old.source.pixels, &source.pixels)) {
+        if cache.as_ref().is_none_or(|old| !old.matches(source, size, background, dark)) {
             let mut pixels = cache.take().map_or_else(Vec::new, |old| old.pixels);
             Self::prepare(&mut pixels, source, size, tint);
             *cache = Some(Self { source: source.clone(), size, tint, pixels });
         }
         cache.as_ref().expect("the wallpaper backdrop is prepared")
+    }
+
+    pub(crate) fn matches(&self, source: &Wallpaper, size: (u32, u32), background: Rgba, dark: bool) -> bool {
+        self.size == size && self.tint == (background.with_alpha(255), dark) && Arc::ptr_eq(&self.source.pixels, &source.pixels)
     }
 
     fn prepare(pixels: &mut Vec<u8>, source: &Wallpaper, size: (u32, u32), (background, dark): (Rgba, bool)) {
@@ -181,14 +185,50 @@ impl Backdrop {
         if range.is_empty() {
             return;
         }
-        let panel = canvas.data[range.clone()].as_chunks_mut::<4>().0;
-        let backdrop = self.pixels[range].as_chunks::<4>().0;
-        for (pixel, &back) in panel.iter_mut().zip(backdrop) {
-            match pixel[3] {
-                0 => *pixel = back,
-                255 => (),
-                alpha => *pixel = flatten(*pixel, back, alpha.into()),
+        flatten_pixels(&mut canvas.data[range.clone()], &self.pixels[range]);
+    }
+}
+
+fn flatten_pixels(panel: &mut [u8], backdrop: &[u8]) {
+    debug_assert_eq!(panel.len(), backdrop.len());
+    #[cfg(target_arch = "aarch64")]
+    let (panel, backdrop) = {
+        use std::arch::aarch64::*;
+
+        // AArch64 has NEON. Each pair of loads reads exactly 16 RGBA pixels
+        // from the slices, and the store writes only those pixels back.
+        let len = panel.len() / 64 * 64;
+        unsafe {
+            let opaque = vdupq_n_u8(255);
+            for i in (0..len).step_by(64) {
+                let dst = panel.as_mut_ptr().add(i);
+                let front = vld4q_u8(dst);
+                let alpha = front.3;
+                if vmaxvq_u8(alpha) == 0 {
+                    std::ptr::copy_nonoverlapping(backdrop.as_ptr().add(i), dst, 64);
+                    continue;
+                }
+                let back = vld4q_u8(backdrop.as_ptr().add(i));
+                let inv = vmvnq_u8(alpha);
+                let mix = |f, b| {
+                    let lo = vmlal_u8(vmull_u8(vget_low_u8(f), vget_low_u8(alpha)), vget_low_u8(b), vget_low_u8(inv));
+                    let hi = vmlal_high_u8(vmull_high_u8(f, alpha), b, inv);
+                    let round = |sum| {
+                        let biased = vaddq_u16(sum, vdupq_n_u16(128));
+                        vshrn_n_u16::<8>(vaddq_u16(biased, vshrq_n_u16::<8>(biased)))
+                    };
+                    vcombine_u8(round(lo), round(hi))
+                };
+                vst4q_u8(dst, uint8x16x4_t(mix(front.0, back.0), mix(front.1, back.1), mix(front.2, back.2), opaque));
             }
+        }
+        (&mut panel[len..], &backdrop[len..])
+    };
+    for (pixel, &back) in panel.as_chunks_mut::<4>().0.iter_mut().zip(backdrop.as_chunks::<4>().0) {
+        match pixel[3] {
+            0 => *pixel = back,
+            255 => (),
+            alpha => *pixel = flatten(*pixel, back, alpha.into()),
         }
     }
 }
@@ -269,6 +309,19 @@ mod tests {
             assert!(glass.pal.card.a < glass.pal.search.a && glass.pal.search.a < glass.pal.track.a);
             assert_eq!(glass.pal.text, theme.pal.text);
         }
+    }
+
+    #[test]
+    fn wallpaper_spans_copy_clear_pixels_and_blend_mixed_pixels() {
+        let mut panel = [[150, 210, 90, 0]; 51];
+        let backdrop = std::array::from_fn::<_, 51, _>(|i| [i as u8, 60, 120, 255]);
+        for pixel in &mut panel[16..] {
+            pixel[3] = 128;
+        }
+        panel[20][3] = 255;
+        let expected = std::array::from_fn::<_, 51, _>(|i| flatten(panel[i], backdrop[i], panel[i][3].into()));
+        flatten_pixels(panel.as_flattened_mut(), backdrop.as_flattened());
+        assert_eq!(panel, expected);
     }
 
     #[test]

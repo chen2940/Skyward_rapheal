@@ -9,7 +9,7 @@ use std::{
 
 pub(super) const BROWSER_UID: u32 = 99090;
 
-pub(super) struct Downloads {
+pub(crate) struct Downloads {
     staging: OwnedFd,
     _temporary: tempfile::TempDir,
     target: File,
@@ -41,7 +41,7 @@ fn child_dir(parent: &File, name: &CStr) -> Result<File> {
 }
 
 impl Downloads {
-    pub(super) fn new(storage: &Path, owner: u32) -> Result<Self> {
+    pub(crate) fn new(storage: &Path, owner: u32) -> Result<Self> {
         let target = child_dir(&child_dir(&File::open(storage)?, c"Skyward")?, c"Download")
             .context("open /sdcard/Skyward/Download")?;
         let path = format!("/proc/self/fd/{}", target.as_raw_fd());
@@ -54,13 +54,13 @@ impl Downloads {
         Ok(Self { staging: staging.into(), _temporary: temporary, target, owner })
     }
 
-    pub(super) fn fd(&self) -> &OwnedFd { &self.staging }
+    pub(crate) fn fd(&self) -> &OwnedFd { &self.staging }
 
     pub(super) fn session_name(&self) -> &std::ffi::OsStr {
         self._temporary.path().file_name().expect("download session basename")
     }
 
-    pub(super) fn publish(&self, name: &str) -> Result<String> {
+    fn prepare_publish(&self, name: &str) -> Result<(CString, File)> {
         ensure!(!name.is_empty() && name.len() <= 200 && !name.starts_with(['.', ' ']) &&
             name.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._- ()".contains(&byte)),
             "invalid download filename");
@@ -75,6 +75,25 @@ impl Downloads {
         let opened = File::open(source.to_str()?)?;
         super::syscall(unsafe { libc::fchown(opened.as_raw_fd(), target_meta.uid(), target_meta.gid()) })?;
         opened.set_permissions(Permissions::from_mode(target_meta.mode() & 0o666))?;
+        Ok((basename, file))
+    }
+
+    /// Only for trusted, digest-verified downloads staged by this process.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn replace_verified(&self, name: &str) -> Result<String> {
+        ensure!(self.owner == unsafe { libc::geteuid() }, "untrusted download staging owner");
+        let (basename, _file) = self.prepare_publish(name)?;
+        super::syscall(unsafe {
+            libc::renameat(self.staging.as_raw_fd(), basename.as_ptr(), self.target.as_raw_fd(), basename.as_ptr())
+        }).context("replace verified download")?;
+        self.target.sync_all()?;
+        Ok(name.to_owned())
+    }
+
+    pub(crate) fn publish(&self, name: &str) -> Result<String> {
+        let (basename, file) = self.prepare_publish(name)?;
+        let staging = self.staging.as_raw_fd();
+        let source = CString::new(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
         let (stem, extension) = name.rsplit_once('.').map_or((name, ""), |(stem, _)| (stem, &name[stem.len()..]));
         for index in 1..=1000 {
             let filename = if index == 1 { name.to_owned() } else { format!("{stem} ({index}){extension}") };
@@ -94,7 +113,51 @@ impl Downloads {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{FileExt, symlink};
+
+    #[test]
+    fn publishes_large_download_and_discards_unfinished_staging() -> Result<()> {
+        let storage = tempfile::tempdir()?;
+        let download = Downloads::new(storage.path(), unsafe { libc::geteuid() })?;
+        let target = storage.path().join("Skyward/Download");
+        let session = target.join(download.session_name());
+        let incoming = session.join("incoming");
+        let offset = (4_u64 << 30) + 1;
+        File::create(incoming.join("large.zip"))?.write_all_at(b"end", offset)?;
+        File::create(incoming.join("incomplete.zip"))?.set_len(257_u64 << 20)?;
+        assert_eq!(download.publish("large.zip")?, "large.zip");
+        drop(download);
+        let file = File::open(target.join("large.zip"))?;
+        assert_eq!(file.metadata()?.len(), offset + 3);
+        let mut tail = [0; 3];
+        file.read_exact_at(&mut tail, offset)?;
+        assert_eq!(&tail, b"end");
+        assert!(!session.exists());
+        assert!(!target.join("incomplete.zip").exists());
+        assert_eq!(fs::read_dir(&target)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_download_replaces_only_its_target() -> Result<()> {
+        let storage = tempfile::tempdir()?;
+        let download = Downloads::new(storage.path(), unsafe { libc::geteuid() })?;
+        let incoming = download._temporary.path().join("incoming");
+        let target = storage.path().join("Skyward/Download");
+        fs::write(target.join("Magisk.apk"), b"old")?;
+        fs::write(target.join("unrelated"), b"keep")?;
+        symlink(target.join("unrelated"), incoming.join("Magisk.apk"))?;
+        assert!(download.replace_verified("Magisk.apk").is_err());
+        assert_eq!(fs::read(target.join("Magisk.apk"))?, b"old");
+        fs::remove_file(incoming.join("Magisk.apk"))?;
+        fs::write(incoming.join("Magisk.apk"), b"verified")?;
+        assert_eq!(download.replace_verified("Magisk.apk")?, "Magisk.apk");
+        assert_eq!(fs::read(target.join("Magisk.apk"))?, b"verified");
+        assert_eq!(fs::read(target.join("unrelated"))?, b"keep");
+        drop(download);
+        assert_eq!(fs::read_dir(target)?.count(), 2);
+        Ok(())
+    }
 
     #[test]
     fn publishes_only_finished_regular_files_without_overwriting() -> Result<()> {

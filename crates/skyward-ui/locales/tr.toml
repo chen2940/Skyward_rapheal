@@ -10,6 +10,18 @@ lowercase_after_first = true
 day = "{d} {month} {year}"
 at = "{date} {clock}"
 
+lock = "{date} · {weekday}"
+swipe_to_unlock = "Kilidi açmak için yukarı kaydırın"
+
+[date.weekday]
+monday = "Pazartesi"
+tuesday = "Salı"
+wednesday = "Çarşamba"
+thursday = "Perşembe"
+friday = "Cuma"
+saturday = "Cumartesi"
+sunday = "Pazar"
+
 [date.month]
 january = "Ocak"
 february = "Şubat"
@@ -682,6 +694,7 @@ checking = "Doğrulanıyor"
 to_see_files = "Telefonun dosyalarını görmek için şifreyi çözün"
 
 [install]
+verify_signatures = "Zip imzalarını doğrula"
 current_system = "Geçerli sistem"
 security_patch = "Güvenlik yaması"
 slot_detail = "{slot}, sistem güncellemesi {other} slotuna yüklenir"

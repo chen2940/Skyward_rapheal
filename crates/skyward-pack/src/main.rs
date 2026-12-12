@@ -11,6 +11,7 @@ mod described;
 mod raphael_kernel;
 mod raphael_radio;
 mod raphael_media;
+mod raphael_ramdisk;
 
 const RAPHAEL_RETROFIT_BASE: &str = "4161f9f59b510d5dac34d1e21138e9f904aab0f9ad4b86664ff908ec8e84b8bf";
 const RAPHAEL_STOCK_BASE: &str = "4f75a633c527229d5b71603429880a595bbdb1b90ebb2eb5f94f834dd0a2a90d";
@@ -27,6 +28,44 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Refresh the ramdisk of the known Raphael 5.4 test154 recovery.
+    RaphaelRamdisk {
+        #[arg(long)]
+        reference: PathBuf,
+        #[arg(long)]
+        aera_browser_jail: PathBuf,
+        /// Use a larger LZMA dictionary to reduce the compressed ramdisk size.
+        #[arg(long)]
+        compact: bool,
+        /// Omit the audited Helium manifests, app payload and build markers.
+        #[arg(long)]
+        prune_legacy_metadata: bool,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Build Raphael test155 from the device-validated test154 recovery.
+    RaphaelTest155 {
+        #[arg(long)]
+        reference: PathBuf,
+        /// ARM64 Recovery binary built with SKYWARD_BUILD_VERSION=0.5.2.raphael.test155.
+        #[arg(long)]
+        binary: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Build Raphael test156 with the sealed legacy ICE kernel artifacts.
+    RaphaelTest156 {
+        #[arg(long)]
+        reference: PathBuf,
+        #[arg(long)]
+        binary: PathBuf,
+        #[arg(long)]
+        artifacts: PathBuf,
+        #[arg(long, default_value = "0.5.2.raphael.test156", value_parser = ["0.5.2.raphael.test156", "0.5.2.raphael.test157", "0.5.2.raphael.test158", "0.5.2.raphael.test159", "0.5.2.raphael.test160", "0.5.2.raphael.test161", "0.5.2.raphael.test162", "0.5.2.raphael.test163", "0.5.2.raphael.test164", "0.5.2.raphael.test165", "0.5.2.raphael.test166", "0.5.2.raphael.test167", "0.5.2.raphael.test168", "0.5.2.raphael.test170", "0.5.2.raphael.test171", "0.5.2.raphael.test172"])]
+        version: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Replace the kernel and device trees of the known Raphael test33 recovery.
     RaphaelKernel {
         #[arg(long)]
@@ -160,6 +199,11 @@ enum Cmd {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
+        Cmd::RaphaelRamdisk { reference, aera_browser_jail, compact, prune_legacy_metadata, out } => {
+            raphael_ramdisk::pack(&reference, &aera_browser_jail, compact, prune_legacy_metadata, &out)
+        }
+        Cmd::RaphaelTest155 { reference, binary, out } => raphael_ramdisk::pack_test155(&reference, &binary, &out),
+        Cmd::RaphaelTest156 { reference, binary, artifacts, version, out } => raphael_ramdisk::pack_ice_release(&reference, &binary, &artifacts, &version, &out),
         Cmd::List { image } => list(&image),
         Cmd::Cat { image, path } => {
             let rd = Ramdisk::decode(&BootImage::read_recovery(&image)?.ramdisk)?;

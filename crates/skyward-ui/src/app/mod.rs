@@ -55,6 +55,7 @@ mod power;
 use power::UnlockSwipe;
 mod prefs;
 mod reboot;
+mod root;
 mod relabel;
 mod scroll;
 mod skyward;
@@ -78,6 +79,7 @@ pub use manager::*;
 pub use mount::*;
 pub use prefs::*;
 pub use reboot::*;
+pub use root::*;
 pub use relabel::*;
 pub use skyward::*;
 pub use state::*;
@@ -96,11 +98,13 @@ pub enum Screen {
     Tools,
     Aera,
     AeraCatalog,
+    AeraSettings,
     Clock,
     Calculator,
     Settings,
     Wallpaper,
     Reboot,
+    BootSwitch,
     Wipe,
     /// Mounting and unmounting the slot's partitions.
     Mount,
@@ -202,6 +206,10 @@ pub enum Screen {
     /// The WLAN switch, the network chosen and how joining it goes, and
     /// the networks in range.
     Wlan,
+    Root,
+    RootModules,
+    RootModule,
+    RootProvider(RootProvider),
     /// The password of the network chosen, typed on the screen's keyboard.
     WlanPassword,
     /// The network joined, and the address and the rest it gave.
@@ -215,6 +223,10 @@ pub enum Screen {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Confirm {
     Reboot,
+    PatchBoot,
+    RestoreBoot,
+    RemoveRootModule,
+    BootSwitch,
     SwitchLayout,
     Wipe,
     Flash,
@@ -224,6 +236,7 @@ pub enum Confirm {
     Slot,
     /// Erase all user data, as the system offered when it could not start.
     FactoryReset,
+    PostInstallWipe,
     /// Delete the entry the file page shows.
     DeleteEntry,
     /// Delete the backup the restore page shows.
@@ -271,10 +284,16 @@ impl LayoutCapacity {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
     Open(Screen),
+    AutoPatchMagisk(bool),
+    SyncRoot(RootProvider),
+    ReadRootModules,
+    SelectRootModule(usize),
+    SetRootModuleEnabled(bool),
+    CancelRootModuleRemoval,
     OpenAeraCatalog,
     ScanAera,
     SelectAera(usize),
-    StartAera,
+    ResetAeraFont,
     AeraButton(u32),
     Browser(BrowserAction),
     /// Leave the decrypt page for the page it was opened from; the page
@@ -294,10 +313,13 @@ pub enum Action {
     Clock(ClockAction),
     BrowseFiles(FileLocation),
     RebootTarget(usize),
+    BootTarget(usize),
     LayoutTarget(bool),
     LayoutResize(LayoutCapacity),
     /// Choose or leave out what the wipe page erases.
     WipeItem(Wipe),
+    PostInstallData,
+    PostInstallCache,
     /// A slider's track: touching or dragging it sets the slider's level.
     Slider(Slider),
     /// Mount or unmount the mount page's partition at this index.
@@ -482,7 +504,7 @@ pub enum Shot {
 pub enum Effect {
     ScanAera,
     SelectAera(usize),
-    StartAera,
+    ResetAeraFont,
     AeraButton(u32),
     CloseAera,
     RetryAeraBrowser(Option<String>),
@@ -490,6 +512,13 @@ pub enum Effect {
     ReadWallpapers,
     SetWallpaper(Option<String>),
     Reboot(Target),
+    ReadBootTargets,
+    ReadRoot,
+    ReadRootModules,
+    ChangeRootModule { id: String, action: ModuleAction },
+    SyncRoot(RootProvider),
+    BootSwitch(String),
+    RootBoot { restore: bool },
     SwitchLayout(bool),
     ResizeLayout { dynamic: bool, changes: [Option<bool>; 2] },
     /// A short tap of the vibration motor.
@@ -566,6 +595,7 @@ pub enum Effect {
     /// reset does, telling how it goes with [`App::erase_at`],
     /// [`App::erase_progress`] and [`App::erase_ended`].
     Wipe(Vec<Wipe>),
+    PostInstallWipe { data: bool, cache: bool },
     /// Install the update held for the user to agree to.
     Install,
     /// Forget what the system asked of the recovery, so that the next start
@@ -818,6 +848,7 @@ const ABOUT_LOGO_FADE_DP: f32 = 40.0;
 const ABOUT_FIELD_DP: f32 = 389.0;
 /// The field is worked out every this many pixels and filled in between.
 const FIELD_CELL: usize = 24;
+const ABOUT_FIELD_FRAME_MS: u64 = 33;
 /// Before the panel goes off it stays dim this long, in milliseconds, or
 /// a fifth of the screen-off time when that is shorter.
 const DIM_MS: u64 = 7000;
@@ -1162,9 +1193,9 @@ pub struct App {
     /// moved to or to fold its search bar whole or not at all: where it
     /// comes to rest, and the spring taking it there.
     seek: Option<(f32, Spring)>,
-    /// A swipe-to-confirm control whose knob the power key moved, to draw
-    /// again with the page.
+    /// A swipe-to-confirm control whose knob moved since the last drawing.
     knob: Option<(Confirm, Rect)>,
+    slider: Option<(Slider, Rect)>,
     /// The slider lit takes the volume keys, until the power key lets it
     /// go.
     adjusting: bool,
@@ -1179,7 +1210,7 @@ pub struct App {
     /// The current page's large and bar titles, for their words and the
     /// theme, with their blurred versions as they are needed. A page can
     /// change its title in place, as work on files does once it ends.
-    titles: Option<((&'static str, bool), Blurs, Blurs)>,
+    titles: Option<((std::borrow::Cow<'static, str>, bool), Blurs, Blurs)>,
     /// The icon and words of the current page's folding search bar, for
     /// its words and the theme.
     search_words: Option<((&'static str, bool), Canvas)>,
@@ -1221,6 +1252,7 @@ pub struct App {
     snap: bool,
     /// The About page's moving field, while that page shows.
     glow: Option<GlowClock>,
+    glow_next: Option<u64>,
     /// The terminal page's shell, from when it is first opened; it goes on
     /// while other pages show.
     term: Option<Term>,
@@ -1228,6 +1260,7 @@ pub struct App {
     wake_lock: bool,
     wake_locked: bool,
     unlock_swipe: Option<UnlockSwipe>,
+    unlock_hint_return: Option<(f32, u64)>,
     /// When the screen was last touched or a key pressed; set on the first
     /// tick, so the time before the UI started does not count.
     active: Option<u64>,
@@ -1266,6 +1299,8 @@ pub struct App {
     /// How the page showed on the last frame, while it can be drawn so
     /// again: until it is rendered anew.
     shown: Option<View>,
+    /// The panel canvas holds an undimmed page with no transient overlays.
+    track_base: bool,
     /// A page sliding in over the page left, or off over the page gone
     /// back to.
     turn: Option<Turn>,
@@ -1285,6 +1320,7 @@ pub struct App {
     corners: f32,
     dirty: bool,
     aera_pixels_dirty: bool,
+    aera_pixels_damage: Option<Rect>,
     w: u32,
     h: u32,
     px_per_dp: f32,
@@ -1304,6 +1340,7 @@ impl App {
             chord: None,
             seek: None,
             knob: None,
+            slider: None,
             adjusting: false,
             height: 0.0,
             drawn: Vec::new(),
@@ -1328,11 +1365,13 @@ impl App {
             bar: bar_fade(start == Screen::About),
             snap: false,
             glow: None,
+            glow_next: None,
             term: None,
             display_on: true,
             wake_lock: false,
             wake_locked: false,
             unlock_swipe: None,
+            unlock_hint_return: None,
             active: None,
             woke_at: None,
             bright: full_brightness(),
@@ -1348,6 +1387,7 @@ impl App {
             row_press: None,
             row_art: None,
             shown: None,
+            track_base: false,
             turn: None,
             layer: None,
             decrypt_paint_at: 0,
@@ -1357,6 +1397,7 @@ impl App {
             corners: 0.0,
             dirty: true,
             aera_pixels_dirty: false,
+            aera_pixels_damage: None,
             w,
             h,
             px_per_dp,
@@ -1396,7 +1437,7 @@ impl App {
 
     /// Whether the panel needs a new frame since the last call.
     pub fn take_dirty(&mut self) -> bool {
-        std::mem::take(&mut self.dirty) | std::mem::take(&mut self.aera_pixels_dirty)
+        std::mem::take(&mut self.dirty) | std::mem::take(&mut self.aera_pixels_dirty) | self.knob.is_some() | self.slider.is_some()
     }
 
     /// When time next has to pass through [`App::tick`]: at once while
@@ -1407,6 +1448,7 @@ impl App {
         let sliding = matches!(self.button, Some((_, Press::Slide { .. }))) && self.state.confirm < 1.0;
         let moving = self.display_on
             && (self.fling.is_some()
+                || self.unlock_hint_return.is_some()
                 || self.glide.is_some()
                 || self.bounce.is_some()
                 || self.seek.is_some()
@@ -1416,8 +1458,7 @@ impl App {
                 || self.bar.moving(now)
                 || self.morph.is_some()
                 || self.turn.is_some()
-                || self.row_press.is_some_and(|p| p.changing(now) || p.gone(now))
-                || self.glowing());
+                || self.row_press.is_some_and(|p| p.changing(now) || p.gone(now)));
         // The content going dark or coming up, and the charging screen's
         // tide, move a frame at a time while the panel is lit.
         let lit = self.panel(now).is_some();
@@ -1438,7 +1479,8 @@ impl App {
         let blink = self.blink_at(now).filter(|_| self.display_on).map(|(_, next)| next);
         let chord = self.chord.map(|(_, at)| at + CHORD_MS);
         let clock = self.state.clock_tools.next_update(now, lit);
-        [self.toast.as_ref().map(|t| t.1), easing, self.idle_due(), held, repeat, blink, darkens, chord, clock, self.movie_deadline(), self.decrypt_deadline(now)].into_iter().flatten().min()
+        let glow = self.glowing().then(|| self.glow_next.unwrap_or(now));
+        [self.toast.as_ref().map(|t| t.1), easing, self.idle_due(), held, repeat, blink, darkens, chord, clock, glow, self.movie_deadline(), self.decrypt_deadline(now)].into_iter().flatten().min()
     }
 
     /// Whether a text field's cursor shows at `now`, and when it next turns;
@@ -1522,6 +1564,7 @@ impl App {
         if self.curtain.moving(now) || self.charging.is_some() {
             self.dirty = true;
         }
+        self.tick_unlock_hint(now);
         if self.toast.as_ref().is_some_and(|m| now >= m.1) {
             self.toast = None;
             self.dirty = true;
@@ -1587,11 +1630,7 @@ impl App {
         // The power key held on a swipe-to-confirm control slides its knob.
         if let Some((_, Press::Slide { which, track, at })) = self.button {
             let along = (now.saturating_sub(at) as f32 / SLIDE_MS as f32).min(1.0);
-            if along != self.state.confirm {
-                self.state.confirm = along;
-                self.knob = Some((which, track));
-                self.dirty = true;
-            }
+            self.move_knob(which, track, along);
         }
         // A volume key held moves the light on and on, once the page it
         // last moved on has been drawn.
@@ -1608,15 +1647,18 @@ impl App {
                 self.cue = None;
             }
         }
-        if self.screen() == Screen::About {
+        if self.glowing() && self.glow_next.is_none_or(|next| now >= next) {
             let look = self.theme().hero.glow;
             match &mut self.glow {
-                Some(g) if std::ptr::eq(g.look(), look) => g.advance(now),
+                Some(g) if std::ptr::eq(g.look(), look) => {
+                    if self.glow_next.is_none() { g.resume_at(now); } else { g.advance(now); }
+                }
                 _ => self.glow = Some(GlowClock::new(look, now)),
             }
-            if self.glowing() {
-                self.dirty = true;
-            }
+            self.glow_next = Some(now + ABOUT_FIELD_FRAME_MS);
+            self.dirty = true;
+        } else if !self.glowing() {
+            self.glow_next = None;
         }
         self.follow_scroll(now);
         fx
@@ -1624,7 +1666,8 @@ impl App {
 
     /// Whether the About page's field is on screen, moving.
     fn glowing(&self) -> bool {
-        self.glow.is_some() && self.display_on && self.top().1 < self.theme().m.dp(ABOUT_FIELD_DP)
+        self.screen() == Screen::About && self.display_on && !self.wake_locked && self.charging.is_none()
+            && self.top().1 < ABOUT_FIELD_DP * self.px_per_dp
     }
 
     /// Whether the bar's title and the bar belong over the rendered page
@@ -1695,6 +1738,7 @@ impl App {
         self.stale.clear();
         self.spots = None;
         self.knob = None;
+        self.slider = None;
         self.row_art = None;
         self.shown = None;
         self.layer = None;

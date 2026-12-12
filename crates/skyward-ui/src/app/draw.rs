@@ -4,6 +4,11 @@
 
 use super::*;
 
+fn track_rows(track: Rect) -> (u32, u32) {
+    // Include the antialiased edge outside the nominal rounded track.
+    ((track.y - 1.0).floor() as u32, (track.y + track.h + 1.0).ceil() as u32)
+}
+
 impl App {
     fn paint_clock_badges(&self, out: &mut Canvas, theme: &Theme, fonts: &Fonts) {
         let metrics = &theme.m;
@@ -176,6 +181,7 @@ impl App {
     /// while a cable has just gone in, both as dark as the content stands
     /// as the panel goes off or comes up.
     pub fn compose(&mut self, out: &mut Canvas, f: &Fonts, info: &DeviceInfo, clock: &str, now: u64) {
+        self.track_base = false;
         let charge = self.charging.as_ref().map_or(0.0, |c| c.shown.level(now));
         if charge < 1.0 {
             if self.wake_locked {
@@ -189,21 +195,97 @@ impl App {
                 } else {
                     out.clear(theme.pal.bg);
                 }
-                out.text_center(&f.display, clock, center, height * 0.33, theme.m.dp(60.0), theme.pal.text);
                 widgets::status_marks(out, &theme, f, &self.bar(clock, info), theme.pal.status);
-                out.text_center(&f.body, lang.among("向上滑动解锁", "向上滑動解鎖", "Swipe up to unlock"), center,
-                    height * 0.78, theme.m.dp(16.0), theme.pal.text);
+                let room = (out.w as f32 - theme.m.dp(40.0)).max(1.0);
+                let size = out.fitting(&f.lock_clock, clock, theme.m.dp(90.0).min(height * 0.18), room);
+                let clock_y = (height * 0.24).max(widgets::bar_bottom(&theme) + size * 0.5);
+                out.text_center(&f.lock_clock, clock, center, clock_y, size, theme.pal.text);
+                let date = fmt::lock_date(lang, self.state.now, self.state.zone());
+                out.text_center_in(&f.heading, &date, center, clock_y + size * 0.5 + theme.m.dp(12.0),
+                    theme.m.dp(18.0), theme.pal.text, room);
+                out.text_center_in(&f.body, lang.pick(crate::texts::date::SWIPE_TO_UNLOCK), center,
+                    height * 0.90 - self.unlock_hint_rise(now), theme.m.dp(16.0), theme.pal.text, room);
             } else if let Some(frame) = self.movie_frame() {
                 frame.fill_video(out);
                 self.draw_movie_controls(out, f);
             } else {
                 self.compose_page(out, f, info, clock, now);
+                self.track_base = self.track_page_at_rest(now);
             }
         }
         if charge > 0.0 {
             self.compose_charging(out, f, info, charge, now);
         }
         out.dim(self.curtain.level(now));
+    }
+
+    fn track_page_at_rest(&self, now: u64) -> bool {
+        !self.wake_locked && self.charging.is_none() && self.curtain.level(now) >= 1.0
+            && self.turn.is_none() && self.morph.is_none() && self.toast.is_none()
+            && self.cue.is_none() && !matches!(self.drag, Drag::Edge { .. })
+            && self.row_press.is_none() && !self.keys && self.pressing().is_none()
+            && !self.bar.moving(now) && !self.title.moving(now)
+    }
+
+    /// Rows of the retained panel canvas that can be replaced straight from
+    /// the page, without overwriting anything drawn on top of it.
+    pub fn track_damage(&self, now: u64) -> Option<Rect> {
+        if self.dirty || self.aera_pixels_dirty || !self.track_base || !self.track_page_at_rest(now) {
+            return None;
+        }
+        let (action, track) = match (self.knob, self.slider) {
+            (Some((which, track)), None) => (Action::Confirm(which), track),
+            (None, Some((which, track))) => (Action::Slider(which), track),
+            _ => return None,
+        };
+        let frame = self.frame.as_ref()?;
+        let shown = self.shown?;
+        let theme = self.theme();
+        if self.state.wallpaper.as_ref().is_some_and(|(_, wallpaper)| {
+            self.wallpaper_backdrop.as_ref().is_none_or(|backdrop| !backdrop.matches(wallpaper, (self.w, self.h), frame.bg, theme.dark))
+        })
+            || shown.scroll != self.top().1 || shown.offset != (shown.scroll + self.overscroll(now)).round()
+            || self.cols != self.w || frame.hero.is_some() || frame.pinned.is_some() || frame.fold.is_some()
+            || frame.rows.is_some() || frame.caret.is_some() || frame.decrypt_progress.is_some() || self.screen() == Screen::Aera
+            || frame.hits.iter().all(|hit| hit.action != action || hit.rect != track)
+        {
+            return None;
+        }
+        let (first, end) = track_rows(track);
+        let top = first as f32 - shown.offset;
+        let bottom = end as f32 - shown.offset;
+        let dock_top = self.h - frame.dock.as_ref().map_or(0, |d| d.canvas.h);
+        let held = frame.canvas.held();
+        // Keep clear of the fixed header/mask and the scrolling title's ink.
+        let header = widgets::bar_bottom(&theme) + theme.m.dp(20.0);
+        let big_title = theme.m.title_top + theme.m.title_px * 1.4 + theme.m.dp(14.0) + 2.0 - shown.offset;
+        if first < held.start || end > held.end || top < header.max(big_title) || bottom > dock_top as f32 {
+            return None;
+        }
+        Some(Rect::new(0.0, top, self.w as f32, bottom - top))
+    }
+
+    /// Apply damage computed against this same canvas before `take_dirty`.
+    pub fn paint_track_damage(&mut self, out: &mut Canvas, f: &Fonts, damage: Rect) {
+        let track = self.knob.map(|(_, track)| track).or_else(|| self.slider.map(|(_, track)| track))
+            .expect("pending track update");
+        self.paint_tracks(&self.theme(), f);
+        let frame = self.frame.as_ref().expect("the track's page");
+        let (first, end) = track_rows(track);
+        out.put_rows(&frame.canvas, first as i32, end as i32, damage.y as i32);
+        let top = damage.y as u32;
+        if self.state.wallpaper.is_some() {
+            self.wallpaper_backdrop.as_ref().expect("a composed wallpaper page").paint_rows(out, top..top + (end - first));
+        }
+    }
+
+    fn paint_tracks(&mut self, t: &Theme, f: &Fonts) {
+        if let Some((which, track)) = self.knob.take() {
+            self.paint_knob(t, f, which, track);
+        }
+        if let Some((which, track)) = self.slider.take() {
+            self.paint_slider(t, which, track);
+        }
     }
 
     pub fn draw_startup(out: &mut Canvas, _fonts: &Fonts, _density: f32) {
@@ -258,16 +340,12 @@ impl App {
             self.morph = None;
         }
         let t = self.theme();
-        if let Some((which, track)) = self.knob.take() {
-            self.paint_knob(&t, f, which, track);
-        }
         if self.toast.as_ref().is_some_and(|m| now >= m.1) {
             self.toast = None;
         }
-        let title = self.frame.as_ref().expect("rendered above").title;
-        let key = (title, self.state.dark);
-        if self.titles.as_ref().is_none_or(|(k, _, _)| *k != key) {
-            self.titles = Some((key, Blurs::new(widgets::big_title(&t, f, title)), Blurs::new(widgets::small_title(&t, f, title))));
+        let title = &self.frame.as_ref().expect("rendered above").title;
+        if self.titles.as_ref().is_none_or(|((name, dark), _, _)| name != title || *dark != self.state.dark) {
+            self.titles = Some(((title.clone(), self.state.dark), Blurs::new(widgets::big_title(&t, f, title)), Blurs::new(widgets::small_title(&t, f, title))));
         }
         if let Some(fold) = self.frame.as_ref().and_then(|fr| fr.fold) {
             let key = (fold.hint, self.state.dark);
@@ -285,13 +363,17 @@ impl App {
             self.button_chip = Some((t.dark, art, x, y));
         }
         let slide = self.slid(now);
-        if self.frame.as_ref().is_some_and(|fr| fr.hero.is_none()) {
+        let hidden = matches!((slide, &self.turn), (Some((at, _, _)), Some(turn)) if !turn.back && at >= self.w as i32);
+        if !hidden && self.frame.as_ref().is_some_and(|fr| fr.hero.is_none()) {
             // What of the page is on screen, drawn if it has not been yet.
             // While it slides in, that is its columns come in, and a
             // quarter of the screen more each frame, so it is drawn across
             // early in the slide; all of it once a row of it is held.
             let wide = match (slide, &self.turn) {
-                (Some((at, _, _)), Some(turn)) if !turn.back && self.row_press.is_none() => {
+                // The wallpaper compositor works across the viewport. Once
+                // the page is visible, finish its columns so the composed
+                // layer can be reused for the rest of the transition.
+                (Some((at, _, _)), Some(turn)) if !turn.back && self.row_press.is_none() && self.state.wallpaper.is_none() => {
                     (self.w - at.clamp(0, self.w as i32) as u32).max(self.cols + self.w / 4)
                 }
                 _ => self.w,
@@ -299,10 +381,11 @@ impl App {
             self.draw_cols(f, info, wide);
             self.draw_rows(f, info, offset, offset + self.h as f32);
         }
+        self.paint_tracks(&t, f);
         // The row a finger holds, drawn once more as held down when it
         // starts darkening, and only that row: a finger that moves on
         // before then never waits for it.
-        if let (Some(press), None) = (self.row_press.filter(|p| now >= p.rise), &self.row_art) {
+        if !hidden && let (Some(press), None) = (self.row_press.filter(|p| now >= p.rise), &self.row_art) {
             let page = &self.frame.as_ref().expect("rendered above").canvas;
             let (x, y, w, h) = row_part(press.rect, page);
             let pressed = t.pressed();
@@ -322,6 +405,7 @@ impl App {
             row: self.row_press.map_or(0.0, |p| p.level(now)),
             pressing: self.pressing(),
         };
+        let still = self.frame.as_ref().is_some_and(|fr| fr.hero.is_none() || scroll >= t.m.dp(ABOUT_FIELD_DP));
         match slide {
             Some((at, shift, dim)) => {
                 // The page shown is drawn on its own canvas, once for as
@@ -330,11 +414,10 @@ impl App {
                 // A page opened shows nothing of itself until its edge comes
                 // in from the right: the page left alone shows.
                 let back = self.turn.as_ref().expect("sliding").back;
-                if !back && at >= self.w as i32 {
+                if hidden {
                     let left = &self.turn.as_ref().expect("sliding").left;
                     out.slide(left, left, at, shift, dim, self.corners);
                 } else {
-                    let still = self.frame.as_ref().is_some_and(|fr| fr.hero.is_none());
                     let page = match self.layer.take() {
                         Some((shown, c)) if still && shown == view => c,
                         kept => {
@@ -350,11 +433,13 @@ impl App {
                 }
             }
             None => {
-                self.layer = None;
-                self.paint_page(out, &t, Some((f, info)), &view);
+                match self.layer.take() {
+                    Some((shown, page)) if still && shown == view => out.put(&page, 0),
+                    _ => self.paint_page(out, &t, Some((f, info)), &view),
+                }
             }
         }
-        self.shown = Some(view);
+        self.shown = (!hidden).then_some(view);
 
         if slide.is_none() && let Some(track) = self.frame.as_ref().and_then(|frame| frame.decrypt_progress) {
             let y = track.y - offset;
@@ -417,12 +502,17 @@ impl App {
             // The field fills the screen and fades as the page scrolls; the
             // cards scroll over it. The version and the author's line fade
             // and shrink away first, then the wordmark.
-            let glow = self.glow.as_ref().expect("the About page keeps its field");
+            let glow = self.glow.get_or_insert_with(|| GlowClock::new(t.hero.glow, 0));
             let fade = (1.0 - scroll / m.dp(ABOUT_FIELD_DP)).clamp(0.0, 1.0);
             let top = (widgets::bar_bottom(t) + m.dp(ABOUT_FIELD_DP)) / m.h as f32;
-            let field = glow::sample(glow, out.w as usize, out.h as usize, FIELD_CELL, top, t.pal.bg, fade);
-            let dither = self.dither.get_or_insert_with(|| glow::Dither::new(out.w as usize, out.h as usize));
-            glow::paint(out, &field, fade, &glow::Layer { canvas: &frame.canvas, runs: &art.runs, offset: offset as isize }, dither);
+            let layer = glow::Layer { canvas: &frame.canvas, runs: &art.runs, offset: offset as isize };
+            let field = (fade > 0.0).then(|| glow::sample(glow, out.w as usize, out.h as usize, FIELD_CELL, top, t.pal.bg, fade));
+            if let Some(field) = &field {
+                let dither = self.dither.get_or_insert_with(|| glow::Dither::new(out.w as usize, out.h as usize));
+                glow::paint(out, field, fade, &layer, dither);
+            } else {
+                glow::paint_flat(out, t.pal.bg, &layer);
+            }
             press_row(out);
             let range = m.dp(ABOUT_LOGO_DP) - widgets::bar_bottom(t);
             let v = (scroll / range).clamp(0.0, 1.0);
@@ -432,7 +522,10 @@ impl App {
                 contributor.draw_scaled(out, 0.0, 0.0, 1.0 - 0.1 * v, t.hero.version, 1.0 - v);
             }
             let l = ((scroll - range) / m.dp(ABOUT_LOGO_FADE_DP)).clamp(0.0, 1.0);
-            glow::ink_wordmark(out, &field, &glow.look().ink, &art.wordmark, 1.0 - 0.1 * l, 1.0 - l, fade, dither);
+            if let Some(field) = &field {
+                let dither = self.dither.as_ref().expect("the field was dithered above");
+                glow::ink_wordmark(out, field, &glow.look().ink, &art.wordmark, 1.0 - 0.1 * l, 1.0 - l, fade, dither);
+            }
         } else {
             // The page rows on screen above a long list's rows, those rows,
             // and the page colour past the ends; every pixel is written
@@ -517,12 +610,14 @@ impl App {
         }
         let bar = if screen == Screen::Aera && self.state.aera_browser.is_some() { 0.0 } else { view.bar };
         shine(out, Group::Page);
-        if bar > 0.0 && wallpaper_strip.is_none() {
-            match strip {
+        if bar > 0.0 {
+            match (strip, wallpaper_strip) {
+                (_, Some((_, top))) if screen == Screen::Files => widgets::file_title_mask(out, t, frame.bg, bar, top),
+                (_, Some(_)) => {}
                 // The strip under the bar is veiled with it, and the list
                 // thins out below the strip.
-                Some((p, top)) => widgets::strip_mask(out, t, frame.bg, bar, top, top + p.canvas.h as f32),
-                None => {
+                (Some((p, top)), None) => widgets::strip_mask(out, t, frame.bg, bar, top, top + p.canvas.h as f32),
+                (None, None) => {
                     let stops = if frame.hero.is_some() { &widgets::ABOUT_BAR_MASK[..] } else { &widgets::BAR_MASK[..] };
                     widgets::bar_mask(out, t, stops, frame.bg, bar);
                 }
@@ -691,6 +786,7 @@ impl App {
         self.adjusting = false;
         self.titles = None;
         self.glow = None;
+        self.glow_next = None;
         self.row_press = None;
         self.row_art = None;
         let hero = self.screen() == Screen::About;
@@ -758,6 +854,123 @@ mod tests {
     use super::*;
     use crate::app::testing::*;
     use skyward_info::Charge;
+
+    #[test]
+    fn brightness_track_damage_matches_a_fresh_page() {
+        let (f, i) = (fonts(), info());
+        let (w, h, ppd) = (480, 1040, 1.25);
+        let wallpaper = crate::wallpaper::Wallpaper::decode(include_bytes!("../../../../assets/hero.jpg"), (w, h)).unwrap();
+        for (dark, photo) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut app = App::new(Screen::Settings, w, h, ppd);
+            app.state.dark = dark;
+            if photo {
+                app.wallpaper_applied(Ok(Some(("photo.jpg".into(), wallpaper.clone()))), 0);
+            }
+            let action = Action::Slider(Slider::Brightness);
+            let track = app.frame(&f, &i).hits.iter().find(|hit| hit.action == action).unwrap().rect;
+            let mut panel = Canvas::new(w, h);
+            app.take_dirty();
+            app.compose(&mut panel, &f, &i, "12:00", 1000);
+            let y = track.centre().1;
+            app.touch(Touch::Down(track.centre().0, y), &f, 1001);
+            app.touch(Touch::Move(track.x + track.w * 0.8, y), &f, 1002);
+            app.touch(Touch::Move(track.x + track.w * 0.3, y), &f, 1003);
+            assert!((app.state.brightness - 0.3).abs() < 0.001);
+            let band = app.track_damage(1004).expect("only brightness changed");
+            assert!(band.h < h as f32 / 10.0);
+            assert!(app.take_dirty());
+            app.paint_track_damage(&mut panel, &f, band);
+            assert!(!app.take_dirty());
+
+            app.refresh();
+            let mut full = Canvas::new(w, h);
+            app.compose(&mut full, &f, &i, "12:00", 1004);
+            assert!(panel.data == full.data, "partial draw differs (dark={dark}, photo={photo})");
+        }
+    }
+
+    #[test]
+    fn about_field_repaints_only_at_its_frame_deadline_while_visible() {
+        let mut app = App::new(Screen::About, 480, 1040, 1.25);
+        app.tick(100);
+        assert!(app.take_dirty());
+        assert_eq!(app.deadline(101), Some(100 + ABOUT_FIELD_FRAME_MS));
+        app.tick(101);
+        assert!(!app.take_dirty());
+        app.tick(100 + ABOUT_FIELD_FRAME_MS);
+        assert!(app.take_dirty());
+        app.top_mut().1 = app.theme().m.dp(ABOUT_FIELD_DP);
+        app.tick(200);
+        assert!(!app.take_dirty());
+        assert!(app.glow_next.is_none());
+        app.top_mut().1 = 0.0;
+        app.wake_locked = true;
+        app.tick(210);
+        assert!(app.glow_next.is_none());
+    }
+
+    #[test]
+    fn wallpaper_module_slider_damage_matches_full_composition_and_preserves_confirmation() {
+        let (f, i) = (fonts(), info());
+        let (w, h, ppd) = (480, 1040, 1.25);
+        let wallpaper = crate::wallpaper::Wallpaper::decode(include_bytes!("../../../../assets/hero.jpg"), (w, h)).unwrap();
+        let which = Confirm::RemoveRootModule;
+        for dark in [false, true] {
+            let mut app = App::new(Screen::RootModule, w, h, ppd);
+            app.state.dark = dark;
+            app.state.raphael_boot_switch = true;
+            app.state.data = Data::Open;
+            app.state.root.modules = Some(vec![RootModule {
+                id: "sample".into(), title: "Sample module".into(),
+                version: String::new(), author: String::new(),
+                description: "Status: running.  ".repeat(220),
+                disabled: false, pending_removal: false, invalid_markers: false, staged: false,
+            }]);
+            app.state.root.selected_module = Some("sample".into());
+            app.wallpaper_applied(Ok(Some(("photo.jpg".into(), wallpaper.clone()))), 0);
+            let track = app.frame(&f, &i).hits.iter().find(|hit| hit.action == Action::Confirm(which)).unwrap().rect;
+            let scroll = app.max_scroll();
+            assert!(scroll > 0.0);
+            app.top_mut().1 = scroll;
+            app.follow_scroll(0);
+            let mut panel = Canvas::new(w, h);
+            assert!(app.take_dirty());
+            app.compose(&mut panel, &f, &i, "12:00", 1000);
+            let start = panel.data.clone();
+            let x = track.x + track.h / 2.0;
+            let y = track.y + track.h / 2.0 - scroll;
+            let travel = track.w - track.h;
+            app.touch(Touch::Down(x, y), &f, 1001);
+            app.touch(Touch::Move(x + travel * 0.15, y), &f, 1002);
+            app.touch(Touch::Move(x + travel * 0.63, y), &f, 1003);
+            assert!((app.state.confirm - 0.63).abs() < 0.001);
+            let damage = app.track_damage(1004).expect("only the slider moved");
+            assert!(damage.h < h as f32 / 10.0);
+            assert!(app.take_dirty());
+            app.paint_track_damage(&mut panel, &f, damage);
+            assert!(!app.take_dirty());
+
+            let mut full = Canvas::new(w, h);
+            app.compose(&mut full, &f, &i, "12:00", 1004);
+            assert!(panel.data == full.data, "drag frame differs (dark={dark})");
+            assert!(panel.data != start);
+            assert!(app.touch(Touch::Up, &f, 1005).is_empty());
+            let damage = app.track_damage(1006).expect("reset after a short drag");
+            assert!(app.take_dirty());
+            app.paint_track_damage(&mut panel, &f, damage);
+            assert!(panel.data == start, "slider left a mark (dark={dark})");
+
+            app.touch(Touch::Down(x, y), &f, 1007);
+            app.touch(Touch::Move(x + travel, y), &f, 1008);
+            // A concurrent overlay requires a full frame, but does not
+            // interfere with the existing confirmation action.
+            app.say("Status changed", 1009);
+            assert!(app.track_damage(1009).is_none());
+            assert_eq!(app.touch(Touch::Up, &f, 1010), vec![Effect::ChangeRootModule {
+                id: "sample".into(), action: ModuleAction::Remove,
+            }]);
+        }
+    }
 
     #[test]
     fn a_page_drawn_a_band_at_a_time_is_the_page_drawn_whole() {
@@ -938,8 +1151,11 @@ mod tests {
         assert_eq!(app.act(Action::Open(Screen::Wallpaper), 0), vec![Effect::ReadWallpapers]);
         app.wallpaper_list(Ok(vec!["photo.jpg".into()]));
         assert!(app.act(Action::PickWallpaper(0), 0).is_empty());
+        assert!(app.frame(&fonts, &info).button.is_none());
         app.data_waiting(None);
         assert_eq!(app.frame(&fonts, &info).rows.as_ref().unwrap().count(), 1);
+        assert_eq!(app.frame(&fonts, &info).button, Some((widgets::Glyph::Refresh, Action::ReadWallpapers)));
+        assert_eq!(tap_button(&mut app, &fonts, &info, 0), vec![Effect::ReadWallpapers]);
         assert_eq!(app.act(Action::PickWallpaper(0), 1), vec![Effect::SetWallpaper(Some("photo.jpg".into()))]);
         let pixels = crate::wallpaper::Wallpaper::decode(include_bytes!("../../../../assets/hero.jpg"), (24, 52)).unwrap();
         app.wallpaper_applied(Ok(Some(("photo.jpg".into(), pixels))), 1);
@@ -984,6 +1200,43 @@ mod tests {
     }
 
     #[test]
+    fn wallpaper_slide_reuses_the_composed_page_after_first_reveal() {
+        let (fonts, info) = (fonts(), info());
+        let (w, h) = (480, 1040);
+        let mut app = App::new(Screen::Home, w, h, 1.25);
+        app.set_screen_corners(25.0);
+        let wallpaper = crate::wallpaper::Wallpaper::decode(include_bytes!("../../../../assets/hero.jpg"), (w, h)).unwrap();
+        app.state.wallpaper = Some(("photo.jpg".into(), wallpaper));
+        let mut canvas = Canvas::new(w, h);
+        app.compose(&mut canvas, &fonts, &info, "12:00", 0);
+        let home = canvas.data.clone();
+        app.open(Screen::Settings);
+        app.compose(&mut canvas, &fonts, &info, "12:00", 1000);
+        assert_eq!(app.cols, 0, "the hidden page has not drawn its pixels");
+        assert!(canvas.data == home, "the first frame still shows Home");
+
+        app.compose(&mut canvas, &fonts, &info, "12:00", 1050);
+        assert_eq!(app.cols, w);
+        let layer = app.layer.as_mut().expect("visible slide layer");
+        // Mark one pixel in the cached layer. The next animated frame
+        // must keep it, and must not paint the page over it again.
+        let pixel = (w * h * 2) as usize;
+        layer.1.data[pixel..pixel + 4].copy_from_slice(&[10, 20, 30, 255]);
+        app.compose(&mut canvas, &fonts, &info, "12:00", 1070);
+        let layer = app.layer.as_ref().expect("the page is still sliding");
+        assert_eq!(&layer.1.data[pixel..pixel + 4], &[10, 20, 30, 255]);
+        app.compose(&mut canvas, &fonts, &info, "12:00", 2000);
+        assert!(app.turn.is_none());
+        assert_eq!(&canvas.data[pixel..pixel + 4], &[10, 20, 30, 255], "the last frame reuses the composed page");
+        app.back(2100);
+        app.compose(&mut canvas, &fonts, &info, "12:00", 2100);
+        app.compose(&mut canvas, &fonts, &info, "12:00", 2150);
+        assert!(canvas.data.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
+        app.compose(&mut canvas, &fonts, &info, "12:00", 3000);
+        assert!(canvas.data == home, "the returned page matches the original");
+    }
+
+    #[test]
     fn file_list_stays_out_of_wallpaper_header_when_scrolled() {
         let (fonts, info) = (fonts(), info());
         let (width, height, density) = (480, 1040, 1.25);
@@ -1016,6 +1269,13 @@ mod tests {
             assert!(scrolled.data[..boundary] == further.data[..boundary], "file rows moved through the header (dark={dark})");
             assert!(scrolled.data[boundary..] != further.data[boundary..], "the visible file rows should still scroll");
 
+            app.bar.jump(false);
+            let mut unmasked = Canvas::new(width, height);
+            app.compose(&mut unmasked, &fonts, &info, "12:00", 500);
+            let title_end = widgets::bar_bottom(&theme).round() as usize * width as usize * 4;
+            assert_ne!(further.data[..title_end], unmasked.data[..title_end], "title gradient is missing");
+            assert!(further.data[title_end..] == unmasked.data[title_end..], "the gradient must leave the path and file list unchanged");
+
             let index = |row: u32| (row * width + width - 1) as usize;
             for row in at_rest {
                 assert_eq!(canvas.data.as_chunks::<4>().0[index(row)], bare.data.as_chunks::<4>().0[index(row)], "strip seam at row {row} (dark={dark})");
@@ -1032,6 +1292,7 @@ mod tests {
         let mut info = DeviceInfo { battery: Some(battery_at(64, Charge::Charging)), ..info() };
         let mut app = App::new(Screen::Home, width, height, density);
         app.wake_locked = true;
+        app.set_now(1_800_000_000);
         let theme = app.theme();
         let split = (width * 4) as usize;
         let half = split / 2;
@@ -1052,13 +1313,56 @@ mod tests {
         let changed_rows: Vec<_> = first.data.chunks_exact(split).zip(next.data.chunks_exact(split)).enumerate()
             .filter_map(|(row, (first, next))| (first != next).then_some(row)).collect();
         assert!(!changed_rows.is_empty());
-        assert!(changed_rows.iter().all(|&row| row > bar_rows && row < (height as f32 * 0.4) as usize));
+        assert!(changed_rows.iter().all(|&row| row > bar_rows && row < (height as f32 * 0.29) as usize));
+        let bg = [theme.pal.bg.r, theme.pal.bg.g, theme.pal.bg.b, theme.pal.bg.a];
+        let ink_near = |fraction: f32| {
+            let center = (height as f32 * fraction) as usize;
+            first.data[(center - 18) * split..(center + 18) * split].chunks_exact(4).any(|pixel| pixel != bg)
+        };
+        assert!(ink_near(0.31), "the date is below the clock");
+        assert!(ink_near(0.90), "the unlock hint is near the bottom");
 
+        app.set_now(1_800_000_000 + 86_400);
+        app.compose(&mut next, &fonts, &info, "12:00", 60_000);
+        let rows = |a: f32, b: f32| (height as f32 * a) as usize * split..(height as f32 * b) as usize * split;
+        assert_ne!(&first.data[rows(0.29, 0.36)], &next.data[rows(0.29, 0.36)]);
+        assert_eq!(&first.data[rows(0.07, 0.29)], &next.data[rows(0.07, 0.29)]);
+
+        app.set_now(1_800_000_000);
         info.battery.as_mut().unwrap().level = 63;
         app.state.data = Data::Open;
         app.compose(&mut next, &fonts, &info, "12:00", 60_000);
         assert_ne!(&first.data[..split * bar_rows], &next.data[..split * bar_rows]);
         assert_eq!(&first.data[split * bar_rows..], &next.data[split * bar_rows..]);
+    }
+
+    #[test]
+    fn only_the_unlock_hint_moves_during_a_lock_screen_swipe() {
+        let (f, i) = (fonts(), info());
+        let (w, h, density) = (480, 1040, 1.25);
+        let mut app = App::new(Screen::Home, w, h, density);
+        app.wake_locked = true;
+        let mut resting = Canvas::new(w, h);
+        let mut dragged = Canvas::new(w, h);
+        app.compose(&mut resting, &f, &i, "12:00", 1000);
+
+        let (x, y) = (w as f32 * 0.5, h as f32 * 0.90);
+        let rise = (h / 5) as usize;
+        app.touch(Touch::Down(x, y), &f, 1000);
+        app.touch(Touch::Move(x, y - rise as f32), &f, 1010);
+        app.compose(&mut dragged, &f, &i, "12:00", 1010);
+
+        let row = w as usize * 4;
+        let rows = |from: usize, to: usize| from * row..to * row;
+        let y = y as usize;
+        let band = 24;
+        let old_hint = y - band..y + band;
+        let new_hint = y - rise - band..y - rise + band;
+        let changed: Vec<_> = resting.data.chunks_exact(row).zip(dragged.data.chunks_exact(row)).enumerate()
+            .filter_map(|(y, (a, b))| (a != b).then_some(y)).collect();
+        assert!(changed.iter().all(|y| old_hint.contains(y) || new_hint.contains(y)));
+        assert!(changed.iter().any(|y| old_hint.contains(y)) && changed.iter().any(|y| new_hint.contains(y)));
+        assert!(resting.data[rows(old_hint.start, old_hint.end)] == dragged.data[rows(new_hint.start, new_hint.end)]);
     }
 
     #[test]

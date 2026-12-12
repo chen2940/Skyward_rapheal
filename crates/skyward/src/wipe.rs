@@ -210,13 +210,20 @@ fn raphael_reset_plan(
 /// MIUI's legacy ext4 itself; MIUI sets up the new encryption keys on boot.
 /// MIUI does not use the physical metadata partition for these keys.
 pub fn factory_reset(reformat: Option<String>, layout: ResetLayout) -> Result<Plan, Stop> {
+    reset_plan(reformat, layout, true)
+}
+
+/// Plan a Data reset, including its encryption metadata, with an optional Cache wipe.
+pub fn reset_plan(reformat: Option<String>, layout: ResetLayout, wipe_cache: bool) -> Result<Plan, Stop> {
     let plan = (|| -> Result<Result<Plan, Refusal>> {
         if let Some(hold) = update_hold()? {
             return Ok(Err(Refusal::Update(hold)));
         }
         if layout != ResetLayout::Generic {
             let candidates = crate::retrofit::physical_entries("data")?;
-            let cache = if layout == ResetLayout::RaphaelStandard {
+            let cache = if !wipe_cache {
+                None
+            } else if layout == ResetLayout::RaphaelStandard {
                 let entries = crate::retrofit::standard_cache_entries()?;
                 if let Some(first) = entries.first() {
                     let actual = skyward_block::probe::filesystem(Path::new(&fstab::device(first)?))?;
@@ -229,7 +236,7 @@ pub fn factory_reset(reformat: Option<String>, layout: ResetLayout) -> Result<Pl
             }.into_iter().next();
             return raphael_reset_plan(layout, &candidates, cache, metadata, reformat);
         }
-        let (data, cache, metadata) = (first(DATA)?, cache()?, Some(first(METADATA)?));
+        let (data, cache, metadata) = (first(DATA)?, if wipe_cache { cache()? } else { None }, Some(first(METADATA)?));
         if !made_afresh(&data) && reformat.is_none() {
             return Ok(Err(Refusal::NotRebuilt));
         }

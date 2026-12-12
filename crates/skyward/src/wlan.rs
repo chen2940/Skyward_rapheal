@@ -69,6 +69,13 @@ pub enum Command {
     Leave,
 }
 
+struct NetworkChoice {
+    ssid: Vec<u8>,
+    name: String,
+    security: Security,
+    password: skyward_ui::app::Secret,
+}
+
 /// What comes to the thread: a command, how asking for an address went,
 /// how far the network joined reaches, or that the screen has let the
 /// thread go.
@@ -118,7 +125,8 @@ impl Worker {
         let back = inbox.clone();
         let worker = worker::Worker::start("wlan", move |tell| {
             let mut s = Station { cfg, raphael_ramdisk, modules, libraries, servers, state: Wlan::default(), running: None,
-                radio: None, owns_firmware_mount: false, pause_count: 0, wanted: None, pending_auth: None, back, tell };
+                radio: None, owns_firmware_mount: false, pause_count: 0, wanted: None, pending_auth: None,
+                network: None, resume_network: None, back, tell };
             s.run(&asked);
         })?;
         Ok(Worker { inbox, worker, partition_use: Arc::new(()), standalone })
@@ -269,6 +277,8 @@ struct Station {
     pause_count: usize,
     wanted: Option<Arc<()>>,
     pending_auth: Option<(u32, u64)>,
+    network: Option<NetworkChoice>,
+    resume_network: Option<NetworkChoice>,
     /// What a thread asking for an address, or looking how far the
     /// network reaches, answers to: the thread's own inbox.
     back: Teller<Inbox>,
@@ -292,6 +302,10 @@ impl Station {
                 match message {
                     Inbox::Warm => self.warm(),
                     Inbox::Pause(reply) => {
+                        if self.pause_count == 0 {
+                            self.resume_network = self.state.joined.as_ref().filter(|j| matches!(j.stage, Stage::Connected(_)))
+                                .and(self.network.take());
+                        }
                         self.pause_count += 1;
                         self.off();
                         let result = self.release_radio();
@@ -305,6 +319,9 @@ impl Station {
                         if self.pause_count == 0 {
                             if let Some(wanted) = self.wanted.clone() {
                                 self.on(wanted);
+                                if self.running.is_some() && let Some(network) = self.resume_network.take() {
+                                    self.connect(network, None);
+                                }
                             } else {
                                 self.warm();
                             }
@@ -359,6 +376,8 @@ impl Station {
         match c {
             Command::Off => {
                 self.wanted = None;
+                self.network = None;
+                self.resume_network = None;
                 self.off();
             }
             Command::Scan => {
@@ -371,22 +390,11 @@ impl Station {
                 }
             }
             Command::Join { ssid, name, security, password, attempt } => {
-                if self.running.is_none() {
-                    return;
-                }
-                self.unaddress();
-                let mut joined = Joined { ssid, name, security, stage: Stage::Joining };
-                self.pending_auth = match self.join(&joined, &password) {
-                    Ok(id) => Some((id, attempt)),
-                    Err(error) => {
-                        let _ = skyward_sys::kmsg(&format!("joining {} failed: {error:#}", joined.name));
-                        joined.stage = Stage::Failed;
-                        None
-                    }
-                };
-                self.state.joined = Some(joined);
+                self.connect(NetworkChoice { ssid, name, security, password: skyward_ui::app::Secret(password) }, Some(attempt));
             }
             Command::Leave => {
+                self.network = None;
+                self.resume_network = None;
                 self.pending_auth = None;
                 self.unaddress();
                 if let Some(r) = &self.running
@@ -397,6 +405,26 @@ impl Station {
                 self.state.joined = None;
             }
         }
+    }
+
+    fn connect(&mut self, network: NetworkChoice, attempt: Option<u64>) {
+        if self.running.is_none() { return; }
+        self.resume_network = None;
+        self.unaddress();
+        let mut joined = Joined { ssid: network.ssid.clone(), name: network.name.clone(), security: network.security, stage: Stage::Joining };
+        self.pending_auth = match self.join(&joined, &network.password.0) {
+            Ok(id) => {
+                self.network = self.cfg.raphael_standalone_radio.then_some(network);
+                attempt.map(|attempt| (id, attempt))
+            }
+            Err(error) => {
+                self.network = None;
+                let _ = skyward_sys::kmsg(&format!("joining {} failed: {error:#}", joined.name));
+                joined.stage = Stage::Failed;
+                None
+            }
+        };
+        self.state.joined = Some(joined);
     }
 
     fn on(&mut self, partition_use: Arc<()>) {
@@ -510,6 +538,7 @@ impl Station {
     }
 
     fn off(&mut self) {
+        self.network = None;
         self.pending_auth = None;
         self.unaddress();
         let mut running = self.running.take();
@@ -604,6 +633,7 @@ impl Station {
             Next::Address => self.ask_address(),
             Next::Unaddress => self.unaddress(),
             Next::Forget => {
+                self.network = None;
                 self.pending_auth = None;
                 if let Some(r) = &self.running
                     && let Err(e) = r.control.order("REMOVE_NETWORK all")

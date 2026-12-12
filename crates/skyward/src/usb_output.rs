@@ -79,7 +79,7 @@ mod tests {
     fn shared_output_folders_are_created_once_and_existing_contents_are_kept() -> Result<()> {
         let storage = tempfile::tempdir()?;
         let root = storage.path();
-        let paths = ["Skyward/logs", "Skyward/backups", "Skyward/wallpaper", "DCIM/Screenshots"];
+        let paths = ["Skyward/logs", "Skyward/backups", "Skyward/wallpaper", "DCIM/Screenshots", "Skyward/plugin", "Skyward/Download"];
         for relative in paths {
             ensure_storage_dirs(root, &root.join(relative), |path| Ok(fs::create_dir(path)?))?;
         }

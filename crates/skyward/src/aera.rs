@@ -5,7 +5,7 @@ use std::{collections::HashSet, fs::{self, File, OpenOptions, Permissions}, io::
 
 mod catalog;
 #[cfg(target_os = "android")]
-pub use catalog::{Catalog, DIRECTORY};
+pub use catalog::{Catalog, DIRECTORY, reopen_font};
 
 #[cfg(any(target_os = "android", test))]
 mod session;
@@ -18,12 +18,23 @@ pub mod browser;
 const LIMIT: u64 = 128 << 20;
 const BROWSER_EXPANDED_LIMIT: u64 = 256 << 20;
 const MANIFEST_LIMIT: u64 = 64 << 10;
+const FONT_LIMIT: u64 = 32 << 20;
 const KEY: &str = "16ee367dd2d7ae19a0d162fb7166e0f7692de0ed28794d445eedad086e4873e9";
 const EXEC: &str = "usr/bin/aera-plugin";
 const BROWSER_EXEC: &str = "usr/bin/aera-browser-worker";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind { Ui, Browser }
+pub enum Kind { Ui, Browser, Font, Unsupported }
+
+impl Kind {
+    fn executable(self) -> Option<&'static str> {
+        match self {
+            Self::Ui => Some(EXEC),
+            Self::Browser => Some(BROWSER_EXEC),
+            Self::Font | Self::Unsupported => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plugin {
@@ -31,7 +42,10 @@ pub struct Plugin {
     pub name: String,
     pub version: String,
     pub kind: Kind,
+    pub official: bool,
+    payload: &'static str,
     download_storage: bool,
+    audio_output: bool,
     manifest_hash: [u8; 32],
     payload_hash: [u8; 32],
     expanded_hash: [u8; 32],
@@ -53,10 +67,9 @@ fn hash(bytes: &[u8]) -> [u8; 32] {
     digest::digest(&digest::SHA256, bytes).as_ref().try_into().unwrap()
 }
 
-fn verify(manifest: &[u8], signed: &[u8], key: &[u8]) -> Result<()> {
+fn verify(manifest: &[u8], signed: &[u8], key: &[u8]) -> Result<bool> {
     let signed = hex::<64>(std::str::from_utf8(signed)?.trim())?;
-    signature::UnparsedPublicKey::new(&signature::ED25519, key).verify(manifest, &signed)
-        .map_err(|_| anyhow::anyhow!("AERA manifest signature is not trusted"))
+    Ok(signature::UnparsedPublicKey::new(&signature::ED25519, key).verify(manifest, &signed).is_ok())
 }
 
 fn parse(manifest: &[u8]) -> Result<Plugin> {
@@ -66,23 +79,42 @@ fn parse(manifest: &[u8]) -> Result<Plugin> {
     let permissions = value["permissions"].as_array().context("missing permissions")?;
     let (id, name, version) = (text("id")?, text("name")?, text("version")?);
     let permits = |permission| permissions.iter().any(|item| item.as_str() == Some(permission));
-    ensure!(number("schema")? == 1 && text("payload")? == "runtime.xz", "unsupported AERA package schema");
-    let kind = match (text("type")?, text("entry")?, number("min_host_api")?) {
-        ("ui-runtime", "main", 2) if number("protocol_version")? == 2 && text("executable")? == EXEC
+    ensure!(number("schema")? == 1, "unsupported AERA package schema");
+    let payload = match text("payload")? {
+        "runtime.xz" => "runtime.xz",
+        "font.ttf" => "font.ttf",
+        "font.otf" => "font.otf",
+        _ => bail!("unknown AERA package payload"),
+    };
+    let kind = match (text("type")?, text("entry")?, number("min_host_api")?, payload) {
+        ("ui-runtime", "main", 2, "runtime.xz") if value["protocol_version"].as_u64() == Some(2)
+            && value["executable"].as_str() == Some(EXEC)
             && permits("display") && permits("touch-input") => Kind::Ui,
-        ("browser-runtime", "browser", 1) if id == "browser" && permits("network") && permits("display") => Kind::Browser,
-        _ => bail!("unsupported AERA runtime"),
+        ("browser-runtime", "browser", 1, "runtime.xz") if permits("network") && permits("display") => Kind::Browser,
+        ("theme-extension", "font", 2, "font.ttf" | "font.otf") if permissions.is_empty()
+            && value["protocol_version"].as_u64() == Some(1)
+            && (value["executable"].is_null() || value["executable"].as_str() == Some("")) => Kind::Font,
+        _ => Kind::Unsupported,
     };
     ensure!((2..=64).contains(&id.len()) && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && id.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric)
         && id.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-')), "invalid plugin ID");
     ensure!(name.len() <= 192 && version.len() <= 64 && [name, version].into_iter().all(|label| !label.chars().any(char::is_control)), "invalid plugin label");
-    let (packed, expanded, members) = (number("payload_size")?, number("expanded_size")?, number("member_count")?);
-    let expanded_limit = if kind == Kind::Browser { BROWSER_EXPANDED_LIMIT } else { LIMIT };
-    ensure!((1..=LIMIT).contains(&packed) && (12..=expanded_limit).contains(&expanded) && (1..=4096).contains(&members), "AERA runtime exceeds host limits");
-    Ok(Plugin { id: id.into(), name: name.into(), version: version.into(), kind,
-        download_storage: kind == Kind::Browser && permits("download-storage"), manifest_hash: hash(manifest),
-        payload_hash: hex(text("payload_sha256")?)?, expanded_hash: hex(text("expanded_sha256")?)?, packed, expanded, members })
+    let packed = number("payload_size")?;
+    let limit = if payload == "runtime.xz" { LIMIT } else { FONT_LIMIT };
+    ensure!((1..=limit).contains(&packed), "AERA payload exceeds host limits");
+    let (expanded, members, expanded_hash) = if payload == "runtime.xz" {
+        let (expanded, members) = (number("expanded_size")?, number("member_count")?);
+        let expanded_limit = if kind == Kind::Ui { LIMIT } else { BROWSER_EXPANDED_LIMIT };
+        ensure!((12..=expanded_limit).contains(&expanded) && (1..=4096).contains(&members), "AERA runtime exceeds host limits");
+        (expanded, members, hex(text("expanded_sha256")?)?)
+    } else {
+        (0, 0, [0; 32])
+    };
+    Ok(Plugin { id: id.into(), name: name.into(), version: version.into(), kind, official: false, payload,
+        download_storage: kind == Kind::Browser && permits("download-storage"),
+        audio_output: kind == Kind::Browser && permits("audio-output"), manifest_hash: hash(manifest),
+        payload_hash: hex(text("payload_sha256")?)?, expanded_hash, packed, expanded, members })
 }
 
 fn read_member(zip: &mut zip::ZipArchive<File>, name: &str, limit: u64) -> Result<Vec<u8>> {
@@ -97,29 +129,60 @@ fn read_member(zip: &mut zip::ZipArchive<File>, name: &str, limit: u64) -> Resul
 pub struct Package { zip: zip::ZipArchive<File>, pub plugin: Plugin }
 
 impl Package {
-    pub fn open(path: &Path) -> Result<Self> {
+    pub fn open(path: &Path, allow_unofficial: bool) -> Result<Self> {
         let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
         let meta = file.metadata()?;
         ensure!(meta.is_file() && meta.len() <= LIMIT + (1 << 20), "invalid AERA package file");
         let mut zip = zip::ZipArchive::new(file)?;
-        ensure!(zip.len() == 3 && zip.file_names().count() == 3, "unexpected AERA package members");
+        ensure!(matches!(zip.len(), 2 | 3), "unexpected AERA package members");
+        let mut names = HashSet::new();
+        for name in zip.file_names() {
+            ensure!(names.insert(name?.into_owned()), "duplicate AERA package member");
+        }
+        let has_signature = names.contains("plugin.json.sig");
+        ensure!(zip.len() == 2 + usize::from(has_signature) && names.len() == zip.len(), "unexpected AERA package members");
         let manifest = read_member(&mut zip, "plugin.json", MANIFEST_LIMIT)?;
-        let signed = read_member(&mut zip, "plugin.json.sig", 4096)?;
-        verify(&manifest, &signed, &hex::<32>(KEY)?)?;
-        let plugin = parse(&manifest)?;
+        let official = if has_signature {
+            let signed = read_member(&mut zip, "plugin.json.sig", 4096)?;
+            verify(&manifest, &signed, &hex::<32>(KEY)?)?
+        } else {
+            false
+        };
+        ensure!(official || allow_unofficial, "AERA manifest signature is not trusted");
+        let mut plugin = parse(&manifest)?;
+        plugin.official = official;
+        {
+            let payload = zip.by_name(plugin.payload)?;
+            ensure!(payload.is_file() && !payload.is_symlink() && payload.size() == plugin.packed, "invalid AERA payload member");
+        }
         Ok(Self { zip, plugin })
     }
 
+    fn verified_payload(&mut self) -> Result<Vec<u8>> {
+        let packed = read_member(&mut self.zip, self.plugin.payload, self.plugin.packed)?;
+        ensure!(packed.len() as u64 == self.plugin.packed && hash(&packed) == self.plugin.payload_hash,
+            "AERA payload does not match manifest payload hash");
+        Ok(packed)
+    }
+
+    pub fn font_bytes(&mut self) -> Result<Vec<u8>> {
+        ensure!(self.plugin.kind == Kind::Font, "not an AERA font extension");
+        let bytes = self.verified_payload()?;
+        let header: &[u8] = if self.plugin.payload == "font.otf" { b"OTTO" } else { b"\0\x01\0\0" };
+        ensure!(bytes.starts_with(header), "AERA font payload does not match its SFNT format");
+        Ok(bytes)
+    }
+
     pub fn stage(&mut self, root: &Path) -> Result<PathBuf> {
-        let packed = read_member(&mut self.zip, "runtime.xz", self.plugin.packed)?;
-        ensure!(packed.len() as u64 == self.plugin.packed && hash(&packed) == self.plugin.payload_hash, "signed AERA runtime does not match payload");
+        ensure!(self.plugin.kind.executable().is_some(), "AERA package requires an unsupported host interface");
+        let packed = self.verified_payload()?;
         let stream = liblzma::stream::Stream::new_stream_decoder(LIMIT, 0)?;
         let decoder = liblzma::bufread::XzDecoder::new_stream(packed.as_slice(), stream);
         let mut reader = DigestReader { inner: decoder.take(self.plugin.expanded), digest: digest::Context::new(&digest::SHA256), bytes: 0 };
         let entry = unpack(root, &mut reader, self.plugin.members, self.plugin.kind)?;
         let mut extra = [0];
         ensure!(reader.bytes == self.plugin.expanded && reader.inner.into_inner().read(&mut extra)? == 0
-            && reader.digest.finish().as_ref() == self.plugin.expanded_hash, "expanded AERA runtime does not match signed manifest");
+            && reader.digest.finish().as_ref() == self.plugin.expanded_hash, "expanded AERA runtime does not match manifest");
         Ok(entry)
     }
 }
@@ -149,7 +212,7 @@ fn unpack(root: &Path, reader: &mut impl Read, members: u64, kind: Kind) -> Resu
     ensure!(&field::<8>(reader)? == b"AERAWEB1", "unknown AERA runtime format");
     let count = u32::from_le_bytes(field(reader)?);
     ensure!(u64::from(count) == members, "AERA member count mismatch");
-    let exec = if kind == Kind::Browser { BROWSER_EXEC } else { EXEC };
+    let exec = kind.executable().context("AERA package has no supported executable")?;
     let mut offset = 12_u64;
     let mut names = HashSet::new();
     let mut files = HashSet::new();
@@ -171,7 +234,7 @@ fn unpack(root: &Path, reader: &mut impl Read, members: u64, kind: Kind) -> Resu
         let length = u16::from_le_bytes(field(reader)?);
         let mode = u16::from_le_bytes(field(reader)?);
         let size = u64::from_le_bytes(field(reader)?);
-        ensure!((1..240).contains(&length) && (matches!(mode, 0o644 | 0o755) || (mode == 0 && kind == Kind::Browser)) && size <= BROWSER_EXPANDED_LIMIT, "invalid AERA file record");
+        ensure!((1..240).contains(&length) && matches!(mode, 0 | 0o644 | 0o755) && size <= BROWSER_EXPANDED_LIMIT, "invalid AERA file record");
         let mut name = vec![0; usize::from(length)];
         reader.read_exact(&mut name)?;
         let name = String::from_utf8(name)?;
@@ -224,9 +287,10 @@ mod tests {
         let signer = Ed25519KeyPair::from_pkcs8(key.as_ref()).unwrap();
         let text = b"{\"schema\":1}";
         let signed = ::hex::encode(signer.sign(text));
-        verify(text, signed.as_bytes(), signer.public_key().as_ref())?;
-        assert!(verify(b"{}", signed.as_bytes(), signer.public_key().as_ref()).is_err());
-        assert!(verify(text, signed.as_bytes(), &hex::<32>(KEY)?).is_err());
+        assert!(verify(text, signed.as_bytes(), signer.public_key().as_ref())?);
+        assert!(!verify(b"{}", signed.as_bytes(), signer.public_key().as_ref())?);
+        assert!(!verify(text, signed.as_bytes(), &hex::<32>(KEY)?)?);
+        assert!(verify(text, b"not a signature", &hex::<32>(KEY)?).is_err());
         Ok(())
     }
 
@@ -256,7 +320,7 @@ mod tests {
     #[ignore = "set SKYWARD_AERA_FIXTURE to a signed official .aerap package"]
     fn official_package_fixture() -> Result<()> {
         let path = std::env::var_os("SKYWARD_AERA_FIXTURE").context("missing official package fixture")?;
-        let mut package = Package::open(Path::new(&path))?;
+        let mut package = Package::open(Path::new(&path), false)?;
         let root = tempfile::Builder::new().permissions(Permissions::from_mode(0o700)).tempdir()?;
         let entry = package.stage(root.path())?;
         assert!(entry.is_file());
