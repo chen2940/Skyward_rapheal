@@ -47,7 +47,7 @@ bash scripts/build-raphael.sh "$stock_dir/recovery.img" "$out_dir"
 (cd "$out_dir" && sha256sum -c SHA256SUMS)
 ```
 
-`build-raphael.sh` 为标准、动态及双布局镜像统一关闭 Cargo 的默认 `ab` 特性。Raphael 不编译 A/B 启动槽操作、Virtual A/B 快照合并、A/B OTA 执行器或第二系统运行模块。其他设备仍可使用默认构建。Raphael 动态布局的 LP 元数据槽、主备副本及物理承载分区不属于 A/B 启动槽，仍由原有读写和校验路径管理。
+`build-raphael.sh` 为静态、动态及双布局镜像统一关闭 Cargo 的默认 `ab` 特性。Raphael 不编译 A/B 启动槽操作、Virtual A/B 快照合并、A/B OTA 执行器或第二系统运行模块。其他设备仍可使用默认构建。Raphael 动态布局的 LP 元数据槽、主备副本及物理承载分区不属于 A/B 启动槽，仍由原有读写和校验路径管理。Skyward 本身的在线更新和正式发布流程见 [Raphael OTA 发布规范](raphael-ota.zh-CN.md)。
 
 `0.5.2.raphael.test1` 基于上游 `v0.5.2`（`f1a8297f1a452ba323e48510a1a65bfd5af1552e`）选择性同步：WLAN 冷启动遇到驱动暂忙时限时重试，Windows 构建工具识别 Android 根路径，打包时继承来源镜像的 AVB 回滚索引（双布局版只采用原厂 MIUI Recovery，而不是第三方 ramdisk 底包）。保留 Raphael WLAN 独立预载、双布局和社区刷写策略；未同步其他机型配置、A/B 保留 Recovery 改动或横屏侧栏。
 

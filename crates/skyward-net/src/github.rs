@@ -152,10 +152,12 @@ struct Message {
 
 /// A Raphael version carries the upstream version followed by the local
 /// revision. Test builds and older unadorned images can update to releases.
-fn raphael_version(version: &str) -> Result<(semver::Version, Option<u64>)> {
+fn raphael_version(version: &str) -> Result<(semver::Version, Option<(u64, u64)>)> {
     let Some((upstream, revision)) = version.split_once(".raphael.") else {
         return Ok((semver::Version::parse(version)?, None));
     };
+    // R6 and R7 require an integer revision in the GitHub tag.
+    let revision = if version == "0.5.2.raphael.r71" { "r7.1" } else { revision };
     let (published, number) = if let Some(number) = revision.strip_prefix('r') {
         (true, number)
     } else if let Some(number) = revision.strip_prefix("test") {
@@ -163,9 +165,16 @@ fn raphael_version(version: &str) -> Result<(semver::Version, Option<u64>)> {
     } else {
         bail!("invalid Raphael revision {revision}");
     };
-    ensure!(!number.is_empty() && number.len() <= 10 && !number.starts_with('0') && number.bytes().all(|b| b.is_ascii_digit()),
-        "invalid Raphael revision {revision}");
-    Ok((semver::Version::parse(upstream)?, published.then_some(number.parse()?)))
+    let positive = |digits: &str| -> Result<u64> {
+        ensure!(!digits.is_empty() && digits.len() <= 10 && !digits.starts_with('0') && digits.bytes().all(|b| b.is_ascii_digit()),
+            "invalid Raphael revision {revision}");
+        Ok(digits.parse()?)
+    };
+    let number = match number.split_once('.') {
+        Some((major, patch)) if published => (positive(major)?, positive(patch)?),
+        _ => (positive(number)?, 0),
+    };
+    Ok((semver::Version::parse(upstream)?, published.then_some(number)))
 }
 
 /// The newest release that `answer`, GitHub's answer at [`LATEST`], tells
@@ -188,11 +197,13 @@ pub fn newest(answer: &str, codename: &str, running: &str) -> Result<Newest> {
     // Each zip is named skyward-, the tag, the phone's codename, and the
     // stock build the image is made on.
     let start = format!("skyward-{tag}-{codename}-");
-    let build = match release.assets.into_iter().find(|a| {
+    let dual = format!("skyward-{tag}-raphael.zip");
+    let build = match release.assets.into_iter().rev().filter(|a| {
+        if codename == "raphael-dual" && a.name == dual { return true; }
         a.name.strip_prefix(&start).and_then(|suffix| suffix.strip_suffix(".zip"))
             .is_some_and(|suffix| !suffix.is_empty() && !suffix.contains(['/', '\\'])
                 && (codename != "raphael" || !(suffix.starts_with("dynamic-") || suffix.starts_with("dual-"))))
-    }) {
+    }).max_by_key(|a| codename == "raphael-dual" && a.name == dual) {
         None => None,
         Some(a) => {
             let sha256 = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).with_context(|| format!("GitHub gives no SHA-256 of {}", a.name))?;
@@ -200,7 +211,8 @@ pub fn newest(answer: &str, codename: &str, running: &str) -> Result<Newest> {
             Some(Build { sha256: sha256.to_lowercase(), name: a.name, url: a.url, link: a.browser_download_url, size: a.size })
         }
     };
-    Ok(Newest { version: version.to_string(), newer, build })
+    let display = if codename.starts_with("raphael-") && version == "0.5.2.raphael.r71" { "0.5.2.raphael.r7.1" } else { version };
+    Ok(Newest { version: display.to_string(), newer, build })
 }
 
 /// Ask GitHub for Skyward's newest release, and its zip for the phone
@@ -338,6 +350,30 @@ mod tests {
         let found = newest(&answer, "raphael-dual", "0.6.0.raphael.r1").unwrap();
         assert!(found.newer);
         assert_eq!(found.build.unwrap().name, dual["name"].as_str().unwrap());
+    }
+
+    #[test]
+    fn raphael_r71_is_r7_dot_1_and_dual_can_read_both_asset_names() {
+        let tag = "v0.5.2.raphael.r71";
+        let legacy = format!("skyward-{tag}-raphael-dual-ota.zip");
+        let canonical = format!("skyward-{tag}-raphael.zip");
+        let asset = |name: &str| serde_json::json!({"name": name, "size": 10,
+            "url": "https://api.github.com/asset", "browser_download_url": "https://github.com/asset",
+            "digest": format!("sha256:{}", "b".repeat(64))});
+        for (assets, expected) in [(vec![asset(&legacy)], &legacy), (vec![asset(&legacy), asset(&canonical)], &canonical)] {
+            let release = serde_json::json!({"tag_name": tag, "assets": assets}).to_string();
+            for (running, newer) in [("0.5.1.raphael.r6", true), ("0.5.2.raphael.r7", true),
+                ("0.5.2.raphael.r7.1", false), ("0.5.2.raphael.r8", false)] {
+                let found = newest(&release, "raphael-dual", running).unwrap();
+                assert_eq!(found.version, "0.5.2.raphael.r7.1");
+                assert_eq!(found.newer, newer);
+                assert_eq!(&found.build.unwrap().name, expected);
+            }
+            assert!(newest(&release, "raphael-dynamic", "0.5.1.raphael.r6").unwrap().build.is_none());
+        }
+        assert!(raphael_version("0.5.2.raphael.r8").unwrap() > raphael_version("0.5.2.raphael.r7.1").unwrap());
+        assert!(raphael_version("0.5.2.raphael.r7.0").is_err());
+        assert!(raphael_version("0.5.2.raphael.test7.1").is_err());
     }
 
     #[test]

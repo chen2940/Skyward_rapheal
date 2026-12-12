@@ -45,6 +45,9 @@ if $dynamic; then
     fi
     upstream=$(python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["workspace"]["package"]["version"])' "$root/Cargo.toml")
     export SKYWARD_BUILD_VERSION="${upstream}.raphael.$revision"
+    if [[ "$SKYWARD_BUILD_VERSION" == '0.5.2.raphael.r71' ]]; then
+        export SKYWARD_BUILD_VERSION=0.5.2.raphael.r7.1
+    fi
     default_out="raphael-dynamic-$revision"
     if [[ -n "$stock_reference" ]]; then
         default_out="raphael-dual-$revision"

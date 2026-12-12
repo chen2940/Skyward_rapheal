@@ -129,7 +129,7 @@ jobs:
         if: needs.base.result == 'success'
         with:
           name: raphael-recovery-assets
-          path: ${{ runner.temp }}/raphael-dual-out/skyward-${{ github.ref_name }}-raphael.zip
+          path: ${{ runner.temp }}/raphael-dual-out/skyward-${{ github.ref_name }}-raphael-dual-ota.zip
           if-no-files-found: error
 
   release:
@@ -151,7 +151,13 @@ jobs:
         working-directory: release
         shell: bash
         run: |
-          asset="skyward-$GITHUB_REF_NAME-raphael.zip"
+          if gh release view "$GITHUB_REF_NAME" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo 'Release already exists; leaving its assets unchanged.'
+            exit 0
+          fi
+          asset="skyward-$GITHUB_REF_NAME-raphael-dual-ota.zip"
+          title="$GITHUB_REF_NAME"
+          if [[ "$title" == 'v0.5.2.raphael.r71' ]]; then title='v0.5.2.raphael.r7.1'; fi
           sha256sum -- "$asset" > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --generate-notes \
-            "$asset#Redmi K20 Pro (raphael, standard and dynamic partitions)" SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$title" --generate-notes \
+            "$asset#Redmi K20 Pro (raphael, static and dynamic partitions)" SHA256SUMS
