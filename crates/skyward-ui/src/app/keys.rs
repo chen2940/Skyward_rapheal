@@ -516,7 +516,11 @@ mod tests {
         app.data_waiting(Some((0, Keys::Pattern)));
         app.frame(&f, &i);
         press(&mut app, Key::VolumeDown, 0);
-        assert_eq!(lit(&mut app, &f, &i), Some(Stop::Dot(0)), "the grid's first dot is lit first");
+        assert_eq!(lit(&mut app, &f, &i), Some(Stop::Hit(Action::ToggleDataMount)));
+        press(&mut app, Key::VolumeDown, 0);
+        assert_eq!(lit(&mut app, &f, &i), Some(Stop::Hit(Action::Toggle(Switch::RememberCredential))));
+        press(&mut app, Key::VolumeDown, 0);
+        assert_eq!(lit(&mut app, &f, &i), Some(Stop::Dot(0)), "the grid follows the Data options");
         assert!(press(&mut app, Key::Power, 0).is_empty());
         assert_eq!(app.state.pattern, [0]);
         assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("连接完成后，在最后一个点上再按一次电源键"));

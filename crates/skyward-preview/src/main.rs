@@ -355,7 +355,7 @@ fn main() -> Result<()> {
 
     // The pages the remaining features open, each with what it would show.
     let made = |place, made, size, parts, system: &str| {
-        let held = Held { made, size, parts, images: Vec::new(), device: cfg.device.codename.clone(), system: Some(system.into()), slot: Some(Slot::B), raphael_layout: None, encrypted: false };
+        let held = Held { made, size, parts, contents: Default::default(), images: Vec::new(), device: cfg.device.codename.clone(), system: Some(system.into()), slot: Some(Slot::B), raphael_layout: None, encrypted: false };
         BackupEntry { place, name: fmt::stamp(made, State::default().zone()), held: Ok(held) }
     };
     let backups = vec![
@@ -1600,6 +1600,7 @@ fn nezha(cfg: &DeviceConfig) -> DeviceInfo {
         panel: Some((cfg.display.width, cfg.display.height)),
         screen: cfg.display.diagonal,
         os_version: Some("OS4.0.4.0.XPACNXM".into()),
+        os_display_version: None,
         android: Some("17".into()),
         locale: Some("zh-CN".into()),
         time_zone: Some("Asia/Shanghai".into()),

@@ -1166,9 +1166,9 @@ fn glyph_at(c: &mut Canvas, t: &Theme, glyph: Glyph, dx: f32, dy: f32, color: Rg
             stroke(at(-2.5, 5.5), at(8.0, -5.5));
         }
         Glyph::Refresh => {
-            stroke(at(7.0, -8.0), at(7.0, -2.0));
-            stroke(at(7.0, -2.0), at(1.0, -2.0));
-            c.stroke_arc(cx, cy, m.dp(7.3), 0.40, 5.60, sw, color);
+            stroke(at(7.15, -7.6), at(7.15, -1.6));
+            stroke(at(7.15, -1.6), at(1.15, -1.6));
+            c.stroke_arc(cx + m.dp(0.15), cy + m.dp(0.4), m.dp(7.3), 0.40, 5.60, sw, color);
         }
     }
 }
