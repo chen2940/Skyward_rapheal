@@ -9,6 +9,7 @@ target/
 keystore.properties
 *.p12
 *.pem
+!/crates/skyward-install/src/raphael-releasekey.x509.pem
 *.cer
 BRIEF.md
 NOTES.md
