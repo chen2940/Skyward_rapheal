@@ -76,10 +76,12 @@ def check_ota_ramdisk(path, packer):
         mode, size = entries.get(name, (0, 0))
         if not size or mode & 0o170000 != 0o100000 or (name in executable and not mode & 0o111):
             raise ValueError(f"missing or invalid required ramdisk file: {name}")
-    for name, target in (("system/bin/twrp", b"recovery"), ("sbin/twrp", b"../system/bin/twrp")):
-        mode, _ = entries.get(name, (0, 0))
-        if mode & 0o170000 != 0o120000 or subprocess.check_output([packer, "cat", path, name]) != target:
-            raise ValueError(f"invalid TWRP CLI ramdisk link: {name}")
+    for cli in ("skyward", "twrp"):
+        system = f"system/bin/{cli}"
+        for name, target in ((system, b"recovery"), (f"sbin/{cli}", f"../{system}".encode())):
+            mode, _ = entries.get(name, (0, 0))
+            if mode & 0o170000 != 0o120000 or subprocess.check_output([packer, "cat", path, name]) != target:
+                raise ValueError(f"invalid recovery CLI ramdisk link: {name}")
     recovery = subprocess.check_output([packer, "cat", path, "system/bin/recovery"])
     certificates = re.findall(
         rb"-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----", recovery,

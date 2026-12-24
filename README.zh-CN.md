@@ -4,7 +4,7 @@
 
 这是 [Skyward Recovery](https://github.com/kirklin/skyward) 的 Redmi K20 Pro（`raphael`）适配版。Skyward 使用 Rust 编写。**同一个镜像**自动识别原厂静态分区和 retrofit 动态分区，安装或更新 Recovery 不需要转换分区布局。
 
-**[前往 GitHub Releases 下载](https://github.com/chen2940/Skyward_raphael/releases)** · [使用指南](docs/raphael.md) · [构建与发布](docs/build.md)
+**[前往 GitHub Releases 下载](https://github.com/chen2940/Skyward_raphael/releases)** · [使用指南](docs/raphael.md) · [CLI 手册](docs/cli.zh-CN.md) · [构建与发布](docs/build.md)
 
 ![Skyward Recovery](assets/hero.jpg)
 

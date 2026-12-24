@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 This port of [Skyward Recovery](https://github.com/kirklin/skyward) brings the Rust-based recovery to the **Redmi K20 Pro (`raphael`)**. One image detects both stock static and retrofit dynamic partition layouts. Installing or updating the recovery does not convert the layout.
 
-**[Download from GitHub Releases](https://github.com/chen2940/Skyward_raphael/releases)** · [User guide (中文)](docs/raphael.md) · [Build and release](docs/build.md)
+**[Download from GitHub Releases](https://github.com/chen2940/Skyward_raphael/releases)** · [User guide (中文)](docs/raphael.md) · [CLI reference (中文)](docs/cli.zh-CN.md) · [Build and release](docs/build.md)
 
 ![Skyward Recovery](assets/hero.jpg)
 

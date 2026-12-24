@@ -17,6 +17,10 @@
 - **备份与恢复**：恢复页面区分「备份集合」与「单分区镜像」。重要备份请额外拷贝到电脑或 U 盘保存。
 - **Data 解密失败**：确认当前 ROM 与锁屏凭据，先保留数据，不要把格式化 Data 当作排查的第一步。
 
+## Recovery 命令行
+
+在 Recovery 中运行 `adb shell skyward --help` 查看命令，或运行 `adb shell skyward about` 查看设备信息。安装、刷写、备份、还原、更新和设置用法，以及 `twrp` 兼容范围，见 [Skyward Recovery CLI 手册](cli.zh-CN.md)。
+
 ## 清除和文件系统
 
 - 「清除」首页提供格式化 Data、清除应用数据、Dalvik / ART，以及设备具有独立 Cache 分区时的 Cache 清除。「其他清除」收纳内部存储、应用缓存、系统缓存、日志和更新文件。

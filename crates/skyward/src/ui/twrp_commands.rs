@@ -1,7 +1,8 @@
 use super::*;
 use anyhow::bail;
-use crate::twrp::{self, Action, Reply};
+use crate::recovery_cli::{self, Action, BackupLocation, BackupSelection, Reply, UpdateCheck};
 use skyward_install::{Event as InstallEvent, Failure, Outcome};
+use skyward_net::github::{Newest, Unanswered};
 
 const USB_REPLY_DELAY_MS: u64 = 750;
 
@@ -12,7 +13,27 @@ pub(super) enum DataRequest {
 
 pub(super) struct Install {
     reply: Option<Reply>,
-    rejected_image: bool,
+    partition: Option<String>,
+    refusal: Option<String>,
+}
+
+impl From<BackupLocation> for Place {
+    fn from(location: BackupLocation) -> Self {
+        match location {
+            BackupLocation::Internal => Self::Storage,
+            BackupLocation::Usb => Self::UsbDrive,
+        }
+    }
+}
+
+fn backup_parts(selection: &BackupSelection) -> Result<[bool; 5]> {
+    let parts = selection.parts();
+    ensure!(parts.contains(&true) || !selection.images.is_empty(), "select a backup group or partition image");
+    for image in &selection.images {
+        ensure!(!skyward_backup::raphael_image_conflicts(image, parts[0], parts[1], parts[4]),
+            "image {image} overlaps a selected backup group");
+    }
+    Ok(parts)
 }
 
 impl Pages<'_> {
@@ -22,6 +43,8 @@ impl Pages<'_> {
 
     pub(super) fn twrp_holds_usb(&self) -> bool {
         self.twrp_usb_at.is_some() || self.twrp_data.is_some() || self.twrp_erase.is_some()
+            || self.cli_backup.is_some() || self.cli_about.is_some()
+            || self.cli_update_check.is_some() || self.cli_update.is_some()
             || self.twrp_install.as_ref().is_some_and(|install| install.reply.is_some())
     }
 
@@ -37,39 +60,101 @@ impl Pages<'_> {
                 }
             }
             Ok(None) => {}
-            Err(error) => eprintln!("could not receive a twrp command: {error:#}"),
+            Err(error) => eprintln!("could not receive a recovery command: {error:#}"),
         }
     }
 
     fn run_twrp(&mut self, action: Action, reply: &mut Option<Reply>, now: u64) -> Result<String> {
         if matches!(action, Action::ListMounts) {
-            return twrp::list_mounts();
+            return recovery_cli::list_mounts();
+        }
+        if let Action::Set { key, value } = action {
+            return self.cli_settings(key, value.as_deref(), now);
+        }
+        if matches!(action, Action::About) {
+            if self.layout_restart_required {
+                return Ok(self.cli_about_text());
+            }
+            ensure!(self.cli_about.is_none(), "device information is being read already");
+            self.cli_about = reply.take();
+            self.readings.ask_system_kernel();
+            return Ok(String::new());
         }
         ensure!(!self.layout_restart_required, "reboot after changing the partition layout");
         match action {
-            Action::ListMounts => unreachable!(),
+            Action::About | Action::ListMounts | Action::Set { .. } => unreachable!(),
+            Action::UpdateCheck => {
+                self.start_skyward_check()?;
+                self.cli_update_offer = None;
+                self.cli_update_check = reply.take();
+            }
+            Action::UpdateLocal { zip } => {
+                ensure!(zip.is_absolute(), "the update ZIP path must be absolute");
+                self.start_skyward_update(updates::Task::UpdateLocal {
+                    path: zip,
+                    codename: self.cfg.device.codename.clone(),
+                    profile: skyward_install::upgrade::Profile::for_device(self.cfg),
+                    installed_build: self.cfg.raphael_ota_build,
+                })?;
+                self.app.skyward_started();
+                self.cli_update = reply.take();
+            }
+            Action::UpdateOnline { name, sha256 } => {
+                let build = self.cli_update_offer.as_ref().filter(|build| build.name == name && build.sha256 == sha256)
+                    .context("the update offer has changed; run skyward update again")?.clone();
+                self.start_skyward_online(build)?;
+                self.cli_update_offer = None;
+                self.app.skyward_started();
+                self.cli_update = reply.take();
+            }
             Action::Install { zip } => {
-                ensure!(zip.is_absolute(), "the package path must be absolute");
-                self.start_twrp_install(Some(zip), reply, now)?;
+                self.start_twrp_install(Some(zip), None, reply, now)?;
+            }
+            Action::Flash { partition, image } => {
+                self.start_twrp_install(Some(image), Some(partition), reply, now)?;
+            }
+            Action::Backup { name, location, selection, compress, raw_images, password } => {
+                if let Some(name) = &name {
+                    recovery_cli::backup_name(name)?;
+                }
+                let parts = backup_parts(&selection)?;
+                if let Some(reason) = self.start_backup(
+                    parts, selection.images, location.into(), compress, raw_images, true,
+                    password.map(skyward_ui::app::BackupPassword::new), name, now,
+                )? {
+                    bail!("{reason}");
+                }
+                self.cli_backup = reply.take();
+            }
+            Action::Restore { name, location, selection, password } => {
+                recovery_cli::backup_name(&name)?;
+                let parts = backup_parts(&selection)?;
+                if let Some(reason) = self.start_restore(
+                    location.into(), &name, parts, selection.images,
+                    password.map(skyward_ui::app::BackupPassword::new), now,
+                )? {
+                    bail!("{reason}");
+                }
+                self.cli_backup = reply.take();
             }
             Action::Sideload => {
-                self.start_twrp_install(None, reply, now)?;
+                self.start_twrp_install(None, None, reply, now)?;
                 return Ok("Sideload requested. Send the package with adb sideload.".into());
             }
             Action::Mount { volume } => self.twrp_mount(&volume, true, reply, now)?,
             Action::Unmount { volume } => self.twrp_mount(&volume, false, reply, now)?,
             Action::Wipe { volume } => {
-                let steps = match twrp::volume_name(&volume)? {
+                let steps = match recovery_cli::wipe_volume(&volume)? {
                     "cache" => vec![Wipe::Cache],
-                    "dalvik" | "dalvik-cache" | "art" => vec![Wipe::Art],
+                    "dalvik" => vec![Wipe::Art],
                     "data" => vec![Wipe::AppData, Wipe::Art, Wipe::SystemCaches],
-                    "internal" | "sdcard" => vec![Wipe::Media],
+                    "internal" => vec![Wipe::Media],
                     _ => bail!("unsupported wipe volume {volume:?}"),
                 };
                 self.start_twrp_wipe(steps, reply, now)?;
             }
             Action::Format { volume } => {
-                ensure!(twrp::volume_name(&volume)? == "data", "only data can be formatted with twrp");
+                ensure!(recovery_cli::wipe_volume(&volume)? == "data", "only data can be formatted with the recovery CLI");
                 self.start_twrp_wipe(vec![Wipe::All], reply, now)?;
             }
             Action::Decrypt { password, user } => {
@@ -108,6 +193,34 @@ impl Pages<'_> {
         Ok(String::new())
     }
 
+    pub(super) fn cli_about_text(&self) -> String {
+        let mut text = skyward_ui::pages::about_text(&self.info, &self.app.state);
+        if let Some(build) = self.cfg.raphael_ota_build {
+            use std::fmt::Write;
+            let _ = writeln!(text, "OTA Build = {build}");
+        }
+        text.trim_end().to_owned()
+    }
+
+    pub(super) fn reply_to_cli_update_check(&mut self, answer: &Result<Newest, Unanswered>) {
+        let Some(reply) = self.cli_update_check.take() else { return };
+        let result = match answer {
+            Ok(Newest { version, build: Some(build), newer: true }) => {
+                self.cli_update_offer = Some(build.clone());
+                Ok(UpdateCheck::Available {
+                    version: version.clone(), name: build.name.clone(), size: build.size, sha256: build.sha256.clone(),
+                })
+            }
+            Ok(Newest { version, build: Some(_), newer: false }) => Ok(UpdateCheck::Current { version: version.clone() }),
+            Ok(Newest { version, build: None, .. }) => Ok(UpdateCheck::Unavailable { version: version.clone() }),
+            Err(Unanswered::Login) => Err(anyhow!("WLAN sign-in is required before checking for updates")),
+            Err(Unanswered::Offline(why)) => Err(anyhow!("no Internet connection: {why}")),
+            Err(Unanswered::Failed(why)) => Err(anyhow!("could not check for a Skyward update: {why}")),
+        };
+        self.defer_twrp_usb();
+        reply.send(result.and_then(|status| Ok(serde_json::to_string(&status)?)));
+    }
+
     fn check_twrp_busy(&self, storage: bool) -> Result<()> {
         if let Some(reason) = self.op_blocker(storage) {
             bail!("{reason}");
@@ -116,7 +229,7 @@ impl Pages<'_> {
     }
 
     fn twrp_mount(&mut self, volume: &str, mounting: bool, reply: &mut Option<Reply>, now: u64) -> Result<()> {
-        let name = twrp::volume_name(volume)?;
+        let name = recovery_cli::volume_name(volume)?;
         if matches!(name, "data" | "sdcard") {
             use skyward_crypto::data::{MOUNT, SDCARD};
             let point = if name == "data" { MOUNT } else { SDCARD };
@@ -221,14 +334,19 @@ impl Pages<'_> {
         Ok(())
     }
 
-    fn start_twrp_install(&mut self, zip: Option<PathBuf>, reply: &mut Option<Reply>, now: u64) -> Result<()> {
+    fn start_twrp_install(
+        &mut self, path: Option<PathBuf>, partition: Option<String>, reply: &mut Option<Reply>, now: u64,
+    ) -> Result<()> {
+        if let Some(path) = &path {
+            ensure!(path.is_absolute(), "the install source path must be absolute");
+        }
         if let Some(reason) = self.install_preflight(now)? {
             bail!("{reason}");
         }
         let (detach, options) = self.installer_options();
-        let (installer, pending_reply) = if let Some(zip) = zip {
-            let installer = Installer::open(zip.clone(), detach, options)?;
-            self.app.start_cli_install(&zip);
+        let (installer, pending_reply) = if let Some(path) = path {
+            let installer = Installer::open(path.clone(), detach, options)?;
+            self.app.start_cli_install(&path);
             (installer, reply.take())
         } else {
             let installer = Installer::start_after(detach, options, Duration::from_millis(USB_REPLY_DELAY_MS))?;
@@ -237,17 +355,30 @@ impl Pages<'_> {
             (installer, None)
         };
         self.installer = Some(installer);
-        self.twrp_install = Some(Install { reply: pending_reply, rejected_image: false });
+        self.twrp_install = Some(Install { reply: pending_reply, partition, refusal: None });
         Ok(())
     }
 
     pub(super) fn twrp_install_event(&mut self, event: &InstallEvent) -> Result<()> {
         if let Some(cli) = &mut self.twrp_install {
-            let installer = self.installer.as_ref().context("twrp install is no longer running")?;
-            match event {
-                InstallEvent::Script { .. } => installer.install(),
-                InstallEvent::Image { .. } => {
-                    cli.rejected_image = true;
+            let installer = self.installer.as_ref().context("CLI installer is no longer running")?;
+            match (event, &cli.partition) {
+                (InstallEvent::Script { .. }, None) => installer.install(),
+                (InstallEvent::Script { .. }, Some(_)) => {
+                    cli.refusal = Some("flash expects a partition image".into());
+                    installer.cancel()?;
+                }
+                (InstallEvent::Image { partitions, .. }, Some(partition)) => {
+                    if partitions.iter().any(|target| target.name == *partition) {
+                        installer.flash(partition.clone());
+                    } else {
+                        let available = partitions.iter().map(|target| target.name.as_str()).collect::<Vec<_>>();
+                        cli.refusal = Some(format!("image cannot be flashed to {partition}; supported targets: {}", available.join(", ")));
+                        installer.cancel()?;
+                    }
+                }
+                (InstallEvent::Image { .. }, None) => {
+                    cli.refusal = Some("install expects a ZIP package".into());
                     installer.cancel()?;
                 }
                 _ => {}
@@ -257,10 +388,11 @@ impl Pages<'_> {
     }
 
     pub(super) fn take_twrp_install_result(&mut self, outcome: &Outcome) -> Option<(Reply, Result<String>)> {
-        let Install { reply, rejected_image } = self.twrp_install.take()?;
+        let Install { reply, refusal, .. } = self.twrp_install.take()?;
         let result = match outcome {
+            _ if let Some(reason) = refusal => Err(anyhow!("{reason}")),
             Outcome::Ran { .. } => Ok(String::new()),
-            _ if rejected_image => Err(anyhow!("twrp install expects a ZIP package")),
+            Outcome::Flashed { partition } => Ok(format!("Flashed {partition}")),
             Outcome::Failed(Failure::Error(error) | Failure::Unreadable(error)) => Err(anyhow!("{error}")),
             outcome => Err(anyhow!("installation ended with {outcome:?}")),
         };

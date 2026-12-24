@@ -32,6 +32,7 @@ pub enum Task {
     CheckSkyward { probe: String, codename: String, profile: Profile, installed_build: Option<NonZeroU64> },
     /// Download and validate the Raphael release, then write its recovery image.
     UpdateSkyward { build: Build, codename: String, path: PathBuf, profile: Profile, installed_build: Option<NonZeroU64> },
+    UpdateLocal { path: PathBuf, codename: String, profile: Profile, installed_build: Option<NonZeroU64> },
 }
 
 pub enum Event {
@@ -127,7 +128,10 @@ impl Worker {
                         // Stopping asked for as the last of it came is
                         // stopping still: nothing is written.
                         End::Downloaded if stopping.load(Ordering::Relaxed) => End::Stopped,
-                        End::Downloaded => write(&path, &codename, profile, build.raphael_build(), installed_build, &tell),
+                        End::Downloaded => match build.raphael_build() {
+                            Some(advertised) => write(&path, &codename, profile, Some(advertised), installed_build, &stopping, &tell),
+                            None => End::NotWritten("invalid advertised Raphael build number".into()),
+                        },
                         other => other,
                     };
                     // The zip is held in memory, and is done with once
@@ -139,6 +143,9 @@ impl Worker {
                         _ => {}
                     }
                     tell(Event::Ended(end));
+                }
+                Task::UpdateLocal { path, codename, profile, installed_build } => {
+                    tell(Event::Ended(write(&path, &codename, profile, None, installed_build, &stopping, &tell)));
                 }
             }
         })?;
@@ -281,21 +288,27 @@ fn fetch(
 }
 
 /// Validate and write the image in the zip at `path` to Raphael's recovery partition.
-fn write(path: &Path, codename: &str, profile: Profile, advertised: Option<NonZeroU64>, installed: Option<NonZeroU64>, tell: &dyn Fn(Event)) -> End {
+fn write(path: &Path, codename: &str, profile: Profile, advertised: Option<NonZeroU64>, installed: Option<NonZeroU64>,
+    stop: &AtomicBool, tell: &dyn Fn(Event),
+) -> End {
     let dir = Path::new(skyward_block::BY_NAME);
     let ready = || -> Result<Vec<u8>> {
         anyhow::ensure!(codename == "raphael" && profile.is_raphael(), "updating requires the unified Raphael recovery profile");
         let installed = installed.ok_or_else(|| anyhow::anyhow!("install a numbered Raphael release manually first"))?;
+        anyhow::ensure!(std::fs::metadata(path)?.is_file(), "the update ZIP must be a regular file");
         let image = upgrade::unzip_raphael(path)?;
         let embedded = upgrade::check_raphael(&image)?;
-        anyhow::ensure!(Some(embedded) == advertised, "the Raphael OTA build number does not match the downloaded image");
-        anyhow::ensure!(embedded > installed, "the Raphael OTA build is not newer than this recovery");
+        anyhow::ensure!(advertised.is_none_or(|build| embedded == build), "the Raphael OTA build number does not match the downloaded image");
+        anyhow::ensure!(embedded > installed, "Raphael OTA build {embedded} is not newer than running build {installed}");
         Ok(image)
     };
     let image = match ready() {
         Ok(image) => image,
         Err(e) => return End::NotWritten(format!("{e:#}")),
     };
+    if stop.load(Ordering::Relaxed) {
+        return End::Stopped;
+    }
     let mut told: Option<Instant> = None;
     let mut progress = |done, total| {
         if done == total || told.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) {

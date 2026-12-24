@@ -107,6 +107,8 @@ pub struct Held {
 pub struct BackupPassword(zeroize::Zeroizing<String>);
 
 impl BackupPassword {
+    pub fn new(password: String) -> Self { Self(zeroize::Zeroizing::new(password)) }
+
     pub fn as_str(&self) -> &str { &self.0 }
 
     pub(super) fn input(&mut self) -> &mut String { &mut self.0 }

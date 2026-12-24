@@ -51,6 +51,11 @@ pub enum SkywardEnd {
 }
 
 impl App {
+    pub fn skyward_started(&mut self) {
+        self.state.skyward_job = Some(SkywardJob { stage: None, rate: 0, outcome: None, stopping: false });
+        self.refresh();
+    }
+
     /// What GitHub answered of Skyward's newest release.
     pub fn skyward_checked(&mut self, answer: Result<Newest, Unanswered>) {
         self.state.skyward_check = match answer {

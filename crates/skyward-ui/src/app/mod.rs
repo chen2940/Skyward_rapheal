@@ -827,7 +827,7 @@ const DIM_MS: u64 = 7000;
 const DIM_DROP: f32 = 0.04;
 const DIM_CEILING: f32 = 0.05;
 /// The lowest brightness the slider sets.
-const MIN_BRIGHTNESS: f32 = 0.02;
+pub const MIN_BRIGHTNESS: f32 = 0.02;
 /// How much of a slider's span a volume key moves it.
 const SLIDER_STEP: f32 = 0.1;
 /// The default display brightness, as a fraction of the slider's range.

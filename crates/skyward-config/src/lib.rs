@@ -58,6 +58,8 @@ pub mod ramdisk {
     pub const MONO_LICENSE: &str = "skyward/KirkMono-OFL.txt";
     /// The recovery service binary init starts.
     pub const RECOVERY: &str = "system/bin/recovery";
+    pub const CLI: &str = "system/bin/skyward";
+    pub const CLI_SBIN: &str = "sbin/skyward";
     pub const TWRP: &str = "system/bin/twrp";
     pub const TWRP_SBIN: &str = "sbin/twrp";
     pub const INSTALLER_MOUNT_NAMESPACE: &str = "SKYWARD_INSTALLER_MOUNT_NAMESPACE";

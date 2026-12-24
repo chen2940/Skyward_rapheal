@@ -1,4 +1,5 @@
 mod aera_media;
+mod cli_settings;
 mod hardware;
 mod ops;
 mod root_boot;
@@ -537,9 +538,15 @@ struct Pages<'a> {
     touch_known: bool,
     /// adbd and fastbootd ask over it to go over to fastboot and back.
     control: Option<Control>,
-    twrp: Option<crate::twrp::Server>,
+    twrp: Option<crate::recovery_cli::Server>,
     twrp_install: Option<twrp_commands::Install>,
-    twrp_erase: Option<crate::twrp::Reply>,
+    cli_backup: Option<crate::recovery_cli::Reply>,
+    cli_about: Option<crate::recovery_cli::Reply>,
+    cli_update_check: Option<crate::recovery_cli::Reply>,
+    cli_update: Option<crate::recovery_cli::Reply>,
+    cli_update_offer: Option<skyward_net::github::Build>,
+    skyward_update_written: bool,
+    twrp_erase: Option<crate::recovery_cli::Reply>,
     twrp_data: Option<twrp_commands::DataRequest>,
     twrp_usb_at: Option<u64>,
     haptics: Option<Haptics>,
@@ -727,10 +734,10 @@ impl<'a> Pages<'a> {
         let inputs = Inputs::open(w, h, cfg.touch.writes.clone())?;
         let started = Instant::now();
         let control = Control::open()?;
-        let twrp = control.as_ref().and_then(|_| match crate::twrp::Server::open() {
+        let twrp = control.as_ref().and_then(|_| match crate::recovery_cli::Server::open() {
             Ok(server) => Some(server),
             Err(error) => {
-                eprintln!("could not start the twrp command service: {error:#}");
+                eprintln!("could not start the recovery CLI service: {error:#}");
                 None
             }
         });
@@ -878,6 +885,12 @@ impl<'a> Pages<'a> {
             control,
             twrp,
             twrp_install: None,
+            cli_backup: None,
+            cli_about: None,
+            cli_update_check: None,
+            cli_update: None,
+            cli_update_offer: None,
+            skyward_update_written: false,
             twrp_erase: None,
             twrp_data: None,
             twrp_usb_at: None,
@@ -1250,6 +1263,10 @@ impl<'a> Pages<'a> {
                     };
                     if self.app.screen() == Screen::Specs {
                         self.app.refresh();
+                    }
+                    if let Some(reply) = self.cli_about.take() {
+                        self.defer_twrp_usb();
+                        reply.send(Ok(self.cli_about_text()));
                     }
                 }
             }
@@ -1910,12 +1927,23 @@ impl Pages<'_> {
     fn backup_told(&mut self, now: u64) {
         let told = self.backuper.as_ref().map(backup::Worker::events).unwrap_or_default();
         let mut backed = false;
+        let mut cli_result = None;
         for ev in told {
             match ev {
                 backup::Event::Plan(plan) => self.app.backup_plan(plan),
                 backup::Event::At { item, done, of, checking } => self.app.backup_at(BackupAt { item, done, of, checking }),
                 backup::Event::RemapSystem => self.restore_remaps_system = true,
                 backup::Event::Ended(end) => {
+                    if self.cli_backup.is_some() {
+                        cli_result = Some(match &end {
+                            backup::End::Saved(folder) => Ok(folder.display().to_string()),
+                            backup::End::Restored { unmade } if unmade.is_empty() => Ok("Restore completed".into()),
+                            backup::End::Restored { unmade } => Ok(format!("Restore completed with {} skipped paths", unmade.len())),
+                            backup::End::Stopped => Err(anyhow!("backup or restore cancelled")),
+                            backup::End::Refused(reason) => Err(anyhow!("{reason}")),
+                            backup::End::Failed(error) => Err(anyhow!("{error}")),
+                        });
+                    }
                     self.app.backup_ended(backup_end(end), now);
                     backed = true;
                 }
@@ -1926,12 +1954,21 @@ impl Pages<'_> {
             if std::mem::take(&mut self.restore_remaps_system) {
                 if let Err(error) = crate::prepare_unslotted(self.cfg, true) {
                     self.app.report(&format!("{error:#}"), now);
+                    if cli_result.as_ref().is_some_and(Result::is_ok) {
+                        cli_result = Some(Err(error.context("restore completed but ROM mounts could not be refreshed")));
+                    }
                 }
                 self.read_at = Instant::now();
                 if let Err(error) = read_details(self.cfg, &mut self.info, &mut self.unread.details) {
                     self.app.report(&format!("{error:#}"), now);
                 }
                 self.app.refresh();
+            }
+        }
+        if let Some(result) = cli_result {
+            self.defer_twrp_usb();
+            if let Some(reply) = self.cli_backup.take() {
+                reply.send(result);
             }
         }
     }
@@ -2127,6 +2164,7 @@ impl Pages<'_> {
         for ev in told {
             let updates::Event::SkywardChecked(answer) = ev else { unreachable!("asking GitHub downloads nothing") };
             skyward_sys::kmsg(&format!("GitHub told of Skyward's newest release: {answer:?}"))?;
+            self.reply_to_cli_update_check(&answer);
             self.app.skyward_checked(answer);
             asked = true;
         }
@@ -2148,6 +2186,18 @@ impl Pages<'_> {
                         updates::End::WriteFailed(why) => SkywardEnd::WriteFailed(why),
                         updates::End::Downloaded => unreachable!("Skyward's build is written once it is downloaded"),
                     };
+                    self.skyward_update_written |= end == SkywardEnd::Updated;
+                    if let Some(reply) = self.cli_update.take() {
+                        let result = match &end {
+                            SkywardEnd::Updated => Ok("Skyward updated. Reboot into recovery to start the new build.".into()),
+                            SkywardEnd::Stopped => Ok("Update cancelled".into()),
+                            SkywardEnd::Download(why) => Err(anyhow!("Skyward download failed: {why:?}")),
+                            SkywardEnd::NotWritten(why) => Err(anyhow!(why.clone())),
+                            SkywardEnd::WriteFailed(why) => Err(anyhow!("writing recovery failed: {why}")),
+                        };
+                        self.defer_twrp_usb();
+                        reply.send(result);
+                    }
                     skyward_sys::kmsg(&format!("updating Skyward ended: {end:?}"))?;
                     self.app.skyward_ended(end, now);
                     updated = true;
@@ -2158,6 +2208,40 @@ impl Pages<'_> {
         if updated {
             self.skyward_updater = None;
         }
+        Ok(())
+    }
+
+    fn start_skyward_check(&mut self) -> Result<()> {
+        ensure!(self.skyward_checker.is_none(), "an update check is already running");
+        ensure!(!self.skyward_update_written, "reboot into recovery to start the installed Skyward update");
+        let probe = self.cfg.wlan.as_ref().context("this recovery has no WLAN configuration")?.probe.clone();
+        let task = updates::Task::CheckSkyward {
+            probe,
+            codename: self.cfg.device.codename.clone(),
+            profile: skyward_install::upgrade::Profile::for_device(self.cfg),
+            installed_build: self.cfg.raphael_ota_build,
+        };
+        self.skyward_checker = Some(updates::Worker::start(task, self.servers.clone())?);
+        Ok(())
+    }
+
+    fn start_skyward_online(&mut self, build: skyward_net::github::Build) -> Result<()> {
+        skyward_sys::kmsg(&format!("updating Skyward to {}", build.name))?;
+        let path = Path::new(skyward_sys::RUN).join(&build.name);
+        self.start_skyward_update(updates::Task::UpdateSkyward {
+            path, build,
+            codename: self.cfg.device.codename.clone(),
+            profile: skyward_install::upgrade::Profile::for_device(self.cfg),
+            installed_build: self.cfg.raphael_ota_build,
+        })
+    }
+
+    fn start_skyward_update(&mut self, task: updates::Task) -> Result<()> {
+        ensure!(!self.skyward_update_written, "reboot into recovery to start the installed Skyward update");
+        ensure!(self.skyward_updater.is_none(), "Skyward is being updated already");
+        ensure!(!self.settings_busy() && self.leave_at.is_none() && !self.layout_restart_required,
+            "finish the active recovery operation before updating");
+        self.skyward_updater = Some(updates::Worker::start(task, self.servers.clone())?);
         Ok(())
     }
 
@@ -3083,26 +3167,17 @@ impl Pages<'_> {
                 wlan_worker(&self.wlan)?.send(wlan::Command::Leave);
             }
             Effect::CheckSkyward => {
-                ensure!(self.skyward_checker.is_none(), "GitHub is being asked already");
-                let probe = cfg.wlan.as_ref().context("the phone's WLAN is not brought up")?.probe.clone();
-                let task = updates::Task::CheckSkyward { probe, codename: cfg.device.codename.clone(),
-                    profile: skyward_install::upgrade::Profile::for_device(cfg), installed_build: cfg.raphael_ota_build };
-                self.skyward_checker = Some(updates::Worker::start(task, self.servers.clone())?);
+                if let Err(error) = self.start_skyward_check() {
+                    self.app.skyward_checked(Err(skyward_net::github::Unanswered::Failed(format!("{error:#}"))));
+                }
             }
             // The zip goes into the recovery's own folder, which is
             // in memory, before its image goes into the recovery
             // partitions.
             Effect::UpdateSkyward(build) => {
-                if self.wait_for_raphael_partition(now) {
-                    return Ok(Vec::new());
+                if let Err(error) = self.start_skyward_online(build) {
+                    self.app.skyward_ended(SkywardEnd::NotWritten(format!("{error:#}")), now);
                 }
-                ensure!(self.skyward_updater.is_none(), "Skyward is being updated already");
-                ensure!(self.installer.is_none(), "an installer is running already");
-                skyward_sys::kmsg(&format!("updating Skyward to {}", build.name))?;
-                let path = Path::new(skyward_sys::RUN).join(&build.name);
-                let task = updates::Task::UpdateSkyward { build, codename: cfg.device.codename.clone(), path,
-                    profile: skyward_install::upgrade::Profile::for_device(cfg), installed_build: cfg.raphael_ota_build };
-                self.skyward_updater = Some(updates::Worker::start(task, self.servers.clone())?);
             }
             Effect::StopSkywardUpdate => self.skyward_updater.as_ref().context("Skyward is not being updated")?.stop(),
             // Logs that cannot be saved are the page's to report;
@@ -3582,6 +3657,14 @@ impl Pages<'_> {
     /// yet write; a backup waits for it.
     fn back_up(&mut self, parts: [bool; 5], images: Vec<String>, place: Place, compress: bool, image_direct: bool, verify: bool,
         password: Option<skyward_ui::app::BackupPassword>, now: u64) -> Result<()> {
+        if let Some(reason) = self.start_backup(parts, images, place, compress, image_direct, verify, password, None, now)? {
+            self.app.report(&reason, now);
+        }
+        Ok(())
+    }
+
+    fn start_backup(&mut self, parts: [bool; 5], images: Vec<String>, place: Place, compress: bool, image_direct: bool, verify: bool,
+        password: Option<skyward_ui::app::BackupPassword>, name: Option<String>, now: u64) -> Result<Option<String>> {
         if let Some(reason) = self.preflight_op(OpSpec {
             name: "backup",
             release_storage: false,
@@ -3591,17 +3674,13 @@ impl Pages<'_> {
             min_battery_40: false,
             mtp: MtpRelease::Keep,
         }, now)? {
-            self.app.report(&reason, now);
-            return Ok(());
+            return Ok(Some(reason));
         }
         let into = backups_in(place);
         let there = into.ancestors().find(|p| p.exists()).context("the root is always there")?;
         let ownership = match ownership(there) {
             Ok(ownership) => ownership,
-            Err(e) => {
-                self.app.report(&format!("{e:#}"), now);
-                return Ok(());
-            }
+            Err(e) => return Ok(Some(format!("{e:#}"))),
         };
         let made = unix_now()?;
         let layout = backup::Layout::for_device(self.cfg);
@@ -3609,7 +3688,7 @@ impl Pages<'_> {
             parts,
             images,
             layout,
-            stamp: skyward_ui::fmt::stamp(made, self.app.state.zone()),
+            stamp: name.unwrap_or_else(|| skyward_ui::fmt::stamp(made, self.app.state.zone())),
             into,
             ownership,
             compress,
@@ -3625,23 +3704,30 @@ impl Pages<'_> {
         };
         self.backuper = Some(backup::Worker::start(backup::Task::Backup(task))?);
         self.app.backup_started(false, place, verify);
-        Ok(())
+        Ok(None)
     }
 
     /// Restore the parts chosen of the backup `name` in `place`. An install
     /// still stopping may yet write; a restore waits for it.
     fn restore(&mut self, place: Place, name: &str, parts: [bool; 5], images: Vec<String>,
         password: Option<skyward_ui::app::BackupPassword>, now: u64) -> Result<()> {
+        if let Some(reason) = self.start_restore(place, name, parts, images, password, now)? {
+            self.app.report(&reason, now);
+        }
+        Ok(())
+    }
+
+    fn start_restore(&mut self, place: Place, name: &str, parts: [bool; 5], images: Vec<String>,
+        password: Option<skyward_ui::app::BackupPassword>, now: u64) -> Result<Option<String>> {
         let layout = backup::Layout::for_device(self.cfg);
         let old_data_overlap = parts[1] || parts[2] || parts[3]
             || images.iter().any(|name| skyward_backup::raphael_image_needs_rom(name));
         if old_data_overlap && self.old_userdata_mapped()? {
-            self.app.report(self.app.state.lang.among(
+            return Ok(Some(self.app.state.lang.among(
                 "旧 data 与 system 共用空间。请先备份到 USB OTG，再初始化新 userdata 后恢复。",
                 "舊 data 與 system 共用空間。請先備份到 USB OTG，再初始化新 userdata 後還原。",
                 "Old userdata overlaps system. Back up to USB OTG and initialize the new userdata before restoring.",
-            ), now);
-            return Ok(());
+            ).into()));
         }
         if let Some(reason) = self.preflight_op(OpSpec {
             name: "restore",
@@ -3652,8 +3738,7 @@ impl Pages<'_> {
             min_battery_40: false,
             mtp: MtpRelease::Withhold,
         }, now)? {
-            self.app.report(&reason, now);
-            return Ok(());
+            return Ok(Some(reason));
         }
         // The restore worker pauses WLAN only when the selected targets need it.
         let detach = if layout == backup::Layout::RaphaelStandard {
@@ -3673,7 +3758,7 @@ impl Pages<'_> {
         };
         self.backuper = Some(backup::Worker::start(backup::Task::Restore(task))?);
         self.app.backup_started(true, place, true);
-        Ok(())
+        Ok(None)
     }
 
 

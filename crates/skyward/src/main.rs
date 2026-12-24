@@ -67,9 +67,8 @@ mod settings;
 mod standalone;
 #[cfg(any(target_os = "android", test))]
 mod retrofit;
-#[cfg(target_os = "android")]
 #[cfg(any(target_os = "android", all(target_os = "linux", test)))]
-mod twrp;
+mod recovery_cli;
 #[cfg(target_os = "android")]
 mod ui;
 #[cfg(any(target_os = "android", all(target_os = "linux", test)))]
@@ -263,12 +262,26 @@ fn main() -> Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(target_os = "android")]
     if name == "twrp" {
-        return twrp::run(args);
+        return recovery_cli::run("twrp", &args);
+    }
+    #[cfg(target_os = "android")]
+    if name == "skyward" && ramdisk::in_recovery() {
+        if let [command, dev_args @ ..] = args.as_slice() && command == "dev" {
+            return run_developer(Cli::parse_from(
+                std::iter::once(std::ffi::OsStr::new("skyward dev"))
+                    .chain(dev_args.iter().map(std::ffi::OsString::as_os_str)),
+            ));
+        }
+        return recovery_cli::run("skyward", &args);
     }
     if let Some(code) = skyward_install::commands::run(name, &args) {
         std::process::exit(code);
     }
-    match Cli::parse().cmd {
+    run_developer(Cli::parse())
+}
+
+fn run_developer(cli: Cli) -> Result<()> {
+    match cli.cmd {
         Cmd::Info { config } => info(&config),
         Cmd::Modules { source } => modules(&source),
         Cmd::Load { config, names } => {

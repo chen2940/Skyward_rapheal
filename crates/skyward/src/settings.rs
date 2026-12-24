@@ -187,6 +187,14 @@ fn limited_image(file: File) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+pub fn read_picture(path: &Path, screen: (u32, u32)) -> Result<SavedWallpaper> {
+    let name = path.file_name().and_then(|name| name.to_str()).context("missing image filename")?;
+    let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let wallpaper = Wallpaper::decode(&limited_image(file)?, screen)?;
+    Ok((name.into(), wallpaper))
+}
+
 pub fn read_wallpaper(screen: (u32, u32)) -> Result<Option<SavedWallpaper>> {
     with_metadata(|| {
         let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(WALLPAPER) {

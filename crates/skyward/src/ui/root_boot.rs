@@ -331,14 +331,6 @@ impl Pages<'_> {
             || self.relabeler.is_some() || self.skyward_updater.is_some())
     }
 
-    pub(super) fn wait_for_raphael_partition(&mut self, now: u64) -> bool {
-        if !self.raphael_partition_busy() {
-            return false;
-        }
-        self.app.report(self.raphael_partition_notice(), now);
-        true
-    }
-
     pub(super) fn raphael_partition_notice(&self) -> &'static str {
         self.app.state.lang.among(
             "请等待当前分区操作结束。",

@@ -89,7 +89,7 @@ pub(super) fn pack_release(reference: &Path, sepolicy: &Path, binary: &Path, jai
             "expected exactly one ramdisk entry for {path}");
     }
     set_release(&mut rd, RELEASE_BASE_DISPLAY, version, binary)?;
-    crate::link_twrp(&mut rd)?;
+    crate::link_recovery_cli(&mut rd)?;
     rd.replace("sepolicy", fs::read(sepolicy).context("read Raphael SELinux policy")?)?;
     let config = rd.find(skyward_config::ramdisk::CONFIG).context("missing Raphael device profile")?;
     let config = release_config(std::str::from_utf8(&config.data)?, build_number)?;

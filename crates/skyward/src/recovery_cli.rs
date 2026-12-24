@@ -1,19 +1,25 @@
 use anyhow::{bail, ensure, Result};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+mod native;
+mod settings;
+pub(crate) use native::{BackupLocation, BackupSelection};
+pub(crate) use settings::Setting;
+#[cfg(target_os = "android")]
+pub(crate) use settings::parse_switch;
+#[cfg(target_os = "android")]
+pub(crate) use native::backup_name;
 
 #[cfg(target_os = "android")]
-const HELP: &str = "\
-TWRP command-line compatibility for Skyward recovery
-Usage: twrp <command> [arguments]
-
+const COMMANDS: &str = "\
   mount <volume>
   unmount <volume> (alias: umount)
   listmounts
   install <path.zip>
   sideload
-  wipe <data|cache|dalvik|internal>
-  format data
+  wipe <data|factory|factoryreset|cache|dalvik|internal>
+  format <data|factory|factoryreset>
   decrypt <password> [user]
   reboot [system|recovery|bootloader|fastboot|edl|poweroff]
   mkdir <directory>
@@ -27,15 +33,43 @@ enum Command {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Action {
+    About,
+    Set { key: Option<Setting>, value: Option<String> },
+    UpdateCheck,
+    UpdateLocal { zip: PathBuf },
+    UpdateOnline { name: String, sha256: String },
     Mount { volume: String },
     Unmount { volume: String },
     ListMounts,
     Install { zip: PathBuf },
+    Flash { partition: String, image: PathBuf },
+    Backup {
+        name: Option<String>,
+        location: BackupLocation,
+        selection: BackupSelection,
+        compress: bool,
+        raw_images: bool,
+        password: Option<String>,
+    },
+    Restore {
+        name: String,
+        location: BackupLocation,
+        selection: BackupSelection,
+        password: Option<String>,
+    },
     Sideload,
     Wipe { volume: String },
     Format { volume: String },
     Decrypt { password: String, user: u32 },
     Reboot { target: String },
+}
+
+#[cfg(target_os = "android")]
+#[derive(Serialize, Deserialize)]
+pub(crate) enum UpdateCheck {
+    Available { version: String, name: String, size: u64, sha256: String },
+    Current { version: String },
+    Unavailable { version: String },
 }
 
 fn parse(args: &[&str]) -> Result<Command> {
@@ -53,7 +87,7 @@ fn parse(args: &[&str]) -> Result<Command> {
         ["reboot", target] => Action::Reboot { target: (*target).into() },
         ["mkdir", directory] => return Ok(Command::Mkdir { directory: (*directory).into() }),
         ["print", text @ ..] => return Ok(Command::Print(text.join(" "))),
-        _ => bail!("unsupported twrp command or arguments; see twrp --help"),
+        _ => bail!("unsupported command or arguments"),
     };
     Ok(Command::Recovery(action))
 }
@@ -68,6 +102,15 @@ pub(crate) fn volume_name(volume: &str) -> Result<&str> {
         "system_root" => "system",
         "userdata" => "data",
         _ => name,
+    })
+}
+
+pub(crate) fn wipe_volume(volume: &str) -> Result<&str> {
+    Ok(match volume_name(volume)? {
+        "factory" | "factoryreset" => "data",
+        "dalvick" | "dalvikcache" | "dalvickcache" | "dalvik-cache" | "art" => "dalvik",
+        "sdcard" => "internal",
+        name => name,
     })
 }
 
@@ -86,6 +129,7 @@ mod android {
     use std::os::fd::{AsRawFd, RawFd};
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::Path;
     use std::time::Duration;
 
     const SOCKET: &str = "/skyward/run/twrp.sock";
@@ -93,12 +137,16 @@ mod android {
     const IO_TIMEOUT: Duration = Duration::from_secs(1);
     type Response = Result<String, String>;
 
-    pub(crate) fn run(args: Vec<std::ffi::OsString>) -> Result<()> {
-        let args = args.iter().map(|arg| arg.to_str().context("twrp arguments must be UTF-8"))
+    pub(crate) fn run(name: &str, args: &[std::ffi::OsString]) -> Result<()> {
+        let args = args.iter().map(|arg| arg.to_str().context("CLI arguments must be UTF-8"))
             .collect::<Result<Vec<_>>>()?;
         match args.as_slice() {
             [] | ["-h" | "--help" | "help"] => {
-                println!("{HELP}");
+                println!("Skyward recovery CLI\nUsage: {name} <command> [arguments]\n\n{COMMANDS}");
+                if name == "skyward" {
+                    println!("\n  about\n  set [key [value]]\n  update [path.zip]\n  flash <partition> <image>\n  backup [options] [groups...]\n  restore <name> [options] [groups...]\n  dev <command> [arguments] (development tools)");
+                    println!("\nRun skyward <command> --help for more about the native commands.");
+                }
                 return Ok(());
             }
             ["-v" | "--version"] => {
@@ -107,7 +155,12 @@ mod android {
             }
             _ => {}
         }
-        match parse(&args)? {
+        let command = if name == "skyward" && native::matches(&args) {
+            Command::Recovery(native::parse(&args)?)
+        } else {
+            parse(&args).with_context(|| format!("see {name} --help"))?
+        };
+        match command {
             Command::Mkdir { directory } => {
                 fs::create_dir_all(&directory).with_context(|| format!("create {}", directory.display()))
             }
@@ -116,11 +169,19 @@ mod android {
                 Ok(())
             }
             Command::Recovery(mut action) => {
-                if let Action::Install { zip } = &mut action {
-                    *zip = std::path::absolute(&*zip)?;
+                match &mut action {
+                    Action::Install { zip } | Action::UpdateLocal { zip } | Action::Flash { image: zip, .. } => {
+                        *zip = std::path::absolute(&*zip)?;
+                    }
+                    Action::Set { key: Some(Setting::Wallpaper | Setting::Splash), value: Some(path) } if path != "default" => {
+                        *path = std::path::absolute(&*path)?.into_os_string().into_string()
+                            .map_err(|_| anyhow::anyhow!("picture paths must be UTF-8"))?;
+                    }
+                    _ => {}
                 }
                 let output = match std::env::var(INSTALLER_MOUNT_NAMESPACE).as_deref() {
                     Ok(namespace) => in_installer(action, namespace == "private")?,
+                    Err(_) if matches!(action, Action::UpdateCheck) => update_online()?,
                     Err(_) => request(action)?,
                 };
                 if !output.is_empty() {
@@ -131,11 +192,37 @@ mod android {
         }
     }
 
+    fn update_online() -> Result<String> {
+        let response = request(Action::UpdateCheck)?;
+        let (name, sha256) = match serde_json::from_str::<UpdateCheck>(&response)? {
+            UpdateCheck::Current { version } => return Ok(format!("Skyward is up to date. Latest release: {version}")),
+            UpdateCheck::Unavailable { version } => bail!("no compatible Skyward package in release {version}"),
+            UpdateCheck::Available { version, name, size, sha256 } => {
+                println!("Skyward {} → {version}\n{name} ({size} bytes)", skyward_info::VERSION);
+                (name, sha256)
+            }
+        };
+        let mut answer = String::new();
+        loop {
+            print!("Update Skyward? [y/n] ");
+            io::stdout().flush()?;
+            answer.clear();
+            if io::stdin().read_line(&mut answer)? == 0 {
+                return Ok("Update cancelled".into());
+            }
+            match native::update_answer(&answer) {
+                Some(true) => return request(Action::UpdateOnline { name, sha256 }),
+                Some(false) => return Ok("Update cancelled".into()),
+                None => {}
+            }
+        }
+    }
+
     fn request(action: Action) -> Result<String> {
         let mut stream = UnixStream::connect(SOCKET).context("connect to the Skyward recovery service")?;
         stream.set_write_timeout(Some(IO_TIMEOUT))?;
         let payload = serde_json::to_vec(&action)?;
-        ensure!(payload.len() as u64 <= MAX_REQUEST, "twrp command is too long");
+        ensure!(payload.len() as u64 <= MAX_REQUEST, "recovery command is too long");
         stream.write_all(&payload)?;
         stream.shutdown(Shutdown::Write)?;
         let result: Response = serde_json::from_reader(stream).context("Skyward did not return a command result")?;
@@ -154,7 +241,7 @@ mod android {
             Action::ListMounts => return list_mounts(),
             Action::Mount { volume } => (volume, true),
             Action::Unmount { volume } => (volume, false),
-            _ => bail!("this twrp command cannot run from an update script"),
+            _ => bail!("this recovery command cannot run from an update script"),
         };
         let name = volume_name(&volume)?;
         let target = match name {
@@ -231,20 +318,21 @@ mod android {
                 (&mut peer as *mut libc::ucred).cast(), &mut length)
         };
         if status < 0 {
-            return Err(io::Error::last_os_error()).context("identify the twrp client");
+            return Err(io::Error::last_os_error()).context("identify the recovery CLI client");
         }
-        ensure!(peer.uid == 0, "twrp commands require recovery root");
+        ensure!(peer.uid == 0, "recovery commands require recovery root");
         stream.set_read_timeout(Some(IO_TIMEOUT))?;
         let mut payload = Vec::new();
         stream.take(MAX_REQUEST + 1).read_to_end(&mut payload)?;
-        ensure!(payload.len() as u64 <= MAX_REQUEST, "twrp command is too long");
-        serde_json::from_slice(&payload).map_err(|_| anyhow::anyhow!("invalid twrp command"))
+        ensure!(payload.len() as u64 <= MAX_REQUEST, "recovery command is too long");
+        serde_json::from_slice(&payload).map_err(|_| anyhow::anyhow!("invalid recovery command"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn volume_aliases_are_normalized_without_accepting_arbitrary_paths() {
@@ -266,5 +354,14 @@ mod tests {
             if directory == Path::new("/tmp/a b")));
         assert!(matches!(parse(&["print", "two", "words"]).unwrap(), Command::Print(text) if text == "two words"));
         assert!(parse(&["format"]).is_err());
+    }
+
+    #[test]
+    fn factory_and_dalvik_aliases_keep_their_wipe_targets() {
+        assert_eq!(wipe_volume("factory").unwrap(), "data");
+        assert_eq!(wipe_volume("factoryreset").unwrap(), "data");
+        assert_eq!(wipe_volume("dalvikcache").unwrap(), "dalvik");
+        assert_eq!(wipe_volume("/sdcard").unwrap(), "internal");
+        assert!(wipe_volume("/data/media").is_err());
     }
 }

@@ -1521,6 +1521,85 @@ fn model_label(l: Lang, info: &DeviceInfo) -> &str {
     }
 }
 
+pub fn about_text(info: &DeviceInfo, state: &State) -> String {
+    use std::fmt::Write;
+    let lang = state.lang;
+    let unavailable = lang.pick(texts::ext::UNREADABLE);
+    let mut output = format!("Skyward {VERSION}\n{AUTHOR}\n");
+    if info.codename == "raphael" {
+        let _ = writeln!(output, "{RAPHAEL_CONTRIBUTOR}");
+    }
+    let processor = fmt::cpu(lang, &info.cpu);
+    let mut rows = vec![
+        (lang.pick(texts::specs::MODEL), model_label(lang, info).into()),
+        (lang.pick(texts::specs::CODENAME), info.codename.clone()),
+        (lang.pick(texts::specs::PROCESSOR), soc(lang, info).map_or_else(|| processor.clone(), |soc| format!("{soc}, {processor}"))),
+        (lang.pick(texts::specs::RAM), fmt::ram(info.ram_kib)),
+        (lang.pick(texts::specs::RESOLUTION), info.panel.map(fmt::panel).unwrap_or_else(|| unavailable.into())),
+        (lang.pick(texts::specs::SCREEN_SIZE), info.screen.map(fmt::inches).unwrap_or_else(|| unavailable.into())),
+        (lang.pick(texts::specs::OS_VERSION), info.os_display_version.as_deref().unwrap_or(unavailable).into()),
+        (lang.pick(texts::specs::SYSTEM_KERNEL_VERSION), system_kernel_label(lang, &state.system_kernel).into()),
+        (lang.pick(texts::specs::ANDROID_VERSION), info.android.as_ref()
+            .map_or_else(|| unavailable.into(), |release| fmt::android(lang, release, info.security_patch.as_ref()))),
+        (lang.pick(texts::specs::RECOVERY_KERNEL_VERSION), info.kernel.clone()),
+        ("Bootloader", info.boot.unlocked.map_or(unavailable, |unlocked|
+            lang.pick(if unlocked { texts::specs::UNLOCKED } else { texts::specs::LOCKED })).into()),
+        (lang.pick(texts::specs::VERIFIED_BOOT), info.boot.verified.as_deref()
+            .map_or_else(|| unavailable.into(), |verified| fmt::verified(lang, verified))),
+        (lang.pick(texts::specs::DATA_PARTITION), fmt::data(lang, &state.data).into()),
+        (lang.pick(texts::specs::INTERNAL_STORAGE), internal_storage(lang, info)),
+    ];
+    if let Some(retrofit) = state.raphael_layout {
+        let layout = if retrofit { texts::ext::DYNAMIC_LAYOUT } else { texts::ext::STATIC_LAYOUT };
+        rows.push((lang.pick(texts::ext::PARTITION_LAYOUT), lang.pick(layout).into()));
+    }
+    if let Some(capacity) = info.battery.as_ref().and_then(|battery| fmt::battery_capacity(lang, battery)) {
+        rows.push(capacity);
+    }
+    rows.extend(battery_readings(lang, info));
+    rows.extend([(lang.pick(texts::page::LICENSE), "AGPL-3.0".into()), (lang.pick(texts::page::FONTS), "MiSans".into())]);
+    for (label, value) in rows {
+        let _ = writeln!(output, "{label} = {value}");
+    }
+    output
+}
+
+fn system_kernel_label(lang: Lang, kernel: &SystemKernel) -> &str {
+    match kernel {
+        SystemKernel::Release(release) => release,
+        SystemKernel::Unavailable => lang.pick(texts::ext::UNREADABLE),
+        SystemKernel::Reading => lang.pick(texts::installing::GETTING_READY),
+    }
+}
+
+fn internal_storage(lang: Lang, info: &DeviceInfo) -> String {
+    let total = fmt::capacity(info.storage.total);
+    match info.storage.free.map(fmt::gb) {
+        Some(free) => texts::specs::free_of(lang, free, total),
+        None => texts::specs::total_unmounted(lang, total),
+    }
+}
+
+fn battery_readings(lang: Lang, info: &DeviceInfo) -> Vec<(&'static str, String)> {
+    let Some(battery) = &info.battery else {
+        return vec![(lang.pick(texts::specs::LEVEL), lang.pick(texts::ext::UNREADABLE).into())];
+    };
+    let mut rows = vec![(lang.pick(texts::specs::LEVEL), fmt::level(lang, battery))];
+    if let Some(value) = battery.temp {
+        rows.push((lang.pick(texts::specs::TEMPERATURE), fmt::celsius(value)));
+    }
+    if let Some(value) = fmt::wear(lang, battery) {
+        rows.push((lang.pick(texts::specs::HEALTH), value));
+    }
+    if let Some(value) = battery.cycles {
+        rows.push((lang.pick(texts::specs::CHARGE_CYCLES), texts::specs::cycles(lang, value)));
+    }
+    if let Some(value) = battery.voltage {
+        rows.push((lang.pick(texts::specs::VOLTAGE), fmt::volts(value)));
+    }
+    rows
+}
+
 /// The About page's cards on `c`: what touching them does, where the
 /// first starts, and where the last ends.
 fn about_cards(cx: &Ctx, c: &mut Canvas) -> (Vec<Hit>, f32, f32) {
@@ -1600,11 +1679,7 @@ pub fn specs(cx: &Ctx) -> Frame {
     let mut y = widgets::spec_grid(&mut c, t, f, top, &grid);
 
     let unavailable = l.pick(texts::ext::UNREADABLE);
-    let system_kernel = match &cx.state.system_kernel {
-        SystemKernel::Release(release) => release.as_str(),
-        SystemKernel::Unavailable => unavailable,
-        SystemKernel::Reading => l.pick(texts::installing::GETTING_READY),
-    };
+    let system_kernel = system_kernel_label(l, &cx.state.system_kernel);
     y = widgets::info_card(&mut c, t, f, y + gap, &[
         (l.pick(texts::specs::OS_VERSION), i.os_display_version.clone().unwrap_or_else(|| unavailable.into())),
         (l.pick(texts::specs::SYSTEM_KERNEL_VERSION), system_kernel.into()),
@@ -1628,32 +1703,8 @@ pub fn specs(cx: &Ctx) -> Frame {
     boot.push((l.pick(texts::specs::DATA_PARTITION), fmt::data(l, &cx.state.data).to_string()));
     y = widgets::info_card(&mut c, t, f, y + gap, &boot);
 
-    if let Some(b) = &i.battery {
-        let mut rows = vec![(l.pick(texts::specs::LEVEL), fmt::level(l, b))];
-        if let Some(v) = b.temp {
-            rows.push((l.pick(texts::specs::TEMPERATURE), fmt::celsius(v)));
-        }
-        if let Some(v) = fmt::wear(l, b) {
-            rows.push((l.pick(texts::specs::HEALTH), v));
-        }
-        if let Some(v) = b.cycles {
-            rows.push((l.pick(texts::specs::CHARGE_CYCLES), texts::specs::cycles(l, v)));
-        }
-        if let Some(v) = b.voltage {
-            rows.push((l.pick(texts::specs::VOLTAGE), fmt::volts(v)));
-        }
-        y = widgets::info_card(&mut c, t, f, y + gap, &rows);
-    } else {
-        let unavailable = l.pick(crate::texts::ext::UNREADABLE);
-        y = widgets::info_card(&mut c, t, f, y + gap, &[(l.pick(texts::specs::LEVEL), unavailable.to_string())]);
-    }
-
-    let total = fmt::capacity(i.storage.total);
-    let storage = match i.storage.free.map(fmt::gb) {
-        Some(free) => texts::specs::free_of(l, free, total),
-        None => texts::specs::total_unmounted(l, total),
-    };
-    y = widgets::info_card(&mut c, t, f, y + gap, &[(l.pick(texts::specs::INTERNAL_STORAGE), storage)]);
+    y = widgets::info_card(&mut c, t, f, y + gap, &battery_readings(l, i));
+    y = widgets::info_card(&mut c, t, f, y + gap, &[(l.pick(texts::specs::INTERNAL_STORAGE), internal_storage(l, i))]);
     let links = widgets::list(&mut c, t, f, y + gap, &[
         Row::new(l.pick(texts::page::LICENSE)).trail(Trail::Value("AGPL-3.0")),
         Row::new(l.pick(texts::page::FONTS)).trail(Trail::Value("MiSans")),
