@@ -375,6 +375,11 @@ impl App {
                 }
             }
             Screen::Avb => vec![Effect::ReadAvb],
+            Screen::RecoveryProtect => {
+                self.state.recovery_protect = None;
+                self.state.confirm = 0.0;
+                vec![Effect::ReadRecoveryProtect]
+            }
             Screen::Specs => {
                 self.state.system_kernel = SystemKernel::Reading;
                 vec![Effect::ReadSystemKernel]

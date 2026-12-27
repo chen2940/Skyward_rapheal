@@ -190,6 +190,61 @@ pub fn disable_vbmeta_checks(path: &Path, unlocked: bool) -> io::Result<()> {
     change_flags(path, 0, |flags| flags | Check::Verity.off() | Check::Verification.off())
 }
 
+/// Read the checks configured at `at` bytes into `path` (0 for a dedicated
+/// vbmeta partition, or the AVB footer offset in `boot`).
+pub fn vbmeta_checks_at(path: &Path, at: u64) -> io::Result<VbmetaChecks> {
+    let mut file = File::open(path).map_err(|e| about(path, e))?;
+    Ok(VbmetaChecks::from_flags(flags(&header(&mut file, path, at)?)))
+}
+
+/// Disable both verity and verification at `at` bytes into `path`. Returns
+/// `Ok(true)` if the flags were modified, or `Ok(false)` if both checks were
+/// already disabled.
+pub fn disable_vbmeta_checks_at(path: &Path, at: u64, unlocked: bool) -> io::Result<bool> {
+    if !unlocked {
+        return Err(io::Error::new(ErrorKind::PermissionDenied, "the bootloader must be unlocked"));
+    }
+    let before = vbmeta_checks_at(path, at)?;
+    if !before.verity && !before.verification {
+        return Ok(false);
+    }
+    change_flags(path, at, |flags| flags | Check::Verity.off() | Check::Verification.off())?;
+    Ok(true)
+}
+
+/// Locate all AVB2.0 vbmeta headers for the active slot (or unslotted device)
+/// under `by_name`: dedicated `vbmeta` (plus `vbmeta_system` / `vbmeta_vendor`
+/// when present), or the `boot` partition's AVB footer when no dedicated
+/// `vbmeta` partition exists.
+pub fn discover_vbmeta_targets(by_name: &Path, slot_suffix: Option<&str>) -> io::Result<Vec<(String, PathBuf, u64)>> {
+    let suffix = slot_suffix.unwrap_or("");
+    let mut targets = Vec::new();
+    for base in ["vbmeta", "vbmeta_system", "vbmeta_vendor"] {
+        let name = if suffix.is_empty() { base.to_string() } else { format!("{base}{suffix}") };
+        let path = by_name.join(&name);
+        if path.exists() {
+            targets.push((name, path, 0));
+        }
+    }
+    if !targets.is_empty() {
+        return Ok(targets);
+    }
+    let boot_name = if suffix.is_empty() { "boot".to_string() } else { format!("boot{suffix}") };
+    let boot = by_name.join(&boot_name);
+    if !boot.exists() {
+        return Ok(Vec::new());
+    }
+    let mut file = File::open(&boot).map_err(|e| about(&boot, e))?;
+    let mut footer = [0; FOOTER_LEN];
+    if file.seek(SeekFrom::End(-(FOOTER_LEN as i64))).and_then(|_| file.read_exact(&mut footer)).is_ok()
+        && footer.starts_with(FOOTER_MAGIC)
+    {
+        let at = u64::from_be_bytes(footer[VBMETA_AT..VBMETA_AT + 8].try_into().expect("eight bytes"));
+        targets.push((boot_name, boot, at));
+    }
+    Ok(targets)
+}
+
 /// Turn `check` on or off in the slot's top-level vbmeta image, leaving the
 /// rest of it as it was.
 fn set(phone: &Phone, check: Check, on: bool) -> io::Result<()> {

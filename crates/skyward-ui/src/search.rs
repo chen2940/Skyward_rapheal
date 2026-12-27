@@ -66,6 +66,12 @@ pub const ENTRIES: &[Entry] = &[
     entry(page::FILES, TOOLS, Screen::FilePlaces, keys::FILES),
     entry(page::TERMINAL, ADVANCED, Screen::Terminal, keys::TERMINAL),
     entry(same("AVB"), ADVANCED, Screen::Avb, same("verified boot vbmeta verity")),
+    entry(
+        ["原厂防覆盖", "原廠防覆蓋", "Stock recovery protection", "Stock recovery koruması", "Защита от перезаписи recovery", "Захист від перезапису recovery", "Protección contra sobrescritura", "Proteção contra sobrescrita", "Proteksi recovery bawaan", "Chống ghi đè recovery gốc", "Recovery-Überschreibschutz", "Protection recovery d'origine", "Protezione recovery stock", "Ochrona przed nadpisaniem recovery", "純正リカバリ上書き防止"],
+        ADVANCED,
+        Screen::RecoveryProtect,
+        same("orangefox ota avb vbmeta boot install recovery fangfugai ffg"),
+    ),
     entry(same("SELinux"), ADVANCED, Screen::Selinux, same("enforcing permissive")),
     entry(page::RELABEL, ADVANCED, Screen::Relabel, keys::RELABEL),
     entry(page::FILESYSTEMS, ADVANCED, Screen::Filesystems, keys::FILESYSTEMS),

@@ -104,6 +104,13 @@ pub struct State {
     pub check_signature: bool,
     pub verify_install: bool,
     pub allow_low_battery: bool,
+    /// Prevent stock ROMs from overwriting custom recovery (`install-recovery.sh`,
+    /// `recovery-from-boot.p`, etc.) after installs and before rebooting to system.
+    pub prevent_stock_recovery: bool,
+    /// Automatically disable AVB 2.0 verity and verification in `vbmeta` after
+    /// installs and before rebooting to system when the bootloader is unlocked.
+    pub auto_disable_avb: bool,
+    pub recovery_protect: Option<Result<ProtectionStatus, String>>,
     /// The mount page's partitions, as the runtime last read them, or why
     /// it could not.
     pub mounts: Result<Vec<MountRow>, String>,
@@ -290,6 +297,9 @@ impl Default for State {
             check_signature: false,
             verify_install: false,
             allow_low_battery: false,
+            prevent_stock_recovery: true,
+            auto_disable_avb: false,
+            recovery_protect: None,
             mounts: Ok(Vec::new()),
             mount_failure: None,
             backup: [true, true, false, false, true],

@@ -32,6 +32,10 @@ pub enum Switch {
     VerifyInstall,
     /// Skip minimum battery level checks when installing packages or images.
     AllowLowBattery,
+    /// Prevent stock ROMs from overwriting custom recovery.
+    PreventStockRecovery,
+    /// Automatically disable AVB 2.0 (vbmeta) after flashing or before boot.
+    AutoDisableAvb,
     Wlan,
     /// Show the password typed rather than a dot for each character.
     ShowPassword,

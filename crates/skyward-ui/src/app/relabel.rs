@@ -14,6 +14,22 @@ impl AvbStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProtectionStatus {
+    pub unlocked: Option<bool>,
+    pub recovery_files_found: usize,
+    pub recovery_files_neutralized: usize,
+    pub rom_mounted: bool,
+    pub avb_targets: usize,
+    pub avb_enabled: bool,
+}
+
+impl ProtectionStatus {
+    pub fn can_run(self, prevent_stock_recovery: bool, auto_disable_avb: bool) -> bool {
+        prevent_stock_recovery || auto_disable_avb
+    }
+}
+
 /// Giving the data partition's files their SELinux labels, as its page
 /// shows it: how far it has come and how it ended.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -90,4 +106,46 @@ mod tests {
         assert_eq!(swipe(&mut app, &fonts, &info, Confirm::Relabel), vec![Effect::Relabel]);
     }
 
+    #[test]
+    fn recovery_protect_page_toggles_switches_and_runs_manually() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = App::new(Screen::Advanced, W, H, PPD);
+        assert_eq!(tap(&mut app, &fonts, &info, Action::Open(Screen::RecoveryProtect)), vec![Effect::ReadRecoveryProtect]);
+        assert!(app.state.prevent_stock_recovery);
+        assert!(!app.state.auto_disable_avb);
+
+        app.state.recovery_protect = Some(Ok(ProtectionStatus {
+            unlocked: Some(true),
+            recovery_files_found: 2,
+            recovery_files_neutralized: 0,
+            rom_mounted: true,
+            avb_targets: 1,
+            avb_enabled: true,
+        }));
+        app.refresh();
+        assert_eq!(swipe(&mut app, &fonts, &info, Confirm::RunRecoveryProtect), vec![Effect::RunRecoveryProtect]);
+
+        // Toggle auto-disable AVB on and prevent stock recovery off.
+        tap_at(&mut app, &fonts, &info, Action::Toggle(Switch::AutoDisableAvb), 2000);
+        assert!(app.state.auto_disable_avb);
+        tap_at(&mut app, &fonts, &info, Action::Toggle(Switch::PreventStockRecovery), 3000);
+        assert!(!app.state.prevent_stock_recovery);
+        // Still runnable because auto_disable_avb is enabled.
+        assert_eq!(swipe(&mut app, &fonts, &info, Confirm::RunRecoveryProtect), vec![Effect::RunRecoveryProtect]);
+
+        // Turning both off hides the manual swipe control.
+        tap_at(&mut app, &fonts, &info, Action::Toggle(Switch::AutoDisableAvb), 5000);
+        assert!(!app.state.prevent_stock_recovery && !app.state.auto_disable_avb);
+        assert!(!app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::Confirm(Confirm::RunRecoveryProtect)));
+
+        // Settings round-trip preserves both switches.
+        app.state.prevent_stock_recovery = false;
+        app.state.auto_disable_avb = true;
+        let saved = crate::settings::Settings::of(&app.state);
+        let decoded = crate::settings::Settings::read(&saved.text()).unwrap();
+        let mut restored = State::default();
+        decoded.apply(&mut restored);
+        assert!(!restored.prevent_stock_recovery);
+        assert!(restored.auto_disable_avb);
+    }
 }

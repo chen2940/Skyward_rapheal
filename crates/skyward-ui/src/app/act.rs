@@ -260,6 +260,8 @@ impl App {
                     Switch::Signature => &mut self.state.check_signature,
                     Switch::VerifyInstall => &mut self.state.verify_install,
                     Switch::AllowLowBattery => &mut self.state.allow_low_battery,
+                    Switch::PreventStockRecovery => &mut self.state.prevent_stock_recovery,
+                    Switch::AutoDisableAvb => &mut self.state.auto_disable_avb,
                     Switch::ShowPassword => &mut self.state.show_password,
                     Switch::Wlan | Switch::SystemTimeZone | Switch::RememberCredential
                     | Switch::AeraPlugins | Switch::UnofficialAeraPlugins => unreachable!("the switch is turned above"),
@@ -1266,6 +1268,13 @@ impl App {
             Confirm::DisableAvb => {
                 if self.screen() == Screen::Avb && matches!(&self.state.avb, Some(Ok(status)) if status.can_disable()) {
                     fx.push(Effect::DisableAvb);
+                }
+            }
+            Confirm::RunRecoveryProtect => {
+                if self.screen() == Screen::RecoveryProtect
+                    && (self.state.prevent_stock_recovery || self.state.auto_disable_avb)
+                {
+                    fx.push(Effect::RunRecoveryProtect);
                 }
             }
             Confirm::SetSelinux(enforcing) => {

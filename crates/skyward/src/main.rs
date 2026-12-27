@@ -69,6 +69,8 @@ mod standalone;
 mod retrofit;
 #[cfg(any(target_os = "android", all(target_os = "linux", test)))]
 mod recovery_cli;
+#[cfg(any(target_os = "android", all(target_os = "linux", test)))]
+mod recovery_protect;
 #[cfg(target_os = "android")]
 mod ui;
 #[cfg(any(target_os = "android", all(target_os = "linux", test)))]

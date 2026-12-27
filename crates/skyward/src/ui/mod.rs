@@ -1148,6 +1148,9 @@ impl<'a> Pages<'a> {
         if self.leave_at.is_some_and(|at| now >= at) {
             self.leave_at = None;
             if self.can_leave_for(self.leave, now)? {
+                if self.leave == Target::System {
+                    self.auto_recovery_protect();
+                }
                 self.stop_wifi_transfer(true);
                 skyward_sys::power(power_target(self.leave))?;
             }
@@ -1703,6 +1706,9 @@ impl Pages<'_> {
                 if cache_after && !self.app.state.cache_partition {
                     skyward_sys::kmsg("the install asked for the cache partition to be erased, and the phone has none")?;
                 }
+                if installed {
+                    self.auto_recovery_protect();
+                }
                 if let Some((baseline, outcome)) = patch_outcome {
                     // A script that needs a subsequent wipe must finish that work normally.
                     // Do not store a Boot rollback on a volume about to be erased.
@@ -1739,6 +1745,9 @@ impl Pages<'_> {
                 if let Some((target, again)) = self.rescue_leaves.take()
                     && self.can_leave_for(target, now)?
                 {
+                    if target == Target::System {
+                        self.auto_recovery_protect();
+                    }
                     if again {
                         bcb::write(&self.misc, &bcb::Bcb { command: "boot-rescue".into(), args: Vec::new() })?;
                     }
@@ -2914,6 +2923,9 @@ impl Pages<'_> {
                     return Ok(Vec::new());
                 }
                 if self.can_leave_for(target, now)? {
+                    if target == Target::System {
+                        self.auto_recovery_protect();
+                    }
                     self.done_with_request()?;
                     skyward_sys::power(power_target(target))?;
                 }
@@ -3243,6 +3255,8 @@ impl Pages<'_> {
             Effect::ReadSystemKernel => self.readings.ask_system_kernel(),
             Effect::ReadAvb if self.app.state.raphael_security => self.read_avb(),
             Effect::DisableAvb if self.app.state.raphael_security => self.disable_avb(now),
+            Effect::ReadRecoveryProtect => self.read_recovery_protect(),
+            Effect::RunRecoveryProtect => self.run_recovery_protect(now),
             Effect::ReadSelinux if self.app.state.raphael_security => self.read_selinux(),
             Effect::SetSelinux(enforcing) if self.app.state.raphael_security => self.set_selinux(enforcing, now),
             Effect::ReadAvb | Effect::DisableAvb | Effect::ReadSelinux | Effect::SetSelinux(_) => {}

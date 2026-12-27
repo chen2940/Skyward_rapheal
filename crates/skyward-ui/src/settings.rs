@@ -79,6 +79,8 @@ pub struct Install {
     pub check_signature: bool,
     pub verify_install: bool,
     pub allow_low_battery: bool,
+    pub prevent_stock_recovery: bool,
+    pub auto_disable_avb: bool,
 }
 
 /// What a backup takes and where it goes.
@@ -152,6 +154,8 @@ impl Settings {
                 check_signature: state.check_signature,
                 verify_install: state.verify_install,
                 allow_low_battery: state.allow_low_battery,
+                prevent_stock_recovery: state.prevent_stock_recovery,
+                auto_disable_avb: state.auto_disable_avb,
             },
             backup: Backup {
                 parts: names(&state.backup, &PARTS),
@@ -224,6 +228,8 @@ impl Settings {
         state.check_signature = self.install.check_signature;
         state.verify_install = self.install.verify_install;
         state.allow_low_battery = self.install.allow_low_battery;
+        state.prevent_stock_recovery = self.install.prevent_stock_recovery;
+        state.auto_disable_avb = self.install.auto_disable_avb;
         state.backup = picked(&self.backup.parts, &PARTS);
         match self.backup.to.as_str() {
             STORAGE => state.backup_to = Place::Storage,

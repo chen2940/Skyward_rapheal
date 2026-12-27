@@ -106,6 +106,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::Editor => editor(cx),
         Screen::Terminal => terminal(cx),
         Screen::Avb if cx.state.raphael_security => avb(cx),
+        Screen::RecoveryProtect => recovery_protect(cx),
         Screen::Selinux if cx.state.raphael_security => selinux(cx),
         Screen::Relabel if cx.state.offers(Screen::Relabel) => relabel(cx),
         Screen::Filesystems => filesystems(cx),
@@ -164,6 +165,7 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
         Confirm::SwitchLayout => unreachable!(),
         Confirm::RestoreGpt => return (s.lang.among("滑动还原分区表", "滑動還原分割區表", "Swipe to restore partition table"), true),
         Confirm::DisableAvb => return (s.lang.among("滑动关闭 AVB", "滑動關閉 AVB", "Swipe to disable AVB"), true),
+        Confirm::RunRecoveryProtect => return (s.lang.among("滑动立即执行保护", "滑動立即執行保護", "Swipe to apply protection now"), true),
         Confirm::SetSelinux(true) => return (s.lang.among("滑动切换为强制", "滑動切換為強制", "Swipe to set Enforcing"), false),
         Confirm::SetSelinux(false) => return (s.lang.among("滑动切换为宽容", "滑動切換為寬容", "Swipe to set Permissive"), true),
         Confirm::Wipe | Confirm::PostInstallWipe => (confirm::WIPE, true),
@@ -3765,8 +3767,11 @@ pub fn advanced(cx: &Ctx) -> Frame {
     let (t, f, l) = (cx.t, cx.f, cx.state.lang);
     let mut c = long_page(cx);
     let top = t.m.content_top;
-    let mut rows = vec![Row::new(l.pick(texts::page::TERMINAL)).icon(SLATE, Icon::Terminal)];
-    let mut actions = vec![Action::Open(Screen::Terminal)];
+    let mut rows = vec![
+        Row::new(l.pick(texts::page::TERMINAL)).icon(SLATE, Icon::Terminal),
+        Row::new(recovery_protect_title(l)).icon(BLUE, Icon::Shield),
+    ];
+    let mut actions = vec![Action::Open(Screen::Terminal), Action::Open(Screen::RecoveryProtect)];
     if cx.state.raphael_security {
         rows.push(Row::new("AVB").icon(PURPLE, Icon::Shield));
         rows.push(Row::new("SELinux").icon(GREEN, Icon::Shield));
@@ -3834,6 +3839,96 @@ fn avb(cx: &Ctx) -> Frame {
         None => widgets::footnote(&mut canvas, t, f, top, lang.pick(texts::installing::GETTING_READY)),
     };
     Frame::new(t, fit(canvas, t, bottom), actions, "AVB", top)
+}
+
+fn recovery_protect_title(lang: Lang) -> &'static str {
+    lang.among("原厂防覆盖", "原廠防覆蓋", "Stock recovery protection")
+}
+
+fn recovery_protect(cx: &Ctx) -> Frame {
+    let (t, f, s, lang) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut canvas = long_page(cx);
+    let top = t.m.content_top;
+    let mut actions = Vec::new();
+
+    let switches = widgets::list(&mut canvas, t, f, top, &[
+        Row::new(lang.among("防原厂 Recovery 覆盖", "防原廠 Recovery 覆蓋", "Prevent stock recovery overwrite"))
+            .subtitle(lang.among(
+                "刷机后和重启系统前自动屏蔽 install-recovery / recovery-from-boot",
+                "刷機後與重新啟動系統前自動停用 install-recovery / recovery-from-boot",
+                "Neutralize install-recovery / recovery-from-boot after flashing and before boot",
+            ))
+            .trail(Trail::Switch(s.prevent_stock_recovery)),
+        Row::new(lang.among("刷机后自动关闭 AVB 2.0", "刷機後自動關閉 AVB 2.0", "Auto-disable AVB 2.0 (vbmeta)"))
+            .subtitle(lang.among(
+                "刷机后和重启系统前自动关闭 vbmeta 的验证与 dm-verity",
+                "刷機後與重新啟動系統前自動關閉 vbmeta 的驗證與 dm-verity",
+                "Disable vbmeta verification and dm-verity after flashing and before boot",
+            ))
+            .trail(Trail::Switch(s.auto_disable_avb)),
+    ]);
+    actions.extend(hits(&switches.rows, &[
+        Action::Toggle(Switch::PreventStockRecovery),
+        Action::Toggle(Switch::AutoDisableAvb),
+    ]));
+
+    let mut y = switches.bottom + t.m.card_gap;
+    y = match &s.recovery_protect {
+        Some(Ok(status)) => {
+            let lock = match status.unlocked {
+                Some(true) => lang.among("已解锁", "已解鎖", "Unlocked"),
+                Some(false) => lang.among("已锁定", "已鎖定", "Locked"),
+                None => lang.among("未知", "未知", "Unknown"),
+            };
+            let rec_state = if !status.rom_mounted {
+                lang.among("未挂载系统分区", "未掛載系統分割區", "ROM not mounted").to_string()
+            } else if status.recovery_files_found > 0 {
+                match lang {
+                    Lang::Hans => format!("发现 {} 个待屏蔽文件", status.recovery_files_found),
+                    Lang::Hant => format!("發現 {} 個待停用檔案", status.recovery_files_found),
+                    _ => format!("{} active file(s) found", status.recovery_files_found),
+                }
+            } else if status.recovery_files_neutralized > 0 {
+                match lang {
+                    Lang::Hans => format!("已屏蔽 {} 个文件", status.recovery_files_neutralized),
+                    Lang::Hant => format!("已停用 {} 個檔案", status.recovery_files_neutralized),
+                    _ => format!("{} file(s) neutralized", status.recovery_files_neutralized),
+                }
+            } else {
+                lang.among("未发现覆盖脚本", "未發現覆蓋腳本", "No overwrite files found").to_string()
+            };
+            let avb_state = if status.avb_targets == 0 {
+                lang.among("未检测到 vbmeta", "未偵測到 vbmeta", "No vbmeta detected")
+            } else if status.avb_enabled {
+                lang.among("已开启（待关闭）", "已開啟（待關閉）", "Enabled")
+            } else {
+                lang.among("已关闭", "已關閉", "Disabled")
+            };
+            widgets::info_card(&mut canvas, t, f, y, &[
+                (lang.among("启动加载器", "開機載入器", "Bootloader"), lock.into()),
+                (lang.among("原厂恢复脚本", "原廠還原腳本", "Stock recovery hooks"), rec_state),
+                ("AVB 2.0 (vbmeta)", avb_state.into()),
+            ])
+        }
+        Some(Err(error)) => widgets::footnote(&mut canvas, t, f, y, error),
+        None => widgets::footnote(&mut canvas, t, f, y, lang.pick(texts::installing::GETTING_READY)),
+    };
+
+    y = widgets::footnote(&mut canvas, t, f, y, lang.among(
+        "开启的保护项会在刷机完成与重启系统前自动执行，也可在下方立即手动执行。",
+        "開啟的保護項會在刷機完成與重新啟動系統前自動執行，也可在下方立即手動執行。",
+        "Enabled protections run automatically after flashing and before rebooting to system, or immediately below.",
+    ));
+
+    let bottom = if s.prevent_stock_recovery || s.auto_disable_avb {
+        let (label, danger) = confirm_label(Confirm::RunRecoveryProtect, s);
+        let track = widgets::confirm(&mut canvas, t, f, y + t.m.card_gap, label, danger, s.confirm);
+        actions.push(Hit { rect: track, action: Action::Confirm(Confirm::RunRecoveryProtect) });
+        track.y + track.h
+    } else {
+        y
+    };
+    Frame::new(t, fit(canvas, t, bottom), actions, recovery_protect_title(lang), top)
 }
 
 fn selinux(cx: &Ctx) -> Frame {

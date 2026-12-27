@@ -35,6 +35,8 @@ pub(crate) enum Setting {
     CheckSignature,
     VerifyInstall,
     AllowLowBattery,
+    PreventStockRecovery,
+    AutoDisableAvb,
     AllowAeraPlugins,
     AllowUnofficialAeraPlugins,
 }
@@ -69,6 +71,8 @@ impl Setting {
             Self::CheckSignature => switch(prefs.install.check_signature),
             Self::VerifyInstall => switch(prefs.install.verify_install),
             Self::AllowLowBattery => switch(prefs.install.allow_low_battery),
+            Self::PreventStockRecovery => switch(prefs.install.prevent_stock_recovery),
+            Self::AutoDisableAvb => switch(prefs.install.auto_disable_avb),
             Self::AllowAeraPlugins => switch(prefs.allow_aera_plugins),
             Self::AllowUnofficialAeraPlugins => switch(prefs.allow_unofficial_aera_plugins),
         }
@@ -107,6 +111,8 @@ impl Setting {
             Self::CheckSignature => prefs.install.check_signature = parse_switch(value)?,
             Self::VerifyInstall => prefs.install.verify_install = parse_switch(value)?,
             Self::AllowLowBattery => prefs.install.allow_low_battery = parse_switch(value)?,
+            Self::PreventStockRecovery => prefs.install.prevent_stock_recovery = parse_switch(value)?,
+            Self::AutoDisableAvb => prefs.install.auto_disable_avb = parse_switch(value)?,
             Self::AllowAeraPlugins => {
                 prefs.allow_aera_plugins = parse_switch(value)?;
                 if !prefs.allow_aera_plugins {
