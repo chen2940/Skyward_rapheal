@@ -54,6 +54,15 @@ pub fn ext4_size(device: &Path, offset: u64) -> Result<Option<u64>> {
     ext4_size_from_superblock(&sb)
 }
 
+/// Read the used bytes declared by the primary ext4 superblock without mounting.
+pub fn ext4_used_bytes(device: &Path, offset: u64) -> Result<Option<u64>> {
+    let mut file = File::open(device).with_context(|| format!("open {}", device.display()))?;
+    let mut sb = [0; 1024];
+    file.seek(SeekFrom::Start(offset.checked_add(1024).context("ext4 superblock offset overflow")?))?;
+    file.read_exact(&mut sb).with_context(|| format!("read the ext4 superblock on {}", device.display()))?;
+    ext4_used_from_superblock(&sb)
+}
+
 pub fn ext4_has_file_encryption(device: &Path) -> Result<bool> {
     let mut file = File::open(device).with_context(|| format!("open {}", device.display()))?;
     file.seek(SeekFrom::Start(1024))?;
@@ -91,6 +100,25 @@ pub fn ext4_size_from_superblock(sb: &[u8; 1024]) -> Result<Option<u64>> {
     }
     ensure!(blocks != 0, "invalid ext4 block count of zero");
     Ok(Some(blocks.checked_mul(1024 << block_shift).context("ext4 filesystem size overflow")?))
+}
+
+pub fn ext4_used_from_superblock(sb: &[u8; 1024]) -> Result<Option<u64>> {
+    if sb[0x38..0x3a] != [0x53, 0xef] {
+        return Ok(None);
+    }
+    let word = |at| u32::from_le_bytes(sb[at..at + 4].try_into().unwrap());
+    let block_shift = word(0x18);
+    ensure!(block_shift <= 6, "invalid ext4 block size shift {block_shift}");
+    let mut blocks = u64::from(word(0x04));
+    let mut free = u64::from(word(0x0c));
+    // EXT4_FEATURE_INCOMPAT_64BIT
+    if word(0x60) & 0x80 != 0 {
+        blocks |= u64::from(word(0x150)) << 32;
+        free |= u64::from(word(0x158)) << 32;
+    }
+    ensure!(blocks != 0 && free <= blocks, "invalid ext4 block or free block count");
+    let used = blocks - free;
+    Ok(Some(used.checked_mul(1024 << block_shift).context("ext4 used size overflow")?))
 }
 
 /// Size of a direct, single-device EROFS image supported by the recovery kernel.
@@ -179,11 +207,15 @@ mod tests {
         sb[0x38..0x3a].copy_from_slice(&[0x53, 0xef]);
         assert!(ext4_size_from_superblock(&sb).is_err());
         sb[0x04..0x08].copy_from_slice(&17u32.to_le_bytes());
+        sb[0x0c..0x10].copy_from_slice(&5u32.to_le_bytes());
         sb[0x18] = 2;
         sb[0x150] = 1;
         assert_eq!(ext4_size_from_superblock(&sb).unwrap(), Some(17 * 4096));
+        assert_eq!(ext4_used_from_superblock(&sb).unwrap(), Some(12 * 4096));
         sb[0x60] = 0x80;
+        sb[0x158] = 1;
         assert_eq!(ext4_size_from_superblock(&sb).unwrap(), Some(((1 << 32) + 17) * 4096));
+        assert_eq!(ext4_used_from_superblock(&sb).unwrap(), Some(12 * 4096));
         sb[0x18] = 7;
         assert!(ext4_size_from_superblock(&sb).is_err());
     }

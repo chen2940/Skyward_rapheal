@@ -88,15 +88,26 @@ fn exists(path: &Path) -> Result<bool> {
     }
 }
 
-fn names_are_static(slot: Option<&str>, mut present: impl FnMut(&str) -> Result<bool>) -> Result<()> {
+fn names_are_static(slot: Option<&str>, parked_groups: bool, mut present: impl FnMut(&str) -> Result<bool>) -> Result<()> {
     ensure!(slot.is_none(), "read-only static partition management does not accept a boot slot");
     for name in BLOCKED {
+        if parked_groups && matches!(name, "system_a" | "system_b") {
+            continue;
+        }
         ensure!(!present(name)?, "{name} indicates a different partition layout");
     }
     for name in REQUIRED {
         ensure!(present(name)?, "the original layout requires the {name} partition");
     }
     Ok(())
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn check_raphael_names() -> Result<()> {
+    let slot = skyward_block::slot_suffix()?;
+    let parked_groups = slot.is_none() && (present("system_a")? || present("system_b")?)
+        && crate::raphael_resize::multi_system::verified_layout()?;
+    names_are_static(slot.as_deref(), parked_groups, present)
 }
 
 #[cfg(target_os = "android")]
@@ -200,7 +211,7 @@ fn standard_rom_available(
 
 #[cfg(target_os = "android")]
 pub(crate) fn raphael_rom_devices() -> Result<([PathBuf; 2], [u64; 2])> {
-    names_are_static(skyward_block::slot_suffix()?.as_deref(), present)?;
+    check_raphael_names()?;
     let system = crate::raphael_parts::device("system")?;
     let vendor = crate::raphael_parts::device("vendor")?;
     ensure!(devnum(&system)? != devnum(&vendor)?, "Raphael system and vendor lead to the same device");
@@ -345,9 +356,12 @@ pub fn rom_ready(cfg: &skyward_config::DeviceConfig) -> Result<bool> {
 }
 
 #[cfg(target_os = "android")]
-fn static_devices() -> Result<Vec<(&'static str, PathBuf)>> {
-    let slot = skyward_block::slot_suffix()?;
-    names_are_static(slot.as_deref(), present)?;
+fn static_devices(raphael: bool) -> Result<Vec<(&'static str, PathBuf)>> {
+    if raphael {
+        check_raphael_names()?;
+    } else {
+        names_are_static(skyward_block::slot_suffix()?.as_deref(), false, present)?;
+    }
     let mut seen = Vec::new();
     let mut devices = Vec::new();
     let cust = present("cust")?.then_some("cust");
@@ -363,7 +377,7 @@ fn static_devices() -> Result<Vec<(&'static str, PathBuf)>> {
 
 #[cfg(target_os = "android")]
 fn check_layout(raphael: bool) -> Result<()> {
-    for (name, path) in static_devices()? {
+    for (name, path) in static_devices(raphael)? {
         if matches!(name, "system" | "vendor") {
             let direct = if raphael {
                 direct_raphael_rom(name, File::open(&path)?, skyward_block::size_bytes(&path)?)?
@@ -379,10 +393,11 @@ fn check_layout(raphael: bool) -> Result<()> {
 
 #[cfg(target_os = "android")]
 pub fn check_raphael_static_install() -> Result<[u64; 2]> {
+    ensure!(!crate::raphael_resize::multi_system::layout_present()?, "install through the Multi-Android page");
     let ([system, vendor], capacities) = raphael_rom_devices()?;
     ensure!(!has_lp_geometry(&File::open(&system)?)?, "physical system still holds Raphael LP metadata; switch to the static layout first");
     ensure!(!has_lp_geometry(&File::open(&vendor)?)?, "physical vendor holds LP metadata");
-    static_devices()?;
+    static_devices(true)?;
     ensure!(crate::raphael_keys::old_userdata_targets()?.is_none(), "a static ROM would overwrite the original userdata span");
     Ok(capacities)
 }
@@ -390,6 +405,13 @@ pub fn check_raphael_static_install() -> Result<[u64; 2]> {
 #[cfg(target_os = "android")]
 pub fn release_for_install() -> Result<()> {
     check_raphael_static_install()?;
+    release_rom_mounts(None, true)
+}
+
+#[cfg(target_os = "android")]
+pub fn release_for_multi_android() -> Result<()> {
+    check_raphael_names()?;
+    ensure!(crate::raphael_keys::old_userdata_targets()?.is_none(), "original userdata span is still active");
     release_rom_mounts(None, true)
 }
 
@@ -468,7 +490,7 @@ pub(crate) fn backup_names(boot: bool, system: bool, efs: bool) -> Vec<(skyward_
 pub fn backup_devices(raphael: bool, boot: bool, system: bool, efs: bool) -> Result<Vec<(skyward_backup::Part, &'static str, PathBuf)>> {
     if raphael && crate::raphael_layout::standard_waiting(&File::open(device("system")?)?)? {
         ensure!(!system, "install a standard Raphael ROM before backing up system and vendor");
-        names_are_static(skyward_block::slot_suffix()?.as_deref(), present)?;
+        check_raphael_names()?;
     } else {
         partitions(raphael)?;
     }
@@ -751,13 +773,16 @@ mod tests {
     #[test]
     fn recognizes_only_the_expected_unslotted_names() {
         let stock = |name: &str| Ok(REQUIRED.contains(&name));
-        assert!(names_are_static(None, stock).is_ok());
-        assert!(names_are_static(Some("_a"), stock).is_err());
+        assert!(names_are_static(None, false, stock).is_ok());
+        assert!(names_are_static(Some("_a"), false, stock).is_err());
         for unexpected in BLOCKED {
-            assert!(names_are_static(None, |name| Ok(REQUIRED.contains(&name) || name == unexpected)).is_err());
+            let present = |name: &str| Ok(REQUIRED.contains(&name) || name == unexpected);
+            assert!(names_are_static(None, false, present).is_err());
+            assert_eq!(names_are_static(None, true, present).is_ok(), matches!(unexpected, "system_a" | "system_b"));
+            assert!(names_are_static(Some("_b"), true, present).is_err());
         }
         for missing in REQUIRED {
-            assert!(names_are_static(None, |name| Ok(REQUIRED.contains(&name) && name != missing)).is_err());
+            assert!(names_are_static(None, false, |name| Ok(REQUIRED.contains(&name) && name != missing)).is_err());
         }
     }
 

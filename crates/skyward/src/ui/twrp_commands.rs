@@ -43,7 +43,7 @@ impl Pages<'_> {
 
     pub(super) fn twrp_holds_usb(&self) -> bool {
         self.twrp_usb_at.is_some() || self.twrp_data.is_some() || self.twrp_erase.is_some()
-            || self.cli_backup.is_some() || self.cli_about.is_some()
+            || self.cli_backup.is_some() || self.cli_about.is_some() || self.cli_boot_profile.is_some()
             || self.cli_update_check.is_some() || self.cli_update.is_some()
             || self.twrp_install.as_ref().is_some_and(|install| install.reply.is_some())
     }
@@ -112,6 +112,23 @@ impl Pages<'_> {
             }
             Action::Flash { partition, image } => {
                 self.start_twrp_install(Some(image), Some(partition), reply, now)?;
+            }
+            Action::BootProfile(command) => {
+                ensure!(crate::raphael_boot::supported(self.cfg), "boot profiles require unslotted Raphael with separate recovery");
+                if let Some(reason) = self.preflight_op(OpSpec {
+                    name: "boot-profile",
+                    release_storage: false,
+                    require_storage_open: true,
+                    require_rom_ready: false,
+                    protect_old_userdata: false,
+                    min_battery_40: false,
+                    mtp: MtpRelease::Withhold,
+                }, now)? {
+                    bail!("{reason}");
+                }
+                let root = in_place(Place::Storage, skyward_ui::app::BOOT_TARGET_FOLDER);
+                self.part_worker = Some(partwork::Worker::start(partwork::Task::BootProfile { root, command })?);
+                self.cli_boot_profile = reply.take();
             }
             Action::Backup { name, location, selection, compress, raw_images, password } => {
                 if let Some(name) = &name {

@@ -3,6 +3,8 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
+pub(super) mod multi_android;
+
 const MIB: u64 = 1 << 20;
 const ENTRY_BYTES: usize = 128;
 const ENTRIES: usize = 128;
@@ -93,6 +95,17 @@ impl Entry {
         put64(&mut entry.0, 32, first);
         put64(&mut entry.0, 40, last);
         entry
+    }
+
+    fn renamed(&self, name: &str) -> Result<Self> {
+        let name: Vec<_> = name.encode_utf16().collect();
+        ensure!(!name.is_empty() && name.len() <= 36 && !name.contains(&0), "invalid GPT partition name");
+        let mut entry = self.clone();
+        entry.0[56..].fill(0);
+        for (word, character) in entry.0[56..].chunks_exact_mut(2).zip(name) {
+            word.copy_from_slice(&character.to_le_bytes());
+        }
+        Ok(entry)
     }
 }
 
@@ -268,8 +281,8 @@ impl Gpt {
         let copies = Self::copies(file, self.sector, bytes)?;
         for actual in copies.iter().filter_map(|copy| copy.as_ref().ok()) {
             ensure!(actual.header[56..72] == self.header[56..72]
-                && (actual.usable() == self.usable() || actual.same(previous))
-                && actual.entries == self.entries, "GPT disk identity or table geometry changed");
+                && ((actual.usable() == self.usable() && actual.entries == self.entries) || actual.same(previous)),
+                "GPT disk identity or table geometry changed");
         }
         for index in Self::rewrite_order(&copies)? {
             if !copies[index].as_ref().is_ok_and(|actual| actual.same(self)) {
@@ -321,7 +334,31 @@ impl Gpt {
     }
 
     fn free_slot(&self, first: usize) -> Result<usize> {
-        (first..=self.entries).find(|&slot| self.entry(slot).is_none()).context("no free GPT slot for system")
+        (first..=self.entries).find(|&slot| self.entry(slot).is_none()).context("no free GPT slot")
+    }
+
+    fn resize_entries(&mut self, entries: usize) -> Result<()> {
+        let (first, last) = self.usable();
+        let reserved = (first - 2).min(self.end - last - 1);
+        let bytes = entries * ENTRY_BYTES;
+        ensure!((1..=ENTRIES).contains(&entries) && bytes.is_multiple_of(self.sector as usize)
+            && bytes as u64 / self.sector <= reserved, "not enough reserved GPT entry space");
+        ensure!((entries + 1..=self.entries).all(|number| self.entry(number).is_none()),
+            "cannot remove occupied GPT entries");
+        self.table.resize(bytes, 0);
+        self.entries = entries;
+        put32(&mut self.header, 80, entries as u32);
+        self.validate()
+    }
+
+    fn reserve_slots(&mut self, needed: usize) -> Result<()> {
+        let free = (1..=self.entries).filter(|&number| self.entry(number).is_none()).count();
+        if free < needed {
+            let per_sector = self.sector as usize / ENTRY_BYTES;
+            let entries = (self.entries + needed - free).next_multiple_of(per_sector);
+            self.resize_entries(entries).context("cannot reserve GPT entries for another Android group")?;
+        }
+        Ok(())
     }
 }
 
@@ -608,6 +645,220 @@ mod tests {
             table.write_copy(file, false).unwrap();
         }
         ([data_file, os_file], [data, os])
+    }
+
+    fn multi_android_fixture(sector: u64, entries: usize) -> ([File; 2], [Gpt; 2]) {
+        let (files, mut tables) = fixture_with_data_entries(sector, 64 * 1024 * MIB, entries);
+        let [data, os] = &mut tables;
+        add(data, 19, "metadata", 512 * MIB, 528 * MIB);
+        add(os, 10, "vbmeta", 32 * MIB, 32 * MIB + 128 * 1024);
+        add(os, 45, "dtbo", 128 * MIB, 160 * MIB);
+        add(os, 49, "boot", 160 * MIB, 288 * MIB);
+        for (file, table) in files.iter().zip(&tables) {
+            table.write(file).unwrap();
+        }
+        (files, tables)
+    }
+
+    #[test]
+    fn multi_android_plans_a_data_tail_and_switches_only_names() -> Result<()> {
+        use multi_android::{Group, activate, active_group, plan};
+
+        for sector in [512, 4096] {
+            let (files, before) = multi_android_fixture(sector, 64);
+            let plan = plan(&before, 16, None)?;
+            let provisioned = &plan.provisioned;
+            let old_data = before[0].range("userdata")?;
+            let new_data = provisioned[0].range("userdata")?;
+            assert_eq!(old_data.0, new_data.0);
+            assert_eq!(plan.primary_data_bytes, new_data.1 - new_data.0);
+            assert_eq!(provisioned[0].entry(DATA_SLOT).unwrap().0[..32], before[0].entry(DATA_SLOT).unwrap().0[..32]);
+            assert!(before[1].same(&provisioned[1]));
+            for (second_name, bytes) in [
+                ("userdata_b", 16 * 1024 * MIB), ("metadata_b", 16 * MIB),
+                ("system_b", STOCK_SYSTEM), ("vendor_b", STOCK_VENDOR),
+                ("cust_b", STOCK_CUST), ("bootimg_a", 161 * MIB), ("bootimg_b", 161 * MIB),
+            ] {
+                let (start, end) = provisioned[0].range(second_name)?;
+                assert!(start >= new_data.1 && end <= old_data.1);
+                assert_eq!(start % (3 * MIB), 0);
+                assert_eq!(end - start, bytes);
+            }
+            let switched = activate(provisioned, plan.target)?;
+            assert_eq!(switched[0].range("userdata")?, provisioned[0].range("userdata_b")?);
+            assert_eq!(switched[1].range("vendor_a")?, before[1].range("vendor")?);
+            for (prior, next) in provisioned.iter().zip(&switched) {
+                for number in 1..=prior.entries {
+                    assert_eq!(prior.entry(number).map(|entry| entry.0[..56].to_vec()), next.entry(number).map(|entry| entry.0[..56].to_vec()));
+                }
+            }
+            assert_eq!(active_group(provisioned, &switched, [Group::A, plan.target])?, plan.target);
+            assert_eq!(plan.report(&before, &switched, ["sda", "sde"])?["roles"].as_array().unwrap().len(), 5);
+
+            let refs = [&files[0], &files[1]];
+            assert_eq!(transaction_state(refs, &before, provisioned)?, TransactionState::Original);
+            provisioned[0].write_copy(refs[0], true)?;
+            assert_eq!(transaction_state(refs, &before, provisioned)?, TransactionState::Interrupted);
+            provisioned[0].write_from(refs[0], &before[0])?;
+            assert_eq!(transaction_state(refs, &before, provisioned)?, TransactionState::Target);
+            switched[0].write_from(refs[0], &provisioned[0])?;
+            assert_eq!(transaction_state(refs, provisioned, &switched)?, TransactionState::Interrupted);
+            switched[1].write_from(refs[1], &provisioned[1])?;
+            assert_eq!(transaction_state(refs, provisioned, &switched)?, TransactionState::Target);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn multi_android_expands_stock_gpt_and_recovers_mixed_entry_counts() -> Result<()> {
+        use multi_android::{delete_group, plan};
+
+        let (files, mut stock) = multi_android_fixture(4096, 32);
+        for number in 1..=31 {
+            if stock[0].entry(number).is_none() {
+                let start = (16 + number as u64) * MIB;
+                add(&mut stock[0], number, &format!("extra_{number}"), start, start + MIB);
+            }
+        }
+        stock[0].write(&files[0])?;
+        let plan = plan(&stock, 16, None)?;
+        let grown = &plan.provisioned;
+        assert_eq!(grown[0].entries, 64);
+        assert_eq!(grown[0].usable(), stock[0].usable());
+        assert_eq!(grown[0].range("userdata_b")?.1 - grown[0].range("userdata_b")?.0, 16 * 1024 * MIB);
+        for number in 1..DATA_SLOT {
+            assert_eq!(grown[0].entry(number), stock[0].entry(number));
+        }
+        let [data, os] = &files;
+        grown[0].write_copy(data, true)?;
+        assert_eq!(transaction_state([data, os], &stock, grown)?, TransactionState::Interrupted);
+        stock[0].write_from(data, &grown[0])?;
+        assert_eq!(transaction_state([data, os], &stock, grown)?, TransactionState::Original);
+        grown[0].write_from(data, &stock[0])?;
+        assert_eq!(transaction_state([data, os], &stock, grown)?, TransactionState::Target);
+
+        let (deleted, _) = delete_group(&stock, grown, plan.target)?;
+        assert!(deleted[0].same(&stock[0]));
+        deleted[0].write_from(data, &grown[0])?;
+        assert_eq!(transaction_state([data, os], &stock, grown)?, TransactionState::Original);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_android_rejects_ambiguous_layouts_and_changed_partition_identity() -> Result<()> {
+        use multi_android::{Group, active_group, plan};
+
+        let (_, mut before) = multi_android_fixture(4096, 64);
+        assert!(plan(&before, 7, None).is_err());
+        assert!(plan(&before, 60, None).is_err());
+        assert!(plan(&before, u64::MAX, None).is_err());
+        let (_, mut full) = multi_android_fixture(4096, 32);
+        put64(&mut full[0].header, 40, 3);
+        for number in 1..=32 {
+            if full[0].entry(number).is_none() {
+                let start = (64 + number as u64) * MIB;
+                add(&mut full[0], number, &format!("extra_{number}"), start, start + MIB);
+            }
+        }
+        assert!(plan(&full, 16, None).is_err());
+        let planned = plan(&before, 16, None)?;
+        assert!(plan(&planned.provisioned, 60, None).is_err());
+        let mut changed = planned.provisioned.clone();
+        let (number, mut entry) = changed[0].named("userdata_b")?.unwrap();
+        entry.0[25] ^= 1;
+        changed[0].set(number, Some(entry));
+        assert!(active_group(&planned.provisioned, &changed, [Group::A, planned.target]).is_err());
+        add(&mut before[1], 57, "METADATA", 512 * MIB, 528 * MIB);
+        assert!(plan(&before, 16, None).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn multi_android_groups_follow_userdata_guids_across_renames() -> Result<()> {
+        use multi_android::{Group, activate, active_group, delete_group, groups, plan};
+
+        let (_, before) = multi_android_fixture(4096, 64);
+        assert!(groups(&before, Group::A, |_, _| Ok(()))?.is_empty());
+        let first = plan(&before, 16, None)?;
+        let second = plan(&first.provisioned, 8, None)?;
+        let third = plan(&second.provisioned, 8, None)?;
+        let primary = third.provisioned;
+        let provisioned = groups(&primary, Group::A, |_, _| Ok(()))?;
+        assert_eq!(provisioned.iter().map(|group| group.slot).collect::<Vec<_>>(), [0, 1, 2, 3]);
+        assert!(provisioned[0].active && !provisioned[1].active);
+        assert!(provisioned[0].primary && !provisioned[1].primary);
+        assert_eq!(provisioned[1].data_bytes, 16 * 1024 * MIB);
+        for target in [first.target, third.target, second.target, Group::A] {
+            let switched = activate(&primary, target)?;
+            assert_eq!(active_group(&primary, &switched, Group::all().take(4))?, target);
+            let discovered = groups(&switched, target, |_, _| Ok(()))?;
+            assert_eq!(discovered[0].id, provisioned[usize::from(u8::from(target))].id);
+            assert_eq!(discovered.len(), provisioned.len());
+        }
+        let switched = activate(&primary, second.target)?;
+        let mixed = [switched[0].clone(), primary[1].clone()];
+        assert!(groups(&mixed, second.target, |_, _| Ok(())).is_err());
+        assert!(groups(&switched, second.target, |_, role| {
+            ensure!(role != "userdata", "kernel still exposes the old userdata");
+            Ok(())
+        }).is_err());
+        let (after_first, removed) = delete_group(&before, &primary, first.target)?;
+        assert_eq!(removed.len(), 6);
+        assert_eq!(after_first[0].range("userdata")?, primary[0].range("userdata")?);
+        assert_eq!(after_first[0].range("userdata_c")?, primary[0].range("userdata_c")?);
+        let (after_third, _) = delete_group(&before, &after_first, third.target)?;
+        assert!(after_third[0].range("userdata")?.1 > after_first[0].range("userdata")?.1);
+        let (stock, _) = delete_group(&before, &after_third, second.target)?;
+        assert!(before.iter().zip(&stock).all(|(expected, actual)| expected.same(actual)));
+        Ok(())
+    }
+
+    #[test]
+    fn multi_android_allocates_expanded_static_rom_on_the_data_lun() -> Result<()> {
+        use multi_android::{Group, activate, active_group, plan};
+
+        let (_, before) = multi_android_fixture(4096, 64);
+        let baseline = plan(&before, 16, None)?;
+        let sizes = [5120 * MIB, 2048 * MIB];
+        let expanded = plan(&before, 16, Some(sizes))?;
+        assert!(before[1].same(&expanded.provisioned[1]));
+        assert!(baseline.primary_data_bytes - expanded.primary_data_bytes >= sizes.iter().sum::<u64>() - STOCK_SYSTEM - STOCK_VENDOR);
+        assert!(plan(&before, 49, Some(sizes)).is_err());
+        let active = activate(&expanded.provisioned, expanded.target)?;
+        for (name, bytes) in ["system", "vendor"].into_iter().zip(sizes) {
+            let (start, end) = active[0].range(name)?;
+            assert_eq!(end - start, bytes);
+            assert_eq!(active[1].range(&Group::A.parked_name(name))?, before[1].range(name)?);
+            assert!(start >= expanded.provisioned[0].range("userdata")?.1);
+        }
+        assert_eq!(active_group(&expanded.provisioned, &active, [Group::A, expanded.target])?, expanded.target);
+        Ok(())
+    }
+
+    #[test]
+    fn multi_android_keeps_fastboot_names_short_in_both_groups() -> Result<()> {
+        use multi_android::{Group, activate, plan};
+
+        let (_, before) = multi_android_fixture(4096, 64);
+        let planned = plan(&before, 8, None)?;
+        let switched = activate(&planned.provisioned, planned.target)?;
+        for (group, tables) in [(planned.target, &planned.provisioned), (Group::A, &switched)] {
+            for role in ["userdata", "metadata", "system", "vendor", "cust"] {
+                let name = group.parked_name(role);
+                assert!(tables[0].contains(&name)? || tables[1].contains(&name)?, "{name}");
+            }
+            for (old, new) in before.iter().zip(tables) {
+                for number in 1..=new.entries {
+                    let Some(entry) = new.entry(number) else { continue };
+                    let name = entry.name()?;
+                    if old.entry(number).map(|entry| entry.name()).transpose()?.as_deref() != Some(name.as_str()) {
+                        assert!(format!("partition-size:{name}\0").len() <= 32, "{name}");
+                        assert!(format!("partition-type:{name}\0").len() <= 32, "{name}");
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

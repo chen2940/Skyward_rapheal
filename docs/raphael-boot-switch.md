@@ -1,6 +1,18 @@
-# 系统引导切换
+# 系统引导导入与切换
 
-在 Skyward 中打开「重启 → 切换目标系统」。此功能用于设备上已经配置好的系统：Skyward 写入物理 `boot` 和配置中可选的 `dtbo`，然后重启。它不会安装系统或修改 GPT。
+此流程适用于设备上已安装且与当前分区布局兼容的系统。Skyward 写入物理 `boot` 和配置中可选的 `dtbo`，校验回读后重启。
+
+## 导入引导镜像
+
+在 Recovery 解锁内部存储。先保存当前可用的引导，再从包含 `boot.img` 的目录导入目标镜像。目录可以附带 `dtbo.img` 和覆盖所有镜像的 `SHA256SUMS`。
+
+```sh
+adb shell skyward boot-profile save Primary
+adb shell skyward boot-profile import Secondary /sdcard/ROM/Secondary
+adb shell skyward boot-profile list
+```
+
+保存当前引导需要约 160 MiB。导入项在镜像写完并生成校验清单后出现在「重启 → 切换目标系统」中。选择目标并滑动确认。回到原引导时选择 `Primary`。
 
 ## 配置启动项
 
@@ -11,7 +23,7 @@ Android|/setboot/android/boot.img|/setboot/android/dtbo.img
 Windows|/setboot/windows/boot.img
 ```
 
-若该文件不存在，Skyward 扫描内部存储 `Skyward/Boot/` 的直接子目录，每项需要 `boot.img`，可选 `dtbo.img` 和 `SHA256SUMS`。如提供校验清单，应列出该项的所有镜像。
+若该文件不存在，Skyward 扫描内部存储 `Skyward/Boot/` 的直接子目录，每项需要 `boot.img`，可选 `dtbo.img` 和 `SHA256SUMS`。如提供校验清单，应列出该项的所有镜像。通过 CLI 保存和导入的条目追加在现有条目之后。`setboot` 的测试模式会停用切换列表。
 
 ## 切换与恢复
 

@@ -39,6 +39,8 @@ const LINK_MODE: u32 = 0o755;
 
 /// The LZMA-alone prefix recognized by the Linux initramfs unpacker.
 const LZMA_MAGIC: [u8; 2] = [0x5d, 0x00];
+const NEWC_MAGIC: &[u8; 6] = b"070701";
+const CRC_NEWC_MAGIC: &[u8; 6] = b"070702";
 
 impl Entry {
     pub fn is_dir(&self) -> bool {
@@ -62,31 +64,48 @@ impl Ramdisk {
             let options = lzma_rs::decompress::Options { memlimit: Some(64 << 20), ..Default::default() };
             lzma_rs::lzma_decompress_with_options(&mut Cursor::new(compressed), &mut cpio, &options)
                 .context("LZMA decode")?;
+        } else if compressed.starts_with(NEWC_MAGIC) || compressed.starts_with(CRC_NEWC_MAGIC) {
+            cpio.extend_from_slice(compressed);
         } else {
             lz4_flex::frame::FrameDecoder::new(compressed).read_to_end(&mut cpio).context("lz4 decode")?;
         }
-        let mut entries = Vec::new();
-        let mut rest = Cursor::new(cpio.as_slice());
-        loop {
-            let mut r = NewcReader::new(rest).context("cpio entry")?;
-            if r.entry().is_trailer() {
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut pos = 0usize;
+        while pos < cpio.len() {
+            while pos < cpio.len() && cpio[pos] == 0 {
+                pos += 1;
+            }
+            if pos >= cpio.len() {
                 break;
             }
-            let e = r.entry();
-            let mut entry = Entry {
-                name: e.name().to_string(),
-                mode: e.mode(),
-                uid: e.uid(),
-                gid: e.gid(),
-                mtime: e.mtime(),
-                nlink: e.nlink(),
-                dev: (e.dev_major(), e.dev_minor()),
-                rdev: (e.rdev_major(), e.rdev_minor()),
-                data: Vec::with_capacity(e.file_size() as usize),
-            };
-            r.read_to_end(&mut entry.data).with_context(|| format!("cpio data of {}", entry.name))?;
-            entries.push(entry);
-            rest = r.finish().context("cpio entry end")?;
+            let mut rest = Cursor::new(&cpio[pos..]);
+            loop {
+                let mut r = NewcReader::new(rest).context("cpio entry")?;
+                if r.entry().is_trailer() {
+                    rest = r.finish().context("cpio trailer end")?;
+                    break;
+                }
+                let e = r.entry();
+                let mut entry = Entry {
+                    name: e.name().to_string(),
+                    mode: e.mode(),
+                    uid: e.uid(),
+                    gid: e.gid(),
+                    mtime: e.mtime(),
+                    nlink: e.nlink(),
+                    dev: (e.dev_major(), e.dev_minor()),
+                    rdev: (e.rdev_major(), e.rdev_minor()),
+                    data: Vec::with_capacity(e.file_size() as usize),
+                };
+                r.read_to_end(&mut entry.data).with_context(|| format!("cpio data of {}", entry.name))?;
+                if let Some(existing) = entries.iter_mut().find(|prev| prev.name == entry.name) {
+                    *existing = entry;
+                } else {
+                    entries.push(entry);
+                }
+                rest = r.finish().context("cpio entry end")?;
+            }
+            pos += rest.position() as usize;
         }
         Ok(Ramdisk { entries })
     }
@@ -106,6 +125,25 @@ impl Ramdisk {
     /// Use a 16 MiB LZMA dictionary for space-constrained ramdisk experiments.
     pub fn encode_lzma_compact(&self) -> Result<Vec<u8>> {
         compress_tool("xz", &["--format=lzma", "--lzma1=dict=16MiB,nice=273,depth=512", "-c"], self.archive()?)
+    }
+
+    /// Pack as a gzip-compressed newc archive in-process without external tools.
+    pub fn encode_gzip(&self) -> Result<Vec<u8>> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(&self.archive()?).context("gzip encode")?;
+        encoder.finish().context("finish gzip stream")
+    }
+
+    /// Pack in-process matching the original ramdisk's framing when supported
+    /// (LZ4 legacy or gzip), defaulting to gzip for empty or LZMA ramdisks.
+    pub fn encode_in_process(&self, original: &[u8]) -> Result<Vec<u8>> {
+        if original.starts_with(&LZ4_LEGACY_MAGIC.to_le_bytes()) {
+            return Ok(lz4_legacy(&self.archive()?));
+        }
+        if original.starts_with(NEWC_MAGIC) || original.starts_with(CRC_NEWC_MAGIC) {
+            return self.archive();
+        }
+        self.encode_gzip()
     }
 
     /// Keep the image's ramdisk compression when rebuilding it.
@@ -341,6 +379,16 @@ mod tests {
     }
 
     #[test]
+    fn an_uncompressed_newc_ramdisk_round_trips_without_changing_codec() {
+        let rd = Ramdisk { entries: vec![mine("init", S_IFREG | 0o750, b"program")] };
+        let archive = rd.archive().unwrap();
+        assert!(archive.starts_with(NEWC_MAGIC));
+        let decoded = Ramdisk::decode(&archive).unwrap();
+        assert_eq!(decoded.find("init").unwrap().data, b"program");
+        assert_eq!(decoded.encode_in_process(&archive).unwrap(), decoded.archive().unwrap());
+    }
+
+    #[test]
     fn a_compact_lzma_ramdisk_round_trips() {
         let rd = Ramdisk { entries: vec![mine("init", S_IFREG | 0o750, b"program")] };
         let bytes = rd.encode_lzma_compact().unwrap();
@@ -513,5 +561,24 @@ mod tests {
         assert_eq!((unzip.data.as_slice(), unzip.mode, unzip.gid), (b"recovery".as_slice(), S_IFLNK | 0o755, 2000));
         assert_eq!(back.entries.len(), count, "no second entry of the name");
         assert!(back.find("system/bin/ziptool").is_some(), "what it pointed to stays");
+    }
+
+    #[test]
+    fn concatenated_cpio_archives_merge_with_later_entries_winning() {
+        let mut first = Ramdisk { entries: Vec::new() };
+        first.add("init", 0o750, b"old-init".to_vec()).unwrap();
+        first.add("keep", 0o644, b"stay".to_vec()).unwrap();
+        let mut second = Ramdisk { entries: Vec::new() };
+        second.add("init", 0o750, b"new-init".to_vec()).unwrap();
+        second.add("overlay.rc", 0o644, b"service".to_vec()).unwrap();
+
+        let mut combined = first.archive().unwrap();
+        combined.extend_from_slice(&[0u8; 16]);
+        combined.extend_from_slice(&second.archive().unwrap());
+
+        let decoded = Ramdisk::decode(&combined).unwrap();
+        assert_eq!(decoded.find("init").unwrap().data, b"new-init");
+        assert_eq!(decoded.find("keep").unwrap().data, b"stay");
+        assert_eq!(decoded.find("overlay.rc").unwrap().data, b"service");
     }
 }

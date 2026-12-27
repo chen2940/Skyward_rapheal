@@ -47,6 +47,7 @@ mod keys;
 mod manager;
 mod mount;
 mod movie;
+mod multi_android;
 mod aera;
 pub use aera::{
     AERA_MAX_INPUT_CHARS, AeraAction, AeraActivity, AeraButton, AeraButtonStyle, AeraEffect,
@@ -82,6 +83,7 @@ pub use frame::*;
 pub use install::*;
 pub use manager::*;
 pub use mount::*;
+pub use multi_android::*;
 pub use prefs::*;
 pub use reboot::*;
 pub use root::*;
@@ -115,6 +117,11 @@ pub enum Screen {
     /// Mounting and unmounting the slot's partitions.
     Mount,
     Install,
+    MultiAndroidSource,
+    MultiAndroidPlan,
+    MultiAndroidGroup([u8; 16]),
+    MultiAndroidLabel(Option<[u8; 16]>),
+    MultiAndroidWork,
     /// A place's folders and the files in them that can be installed, to
     /// choose one.
     Choose(Place),
@@ -230,6 +237,9 @@ pub enum Confirm {
     RestoreBoot,
     RemoveRootModule,
     BootSwitch,
+    MultiAndroidInstall,
+    MultiAndroidManage(bool),
+    MultiAndroidUpdate,
     SwitchLayout,
     RestoreGpt,
     DisableAvb,
@@ -315,6 +325,11 @@ pub enum Action {
     WipeItem(Wipe),
     PostInstallData,
     PostInstallCache,
+    MultiAndroidCapacity(u64),
+    RestartMultiAndroid,
+    ChooseMultiAndroidUpdate([u8; 16]),
+    EditMultiAndroidLabel(Option<[u8; 16]>),
+    ToggleMultiAndroidActivate,
     /// A slider's track: touching or dragging it sets the slider's level.
     Slider(Slider),
     /// Mount or unmount the mount page's partition at this index.
@@ -504,6 +519,11 @@ pub enum Effect {
     ChangeRootModule { id: String, action: ModuleAction },
     SyncRoot(RootProvider),
     BootSwitch(String),
+    PlanMultiAndroid { package: MultiAndroidPackage, data_gib: u64 },
+    InstallMultiAndroid { package: MultiAndroidPackage, data_gib: u64, options: MultiAndroidOptions },
+    ManageMultiAndroid { id: [u8; 16], delete: bool },
+    UpdateMultiAndroid { id: [u8; 16], package: MultiAndroidPackage, options: MultiAndroidOptions },
+    RenameMultiAndroid { id: [u8; 16], label: String },
     RootBoot { restore: bool },
     SwitchLayout(bool),
     ReadGptRestore,

@@ -106,6 +106,22 @@ impl App {
             self.start_morph(false, now);
         }
         let left = self.screen();
+        if left == Screen::MultiAndroidSource {
+            self.state.multi_android.update_target = None;
+        }
+        if left == Screen::MultiAndroidWork && (self.state.multi_android.work.is_none() || self.state.multi_android.restart) {
+            return fx;
+        }
+        if left == Screen::MultiAndroidPlan {
+            let multi = &mut self.state.multi_android;
+            if multi.data_gib.is_some() && multi.capacity.is_none() {
+                self.report(l.among("正在检查容量", "正在檢查容量", "Checking capacity"), now);
+                return fx;
+            }
+            multi.package = None;
+            multi.data_gib = None;
+            multi.capacity = None;
+        }
         if left == Screen::Aera && self.state.aera_browser.as_ref().is_some_and(|browser| browser.manager) {
             return self.aera_browser_action(super::BrowserAction::Manager);
         }

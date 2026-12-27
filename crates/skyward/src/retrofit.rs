@@ -58,10 +58,7 @@ mod android {
     }
 
     fn layout() -> Result<Layout> {
-        ensure!(skyward_block::slot_suffix()?.is_none(), "Raphael retrofit requires unslotted boot");
-        for name in ["super", "boot_a", "boot_b", "system_a", "system_b"] {
-            ensure!(!crate::standalone::present(name)?, "{name} indicates a different partition layout");
-        }
+        crate::standalone::check_raphael_names()?;
         let system = crate::standalone::device("system")?;
         let vendor = crate::standalone::device("vendor")?;
         let devices = [devnum(&system)?, devnum(&vendor)?];

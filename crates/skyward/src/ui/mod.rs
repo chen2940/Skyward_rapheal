@@ -349,6 +349,29 @@ fn follow_system_zone(app: &mut App, kept: Option<&str>, info: &skyward_info::De
     }
 }
 
+/// Speak the language Android last kept once the data partition is open,
+/// unless the recovery request or the user has already chosen one.
+fn follow_system_language(app: &mut App, requested: Option<&str>) -> Result<()> {
+    if app.state.language_chosen || requested.is_some_and(|locale| Lang::for_locale(locale.trim()).is_ok()) {
+        return Ok(());
+    }
+    let locale = match skyward_info::kept_locale(Path::new(skyward_crypto::data::MOUNT)) {
+        Ok(locale) => locale,
+        Err(e) => {
+            skyward_sys::kmsg(&format!("the locale the installed system keeps was not read: {e:#}"))?;
+            return Ok(());
+        }
+    };
+    let Some(locale) = locale else { return Ok(()) };
+    match Lang::for_locale(&locale) {
+        Ok(language) => {
+            app.take_settings(None, Some(language));
+            skyward_sys::kmsg(&format!("the installed system keeps the locale {locale}"))
+        }
+        Err(e) => skyward_sys::kmsg(&format!("the installed system's locale is not followed: {e:#}")),
+    }
+}
+
 /// The time zone init keeps in the data partition, once that is mounted.
 /// One that cannot be read goes to the kernel log, and counts as none.
 fn kept_time_zone() -> Result<Option<String>> {
@@ -541,6 +564,7 @@ struct Pages<'a> {
     twrp: Option<crate::recovery_cli::Server>,
     twrp_install: Option<twrp_commands::Install>,
     cli_backup: Option<crate::recovery_cli::Reply>,
+    cli_boot_profile: Option<crate::recovery_cli::Reply>,
     cli_about: Option<crate::recovery_cli::Reply>,
     cli_update_check: Option<crate::recovery_cli::Reply>,
     cli_update: Option<crate::recovery_cli::Reply>,
@@ -772,6 +796,7 @@ impl<'a> Pages<'a> {
         app.state.raphael_layout = cfg.raphael_dual_layout.then_some(cfg.raphael_retrofit);
         app.state.raphael_security = raphael;
         app.state.raphael_boot_switch = crate::raphael_boot::supported(cfg);
+        app.state.multi_android.supported = app.state.raphael_boot_switch && crate::raphael_resize::multi_android_supported(cfg);
         if cfg.raphael_dual_layout {
             match crate::raphael_resize::choices() {
                 Ok((profile, valid)) => {
@@ -789,9 +814,19 @@ impl<'a> Pages<'a> {
         // system named with the work it asks for, or the one the installed
         // system is built to start in, or else the one they last spoke.
         let kept = settings::read(cfg.device.codename == "raphael")?;
-        let locale = request.locale.as_deref().or(info.locale.as_deref());
-        let named = locale.map(Lang::for_locale).transpose()?;
-        app.take_settings(kept.settings(), named);
+        let mut named = None;
+        for locale in [request.locale.as_deref(), info.locale.as_deref()].into_iter().flatten() {
+            match Lang::for_locale(locale.trim()) {
+                Ok(lang) => {
+                    named = Some((locale, lang));
+                    break;
+                }
+                Err(error) => {
+                    let _ = skyward_sys::kmsg(&format!("the startup locale is not followed: {error:#}"));
+                }
+            }
+        }
+        app.take_settings(kept.settings(), named.map(|(_, lang)| lang));
         match settings::read_wallpaper((w, h)) {
             Ok(wallpaper) => app.state.wallpaper = wallpaper,
             Err(error) => eprintln!("saved wallpaper not loaded: {error:#}"),
@@ -821,7 +856,7 @@ impl<'a> Pages<'a> {
             "the pages speak {:?}, {}, and the locale named is {}",
             app.state.lang,
             if app.state.language_chosen { "the language chosen" } else { "with none chosen" },
-            locale.unwrap_or("none")
+            named.map_or("none", |(locale, _)| locale)
         ))?;
         // The clock follows the time zone the installed system was last
         // seen set to, or else the one it is built to start in, until the
@@ -886,6 +921,7 @@ impl<'a> Pages<'a> {
             twrp,
             twrp_install: None,
             cli_backup: None,
+            cli_boot_profile: None,
             cli_about: None,
             cli_update_check: None,
             cli_update: None,
@@ -1755,6 +1791,7 @@ impl Pages<'_> {
                     }
                     self.closed = opening.closed;
                     show_closed(&mut self.app, &self.closed)?;
+                    follow_system_language(&mut self.app, self.request.locale.as_deref())?;
                     follow_system_zone(&mut self.app, kept_time_zone()?.as_deref(), &self.info)?;
                 }
                 wipe::Event::Ended(outcome) => {
@@ -1866,6 +1903,41 @@ impl Pages<'_> {
                     self.part_worker = None;
                 }
                 partwork::Event::BootSwitchBlocked => self.app.state.boot_switch_recovery_only = true,
+                partwork::Event::MultiAndroidStage(stage) => {
+                    self.app.state.multi_android.progress = stage;
+                    self.app.refresh();
+                }
+                partwork::Event::MultiAndroidOutput(line) => self.app.multi_android_output(line),
+                partwork::Event::MultiAndroidDone { outcome, gpt } => {
+                    self.part_worker = None;
+                    let restart = gpt && (outcome.is_ok() || bcb::read(&self.misc).map_or(true, |message| crate::raphael_resize::multi_system::pending(&message)));
+                    self.layout_restart_required = restart;
+                    if !mount::is_mount_point(Path::new(skyward_crypto::data::MOUNT))? {
+                        self.closed.clear();
+                        self.app.data_unmounted();
+                    }
+                    if gpt && !restart && let Err(error) = crate::prepare_unslotted(self.cfg, false) {
+                        let _ = skyward_sys::kmsg(&format!("restore ROM mounts after multiboot: {error:#}"));
+                    }
+                    if !restart {
+                        self.read_multi_android_groups();
+                    }
+                    self.app.multi_android_finished(outcome, restart);
+                }
+                partwork::Event::MultiAndroidPreflight { package, data_gib, outcome } => {
+                    self.part_worker = None;
+                    self.app.set_multi_android_capacity(&package, data_gib, outcome);
+                }
+                partwork::Event::BootProfile(result) => {
+                    self.part_worker = None;
+                    if let Some(reply) = self.cli_boot_profile.take() {
+                        self.defer_twrp_usb();
+                        reply.send(result.map_err(anyhow::Error::msg));
+                    }
+                    if self.app.screen() == Screen::BootSwitch {
+                        self.effect(Effect::ReadBootTargets, now)?;
+                    }
+                }
                 partwork::Event::Ended(index, item, said) => {
                     skyward_sys::kmsg(&format!("partition work: item {index} ended as {item:?}"))?;
                     self.app.part_ended(index, item_end(item), &said);
@@ -2275,6 +2347,7 @@ impl Pages<'_> {
                 }
                 show_closed(&mut self.app, &self.closed)?;
                 self.try_remembered_unlock(now)?;
+                follow_system_language(&mut self.app, self.request.locale.as_deref())?;
                 follow_system_zone(&mut self.app, kept_time_zone()?.as_deref(), &self.info)?;
             }
             decrypt::Ended::Opened(Err(why), _) => {
@@ -2534,10 +2607,10 @@ impl Pages<'_> {
     /// to it.
     fn effect(&mut self, fx: Effect, now: u64) -> Result<Vec<Effect>> {
         // Do not start work against Boot or Data while a Root write owns them.
-        if (self.root_boot_active || self.root_module_write_active) && !matches!(fx, Effect::Haptic | Effect::Ticks) {
+        if (self.root_boot_active || self.root_module_write_active) && !matches!(fx, Effect::Haptic | Effect::Ticks | Effect::PlanMultiAndroid { .. }) {
             return Ok(Vec::new());
         }
-        if self.layout_restart_required && !matches!(fx, Effect::Haptic | Effect::Ticks)
+        if self.layout_restart_required && !matches!(fx, Effect::Haptic | Effect::Ticks | Effect::PlanMultiAndroid { .. })
             && !(self.part_worker.is_none() && matches!(fx, Effect::Reboot(Target::Recovery)))
         {
             return Ok(Vec::new());
@@ -2847,6 +2920,9 @@ impl Pages<'_> {
             }
             Effect::ReadBootTargets => {
                 self.boot_scanner = None;
+                if self.app.state.multi_android.supported {
+                    self.read_multi_android_groups();
+                }
                 self.app.find_boot_targets();
                 let ready = self.app.state.raphael_boot_switch && self.app.state.data.storage_open();
                 if ready {
@@ -2855,6 +2931,53 @@ impl Pages<'_> {
                         Ok(scanner) => self.boot_scanner = Some(scanner),
                         Err(error) => self.boot_discovery_failed(error, now),
                     }
+                }
+            }
+            Effect::InstallMultiAndroid { package, data_gib, options } => {
+                ensure!(self.app.screen() == Screen::MultiAndroidPlan && self.app.state.multi_android.supported
+                    && self.app.state.place_open(package.place), "the ROM storage is unavailable");
+                let task = partwork::Task::InstallMultiAndroid {
+                    cfg: Box::new(cfg.clone()), input: in_place(package.place, &package.path),
+                    from_data: package.place == Place::Storage, data_gib, options,
+                };
+                self.start_multi_android(task, now)?;
+            }
+            Effect::ManageMultiAndroid { id, delete } => {
+                ensure!(self.app.screen() == Screen::MultiAndroidGroup(id) && self.app.state.multi_android.managed,
+                    "the multi-Android group is no longer available");
+                let task = partwork::Task::ManageMultiAndroid { cfg: Box::new(cfg.clone()), id, delete };
+                self.start_multi_android(task, now)?;
+            }
+            Effect::UpdateMultiAndroid { id, package, options } => {
+                ensure!(self.app.screen() == Screen::MultiAndroidPlan && self.app.state.multi_android.managed
+                    && self.app.state.multi_android.update_target == Some(id) && self.app.state.place_open(package.place),
+                    "the update source or target is unavailable");
+                let task = partwork::Task::UpdateMultiAndroid {
+                    cfg: Box::new(cfg.clone()), id, input: in_place(package.place, &package.path), options,
+                };
+                self.start_multi_android(task, now)?;
+            }
+            Effect::RenameMultiAndroid { id, label } => {
+                ensure!(self.app.screen() == Screen::MultiAndroidLabel(Some(id)) && self.app.state.multi_android.managed
+                    && !self.settings_busy(), "the group label cannot be changed while the device is busy");
+                crate::raphael_resize::multi_system::rename(id, &label)?;
+                self.read_multi_android_groups();
+                self.app.multi_android_label_saved(now);
+            }
+            Effect::PlanMultiAndroid { package, data_gib } => {
+                let lang = self.app.state.lang;
+                let can_read = self.app.screen() == Screen::MultiAndroidPlan && self.app.state.multi_android.supported
+                    && self.app.state.place_open(package.place) && !self.settings_busy() && self.decryptor.is_none()
+                    && self.leave_at.is_none() && !self.layout_restart_required && !self.root_boot_active && !self.root_module_write_active;
+                if can_read {
+                    let task = partwork::Task::MultiAndroidPreflight { input: in_place(package.place, &package.path), package: package.clone(), data_gib };
+                    match partwork::Worker::start(task) {
+                        Ok(worker) => self.part_worker = Some(worker),
+                        Err(error) => self.app.set_multi_android_capacity(&package, data_gib, Err(format!("{error:#}"))),
+                    }
+                } else {
+                    let message = lang.among("存储不可用或设备正忙，请重试。", "儲存空間無法使用或裝置正忙，請重試。", "Storage unavailable or device busy. Try again.");
+                    self.app.set_multi_android_capacity(&package, data_gib, Err(message.into()));
                 }
             }
             Effect::ReadRoot => {

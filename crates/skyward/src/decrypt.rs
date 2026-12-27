@@ -117,6 +117,9 @@ fn metadata_fallback(raphael: bool) -> Result<Option<skyward_block::fstab::Entry
 }
 
 pub fn reach_unmounted(raphael: bool) -> Result<data::Reached, String> {
+    if raphael && let Some(layout) = legacy_ice_layout(true)? {
+        return legacy_ice::reach_unmounted_ext4(layout).map_err(|error| format!("{error:#}"));
+    }
     let metadata = metadata_fallback(raphael).map_err(|error| format!("Raphael metadata: {error:#}"))?;
     with_data_keys(|keys| data::reach_unmounted_with_metadata_fallback(keys, metadata.as_ref()))
 }

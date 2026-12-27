@@ -98,6 +98,18 @@ pub fn has_userdata(layout: Layout) -> Result<bool> {
     Ok(userdata_device(layout)?.is_some())
 }
 
+/// Reach the ext4 metadata of a closed legacy ICE filesystem for repair.
+pub fn reach_unmounted_ext4(layout: Layout) -> Result<data::Reached> {
+    let (device, entry) = userdata_device(layout)?.context("legacy ICE userdata has no supported filesystem")?;
+    ensure!(entry.filesystem == "ext4", "offline legacy ICE repair requires ext4");
+    let number = skyward_block::devnum(&device)?;
+    let physical = Path::new(skyward_block::BY_NAME).join("userdata");
+    ensure!(number == skyward_block::devnum(&physical)?, "legacy ICE repair requires physical userdata");
+    ensure!(mount::points_of(number)?.is_empty() && dm::status(data::MAPPED)?.is_none() && dm::status(data::OLD_USERDATA)?.is_none(),
+        "close userdata before legacy ICE repair");
+    Ok(data::Reached::physical(device))
+}
+
 fn mount_userdata(at: &Path, writable: bool, layout: Layout) -> Result<(PathBuf, String)> {
     let (device, entry) = userdata_device(layout)?.context("userdata has no ext4 or F2FS filesystem")?;
     ensure!(!mount::is_mount_point(at)?, "{} is already mounted", at.display());

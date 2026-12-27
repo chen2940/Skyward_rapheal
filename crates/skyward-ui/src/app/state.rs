@@ -81,6 +81,7 @@ pub struct State {
     pub root: RootState,
     pub boot_discovering: bool,
     pub boot_target: Option<usize>,
+    pub multi_android: MultiAndroid,
     pub boot_switch_recovery_only: bool,
     /// What the wipe page has chosen, by place in [`WIPES`].
     pub wipe: [bool; WIPES.len()],
@@ -274,6 +275,7 @@ impl Default for State {
             root: RootState::default(),
             boot_discovering: false,
             boot_target: None,
+            multi_android: MultiAndroid::default(),
             boot_switch_recovery_only: false,
             wipe: [false; WIPES.len()],
             post_install_wipe: [false; 2],

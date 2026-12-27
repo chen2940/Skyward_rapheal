@@ -8,6 +8,16 @@ impl App {
         let l = self.state.lang;
         match action {
             Action::Open(s) => {
+                match s {
+                    Screen::MultiAndroidSource if self.screen() != Screen::Install || !self.state.multi_android.supported => return Vec::new(),
+                    Screen::MultiAndroidPlan | Screen::MultiAndroidWork | Screen::MultiAndroidLabel(_) => return Vec::new(),
+                    Screen::MultiAndroidGroup(id) if self.screen() != Screen::BootSwitch
+                        || !matches!(&self.state.multi_android.groups, Some(Ok(groups)) if groups.iter().any(|group| group.id == id)) =>
+                    {
+                        return Vec::new();
+                    }
+                    _ => {}
+                }
                 if (matches!(s, Screen::RootProvider(_)) && (self.screen() != Screen::Root || !self.state.root.android()))
                     || (s == Screen::RootModules && (self.screen() != Screen::Root || !self.state.raphael_boot_switch))
                     || s == Screen::RootModule
@@ -32,6 +42,43 @@ impl App {
                         && !self.state.auto_patch_menu && self.state.can_select_auto_patch();
                     self.top_mut().2 = Focus::Unset;
                     self.refresh();
+                }
+            }
+            Action::EditMultiAndroidLabel(target) => {
+                let multi = &self.state.multi_android;
+                let label = match (self.screen(), target) {
+                    (Screen::MultiAndroidPlan, None) => Some(multi.options.label.clone()),
+                    (Screen::MultiAndroidGroup(current), Some(id)) if current == id && multi.managed =>
+                        multi.groups.as_ref().and_then(|groups| groups.as_ref().ok())
+                            .and_then(|groups| groups.iter().find(|group| group.id == id)).map(|group| group.label.clone()),
+                    _ => None,
+                };
+                if let Some(label) = label {
+                    self.state.new_name = label.into();
+                    self.state.layer = Layer::Letters;
+                    self.open(Screen::MultiAndroidLabel(target));
+                }
+            }
+            Action::ToggleMultiAndroidActivate => {
+                if self.screen() == Screen::MultiAndroidPlan {
+                    self.state.multi_android.options.activate ^= true;
+                    self.refresh();
+                }
+            }
+            Action::MultiAndroidCapacity(data_gib) => return self.plan_multi_android(data_gib),
+            Action::RestartMultiAndroid => {
+                if self.screen() == Screen::MultiAndroidWork && self.state.multi_android.restart {
+                    return vec![Effect::Reboot(Target::Recovery)];
+                }
+            }
+            Action::ChooseMultiAndroidUpdate(id) => {
+                let screen = self.screen();
+                let multi = &mut self.state.multi_android;
+                if screen == Screen::MultiAndroidGroup(id) && multi.managed
+                    && matches!(&multi.groups, Some(Ok(groups)) if groups.iter().any(|group| group.id == id && !group.active && !group.primary))
+                {
+                    multi.update_target = Some(id);
+                    self.open(Screen::MultiAndroidSource);
                 }
             }
             Action::AutoPatchMagisk(enabled) => {
@@ -657,7 +704,13 @@ impl App {
                         self.state.folder_mut(screen).leave(scroll);
                         return vec![Effect::ReadPlace(place, path)];
                     }
-                    FileKind::File | FileKind::Link { folder: false, .. } => return self.install_file(place, path, entry.size, now),
+                    FileKind::File | FileKind::Link { folder: false, .. } => {
+                        if self.stack.iter().rev().nth(1).is_some_and(|parent| parent.0 == Screen::MultiAndroidSource) {
+                            self.choose_multi_android_package(place, path);
+                            return Vec::new();
+                        }
+                        return self.install_file(place, path, entry.size, now);
+                    }
                     FileKind::Special => unreachable!("a place lists no special files"),
                 }
             }
@@ -909,6 +962,17 @@ impl App {
                     let code = std::mem::take(&mut self.state.code);
                     return self.unlock(code);
                 }
+                Screen::MultiAndroidLabel(target) => {
+                    let label = self.state.new_name.as_str().trim().to_owned();
+                    if label.chars().count() > 40 || label.chars().any(char::is_control) {
+                        self.say(l.among("标签最多 40 个字符", "標籤最多 40 個字元", "Labels may contain up to 40 characters"), now);
+                    } else if let Some(id) = target {
+                        return vec![Effect::RenameMultiAndroid { id, label }];
+                    } else {
+                        self.state.multi_android.options.label = label;
+                        return self.back(now);
+                    }
+                }
                 // A name the folder cannot take is turned down here, in
                 // the user's words; an unchanged one leaves the page.
                 Screen::Rename | Screen::CreateFolder => {
@@ -1051,6 +1115,33 @@ impl App {
                 {
                     fx.push(Effect::BootSwitch(profile.name.clone()));
                     self.refresh();
+                }
+            }
+            Confirm::MultiAndroidInstall => {
+                let multi = &self.state.multi_android;
+                if self.screen() == Screen::MultiAndroidPlan && multi.update_target.is_none()
+                    && matches!(multi.capacity, Some(Ok(_)))
+                    && let (Some(package), Some(data_gib)) = (&multi.package, multi.data_gib)
+                    && self.state.place_open(package.place)
+                {
+                    fx.push(Effect::InstallMultiAndroid { package: package.clone(), data_gib, options: multi.options.clone() });
+                }
+            }
+            Confirm::MultiAndroidManage(delete) => {
+                let multi = &self.state.multi_android;
+                if let Screen::MultiAndroidGroup(id) = self.screen() && multi.managed
+                    && matches!(&multi.groups, Some(Ok(groups)) if groups.iter().any(|group| group.id == id && !group.active
+                        && if delete { !group.primary && groups.iter().all(|other| !other.active || other.primary) } else { group.ready }))
+                {
+                    fx.push(Effect::ManageMultiAndroid { id, delete });
+                }
+            }
+            Confirm::MultiAndroidUpdate => {
+                let multi = &self.state.multi_android;
+                if self.screen() == Screen::MultiAndroidPlan && multi.managed
+                    && let (Some(id), Some(package)) = (multi.update_target, &multi.package)
+                {
+                    fx.push(Effect::UpdateMultiAndroid { id, package: package.clone(), options: multi.options.clone() });
                 }
             }
             Confirm::SwitchLayout => {

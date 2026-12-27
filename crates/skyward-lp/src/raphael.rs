@@ -164,6 +164,45 @@ pub fn bootstrap(capacities: [u64; 2]) -> Result<Vec<u8>> {
     Ok(header)
 }
 
+/// Build an empty 1 MiB LP metadata bootstrap header for a single virtual
+/// `system` super backing device of `super_bytes` (used by multi-system
+/// dynamic ROM containers inside `userdata`).
+pub fn bootstrap_single_super(super_bytes: u64) -> Result<Vec<u8>> {
+    ensure!(super_bytes >= 64 * MIB && super_bytes % MIB == 0, "virtual super size must be a multiple of 1 MiB (>= 64 MiB)");
+    let table = Metadata {
+        geometry: Geometry { metadata_max_size: 65_536, metadata_slot_count: 2, logical_block_size: 4096 },
+        major_version: 10,
+        minor_version: 0,
+        header_flags: 0,
+        block_devices: vec![BlockDevice {
+            partition_name: "system".into(),
+            first_logical_sector: 2048,
+            alignment: MIB as u32,
+            alignment_offset: 0,
+            size: super_bytes,
+        }],
+        groups: vec![Group { name: "default".into(), maximum_size: 0 }],
+        partitions: Vec::new(),
+        damaged: Vec::new(),
+    };
+    crate::check(&table, super_bytes)?;
+    let mut header = vec![0; BOOTSTRAP_BYTES];
+    let geometry = table.geometry.encode();
+    let blob = crate::serialize(&table)?;
+    let mut place = |offset: u64, bytes: &[u8]| {
+        let start = offset as usize;
+        header[start..start + bytes.len()].copy_from_slice(bytes);
+    };
+    for offset in [crate::RESERVED_BYTES, crate::RESERVED_BYTES + crate::GEOMETRY_SIZE] {
+        place(offset, &geometry);
+    }
+    for slot in 0..table.geometry.metadata_slot_count {
+        place(table.geometry.primary_offset(slot), &blob);
+        place(table.geometry.backup_offset(slot), &blob);
+    }
+    Ok(header)
+}
+
 pub fn legacy_backing_sizes(md: &Metadata) -> bool {
     matches!(md.block_devices.as_slice(), [system, vendor]
         if md.header_flags == 0 && system.partition_name == "system" && vendor.partition_name == "vendor"

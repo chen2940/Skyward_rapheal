@@ -45,8 +45,8 @@ pub struct DeviceInfo {
     /// Installed ROM version as shown to the user.
     pub os_display_version: Option<String>,
     pub android: Option<String>,
-    /// The locale the installed system is built to start in, such as
-    /// `zh-CN`.
+    /// The running system's locale or the installed build's default, such
+    /// as `zh-CN`.
     pub locale: Option<String>,
     /// The time zone the installed system is built to start in, by its
     /// name in the tz database, such as `Asia/Shanghai`.
@@ -177,7 +177,7 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
         os_version,
         os_display_version,
         android,
-        locale: system.get("ro.product.locale"),
+        locale: system.locale(),
         time_zone: system.get(TIME_ZONE).filter(|zone| !zone.is_empty()),
         security_patch: system.get("ro.build.version.security_patch").map(|s| s.parse()).transpose()?,
         kernel: kernel_release()?,
@@ -210,6 +210,12 @@ fn hardware_names(cfg: &DeviceConfig, max_khz: Option<u32>, market_name: Option<
 /// and the one set since among the properties init keeps.
 const TIME_ZONE: &str = "persist.sys.timezone";
 
+/// The locale Android last set, and the older separate properties it used
+/// before keeping one locale tag.
+const LOCALE: &str = "persist.sys.locale";
+const LANGUAGE: &str = "persist.sys.language";
+const COUNTRY: &str = "persist.sys.country";
+
 /// Where init keeps the properties that last from one start to the next,
 /// from the top of the data partition.
 const KEPT_PROPS: &str = "property/persistent_properties";
@@ -230,11 +236,8 @@ struct KeptProp {
     value: Option<String>,
 }
 
-/// The time zone the installed system is set to, by its name in the tz
-/// database, as init keeps it in the data partition mounted at `data`. A
-/// data partition made afresh keeps none until the system has started from
-/// it.
-pub fn kept_time_zone(data: &Path) -> Result<Option<String>> {
+/// The properties init keeps in the data partition, once it is mounted.
+fn kept_properties(data: &Path) -> Result<Option<KeptProps>> {
     use prost::Message;
     let path = data.join(KEPT_PROPS);
     let bytes = match fs::read(&path) {
@@ -243,8 +246,29 @@ pub fn kept_time_zone(data: &Path) -> Result<Option<String>> {
         Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
     };
     let kept = KeptProps::decode(bytes.as_slice()).with_context(|| format!("read {} as init's kept properties", path.display()))?;
-    let zone = kept.properties.into_iter().find(|p| p.name.as_deref() == Some(TIME_ZONE)).and_then(|p| p.value);
-    Ok(zone.filter(|zone| !zone.is_empty()))
+    Ok(Some(kept))
+}
+
+fn kept_value(kept: &KeptProps, name: &str) -> Option<String> {
+    kept.properties.iter().find(|property| property.name.as_deref() == Some(name))
+        .and_then(|property| property.value.as_deref()).map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned)
+}
+
+/// The locale the installed system is set to, as init keeps it in the data
+/// partition mounted at `data`. Older Android releases kept its language and
+/// country separately.
+pub fn kept_locale(data: &Path) -> Result<Option<String>> {
+    let Some(kept) = kept_properties(data)? else { return Ok(None) };
+    Ok(kept_value(&kept, LOCALE).or_else(|| locale_parts(kept_value(&kept, LANGUAGE), kept_value(&kept, COUNTRY))))
+}
+
+/// The time zone the installed system is set to, by its name in the tz
+/// database, as init keeps it in the data partition mounted at `data`. A
+/// data partition made afresh keeps none until the system has started from
+/// it.
+pub fn kept_time_zone(data: &Path) -> Result<Option<String>> {
+    let Some(kept) = kept_properties(data)? else { return Ok(None) };
+    Ok(kept_value(&kept, TIME_ZONE))
 }
 
 /// Build properties of the system the About page describes.
@@ -289,6 +313,16 @@ impl SystemProps {
         }
     }
 
+    /// The locale Android is running in, or the one an installed system is
+    /// built to start in. Android releases and ROMs have written both a
+    /// complete locale and separate language and region properties.
+    fn locale(&self) -> Option<String> {
+        locale_value(self.get(LOCALE))
+            .or_else(|| locale_parts(self.get(LANGUAGE), self.get(COUNTRY)))
+            .or_else(|| locale_value(self.get("ro.product.locale")))
+            .or_else(|| locale_parts(self.get("ro.product.locale.language"), self.get("ro.product.locale.region")))
+    }
+
     fn display_version(&self, build: Option<&str>, android: Option<&str>) -> Option<String> {
         let read = |key| self.get(key).and_then(|value| version_text(&value).map(str::to_owned));
         for (rom, keys) in [
@@ -329,6 +363,16 @@ impl SystemProps {
         display.or_else(|| read("ro.build.id"))
             .or_else(|| android.and_then(version_text).map(str::to_owned))
     }
+}
+
+fn locale_value(value: Option<String>) -> Option<String> {
+    value.as_deref().map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned)
+}
+
+fn locale_parts(language: Option<String>, region: Option<String>) -> Option<String> {
+    let language = language.as_deref().map(str::trim).filter(|value| !value.is_empty())?;
+    let region = region.as_deref().map(str::trim).filter(|value| !value.is_empty());
+    Some(region.map_or_else(|| language.to_owned(), |region| format!("{language}-{region}")))
 }
 
 fn has_rom_prefix(value: &str, rom: &str) -> bool {
@@ -667,6 +711,19 @@ mod tests {
     }
 
     #[test]
+    fn the_system_locale_reads_complete_and_split_android_properties() {
+        let locale = |properties: &[(&str, &str)]| {
+            SystemProps::Installed(properties.iter().map(|(name, value)| (name.to_string(), value.to_string())).collect()).locale()
+        };
+        assert_eq!(locale(&[("ro.product.locale", "zh-CN")]).as_deref(), Some("zh-CN"));
+        assert_eq!(locale(&[("ro.product.locale.language", "zh"), ("ro.product.locale.region", "TW")]).as_deref(), Some("zh-TW"));
+        assert_eq!(locale(&[("ro.product.locale.language", "tr")]).as_deref(), Some("tr"));
+        assert_eq!(locale(&[(LOCALE, " vi-VN "), ("ro.product.locale", "en-US")]).as_deref(), Some("vi-VN"), "the current locale wins over the build default");
+        assert_eq!(locale(&[(LANGUAGE, "in"), (COUNTRY, "ID"), ("ro.product.locale", "en-US")]).as_deref(), Some("in-ID"), "older current properties win too");
+        assert_eq!(locale(&[("ro.product.locale", " ")]), None);
+    }
+
+    #[test]
     fn raphael_uses_the_rom_version_from_the_product_build_props() {
         let root = tempfile::tempdir().unwrap();
         let system = root.path().join("system_root");
@@ -772,19 +829,23 @@ mod tests {
     }
 
     #[test]
-    fn the_time_zone_the_system_is_set_to_is_read_from_what_init_keeps() {
+    fn the_system_locale_and_time_zone_are_read_from_what_init_keeps() {
         use prost::Message;
         let record = |name: &str, value: &str| KeptProp { name: Some(name.into()), value: Some(value.into()) };
         let data = tempfile::tempdir().unwrap();
         assert_eq!(kept_time_zone(data.path()).unwrap(), None, "a data partition made afresh");
+        assert_eq!(kept_locale(data.path()).unwrap(), None);
         let file = data.path().join(KEPT_PROPS);
         fs::create_dir_all(file.parent().unwrap()).unwrap();
-        let kept = KeptProps { properties: vec![record("persist.sys.locale", "tr-TR"), record(TIME_ZONE, "Europe/Istanbul"), record("persist.sys.timezone_confidence", "100")] };
+        let kept = KeptProps { properties: vec![record(LOCALE, "tr-TR"), record(TIME_ZONE, "Europe/Istanbul"), record("persist.sys.timezone_confidence", "100")] };
         fs::write(&file, kept.encode_to_vec()).unwrap();
+        assert_eq!(kept_locale(data.path()).unwrap().as_deref(), Some("tr-TR"));
         assert_eq!(kept_time_zone(data.path()).unwrap().as_deref(), Some("Europe/Istanbul"));
-        fs::write(&file, KeptProps { properties: vec![record("persist.sys.locale", "tr-TR"), record(TIME_ZONE, "")] }.encode_to_vec()).unwrap();
+        fs::write(&file, KeptProps { properties: vec![record(LOCALE, ""), record(LANGUAGE, "zh"), record(COUNTRY, "TW"), record(TIME_ZONE, "")] }.encode_to_vec()).unwrap();
+        assert_eq!(kept_locale(data.path()).unwrap().as_deref(), Some("zh-TW"), "older Android kept the locale in two properties");
         assert_eq!(kept_time_zone(data.path()).unwrap(), None, "a system that has set none");
         fs::write(&file, [0xff, 0xff, 0xff]).unwrap();
+        assert!(kept_locale(data.path()).is_err(), "a file that is not init's");
         assert!(kept_time_zone(data.path()).is_err(), "a file that is not init's");
     }
 

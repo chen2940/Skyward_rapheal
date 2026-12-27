@@ -2,6 +2,8 @@
 
 use crate::image::{self, Image};
 use anyhow::{Context, Result};
+#[cfg(any(target_os = "android", test))]
+use anyhow::ensure;
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::Arc;
@@ -124,6 +126,93 @@ pub(crate) fn open_zip<R: Read + Seek>(file: R) -> Result<ZipArchive<InstallerZi
     Ok(zip)
 }
 
+#[cfg(any(target_os = "android", test))]
+pub struct MultiAndroidImages<R> {
+    zip: ZipArchive<InstallerZipReader<R>>,
+    transfers: Option<[raphael::Transfer; 2]>,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl<R: Read + Seek> MultiAndroidImages<R> {
+    pub fn open(file: R) -> Result<Self> {
+        let mut zip = open_zip(file).context("open the ROM image ZIP")?;
+        ensure!(zip.index_for_name("payload.bin").is_none(), "A/B OTA payloads have no isolated partition target");
+        ensure!(!raphael::has_dynamic_ops(&zip), "dynamic OTA ZIPs need complete raw physical backing images for multi-Android");
+        let transfers = raphael::has_static_transfers(&zip).then(|| raphael::isolated_static_transfers(&mut zip)).transpose()?;
+        ensure!(transfers.is_some() || zip.index_for_name(UPDATE_BINARY).is_none(),
+            "use a full static Raphael OTA or a ZIP with complete raw partition images");
+        Ok(Self { zip, transfers })
+    }
+
+    pub fn is_static_ota(&self) -> bool {
+        self.transfers.is_some()
+    }
+
+    pub fn static_transfer_sizes(&self) -> Option<[u64; 2]> {
+        self.transfers.as_ref().map(|transfers| transfers.each_ref().map(|transfer| transfer.bytes))
+    }
+
+    fn image_member(&self, name: &str) -> Option<String> {
+        if self.zip.index_for_name(name).is_some() {
+            return Some(name.to_owned());
+        }
+        if self.is_static_ota() {
+            let member = format!("firmware-update/{name}");
+            if self.zip.index_for_name(&member).is_some() {
+                return Some(member);
+            }
+        }
+        None
+    }
+
+    pub fn has_cust_image(&self) -> bool {
+        self.image_member("cust.img").is_some()
+    }
+
+    /// Reads a full static OTA's new data in transfer-list order. Ranges
+    /// are disjoint, but may target offsets in any order.
+    pub fn with_transfer(&mut self, name: &str, limit: u64, action: impl FnOnce(&mut dyn Read, &[(u64, u64)]) -> Result<()>) -> Result<()> {
+        let transfers = self.transfers.as_ref().context("missing static OTA transfer lists")?;
+        let transfer = match name {
+            "system" => &transfers[0],
+            "vendor" => &transfers[1],
+            _ => anyhow::bail!("no static OTA transfer list for {name}"),
+        };
+        ensure!(transfer.bytes <= limit, "{name} needs {} bytes, partition has {limit} bytes", transfer.bytes);
+        let mut data = self.zip.by_name(&transfer.member)?;
+        let ranges = transfer.new_ranges().collect::<Vec<_>>();
+        let run = |input: &mut dyn Read| -> Result<()> {
+            action(input, &ranges)?;
+            let mut extra = [0; 1];
+            // Brotli's adapter checks buffered trailing input on the second EOF read.
+            ensure!(input.read(&mut extra)? == 0 && input.read(&mut extra)? == 0,
+                "transfer data exceeds the declared new ranges");
+            Ok(())
+        };
+        if transfer.brotli {
+            run(&mut brotli_decompressor::Decompressor::new(&mut data, 64 << 10))
+        } else {
+            run(&mut data)
+        }.with_context(|| format!("decode {name} from {}", transfer.member))?;
+        ensure!(data.read(&mut [0; 1])? == 0, "trailing bytes in {}", transfer.member);
+        Ok(())
+    }
+
+    pub fn with_image<T>(&mut self, name: &str, limit: u64, action: impl FnOnce(&mut dyn Read, u64) -> Result<T>) -> Result<T> {
+        let member = self.image_member(name).with_context(|| format!("missing ROM image {name}"))?;
+        let mut image = self.zip.by_name(&member)?;
+        let bytes = image.size();
+        ensure!(image.is_file() && !image.is_symlink() && bytes >= 4, "invalid image size or type for {name}");
+        ensure!(bytes <= limit, "{name} needs {bytes} bytes, partition has {limit} bytes");
+        let mut prefix = [0; 4];
+        image.read_exact(&mut prefix)?;
+        ensure!(prefix != android_sparse_image::HEADER_MAGIC.to_le_bytes(),
+            "{name} must be expanded to a raw image before installation");
+        let mut checked = prefix.as_slice().chain(image);
+        action(&mut checked, bytes).with_context(|| format!("read {name}"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Package {
     /// A file that is no zip: an image, of a kind what it holds tells, or
@@ -236,6 +325,109 @@ mod tests {
             w.write_all(data).unwrap();
         }
         w.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn multi_android_streams_only_bounded_raw_images() -> Result<()> {
+        let member = ("system.img", b"physical raw backing image".as_slice(), CompressionMethod::Deflated);
+        let mut rom = MultiAndroidImages::open(Cursor::new(zip_with(&[member])))?;
+        assert!(rom.with_image("system.img", 8, |_, _| Ok(())).is_err());
+        let image = rom.with_image("system.img", 128, |input, length| {
+            let mut read = Vec::new();
+            input.read_to_end(&mut read)?;
+            assert_eq!(read.len() as u64, length);
+            Ok(read)
+        })?;
+        assert_eq!(image, member.1);
+        let sparse = android_sparse_image::HEADER_MAGIC.to_le_bytes();
+        let mut rom = MultiAndroidImages::open(Cursor::new(zip_with(&[("system.img", &sparse, member.2)])))?;
+        assert!(rom.with_image("system.img", 128, |_, _| Ok(())).is_err());
+        assert!(MultiAndroidImages::open(Cursor::new(zip_with(&[member, (UPDATE_BINARY, b"updater", member.2)]))).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn multi_android_accepts_full_static_system_vendor_transfer_images() -> Result<()> {
+        let stored = CompressionMethod::Stored;
+        let script = (UPDATER_SCRIPT, &br#"
+            block_image_update("/dev/block/bootdevice/by-name/system", package_extract_file("system.transfer.list"), "system.new.dat", "system.patch.dat");
+            block_image_update("/dev/block/by-name/vendor", package_extract_file("vendor.transfer.list"), "vendor.new.dat.br", "vendor.patch.dat");
+        "#[..], stored);
+        let metadata = (METADATA, &b"pre-device=raphael,raphaelin\n"[..], stored);
+        let system_list = ("system.transfer.list", &b"4\n3\n0\n0\nnew 2,2,3\nzero 2,1,2\nnew 2,0,1\n"[..], stored);
+        let vendor_list = ("vendor.transfer.list", &b"4\n1\n0\n0\nnew 2,0,1\nerase 2,3,4\n"[..], stored);
+        let system_bytes = [[7; 4096], [8; 4096]].concat();
+        let system_data = ("system.new.dat", system_bytes.as_slice(), stored);
+        let vendor_data = ("vendor.new.dat.br", &b"\x1f\xff\x0f\xf8\x25\x12\xe2\xb1\x40\x20\xf7\x00\x00"[..], stored);
+        let boot = ("firmware-update/dtbo.img", &b"dtbo image"[..], stored);
+        let mut entries = [script, metadata, system_list, vendor_list, system_data, vendor_data, boot];
+        let mut rom = MultiAndroidImages::open(Cursor::new(zip_with(&entries)))?;
+        assert!(rom.is_static_ota());
+        assert_eq!(rom.static_transfer_sizes(), Some([12288, 16384]));
+        assert!(rom.with_transfer("vendor", 16383, |_, _| panic!("oversized image reached writer")).is_err());
+        let mut system = [0; 12288];
+        rom.with_transfer("system", 12288, |input, ranges| {
+            assert_eq!(ranges, &[(8192, 12288), (0, 4096)]);
+            for &(start, end) in ranges {
+                input.read_exact(&mut system[start as usize..end as usize])?;
+            }
+            Ok(())
+        })?;
+        assert_eq!(&system[..4096], &[8; 4096]);
+        assert_eq!(&system[4096..8192], &[0; 4096]);
+        assert_eq!(&system[8192..], &[7; 4096]);
+        rom.with_transfer("vendor", 16384, |input, ranges| {
+            assert_eq!(ranges, &[(0, 4096)]);
+            let mut bytes = [0; 4096];
+            input.read_exact(&mut bytes)?;
+            assert_eq!(bytes, [9; 4096]);
+            Ok(())
+        })?;
+        assert_eq!(rom.with_image("dtbo.img", 10, |_, bytes| Ok(bytes))?, 10);
+        entries[5].1 = &vendor_data.1[..8];
+        let mut truncated = MultiAndroidImages::open(Cursor::new(zip_with(&entries)))?;
+        assert!(truncated.with_transfer("vendor", 16384, |input, _| Ok(input.read_exact(&mut [0; 4096])?)).is_err());
+        entries[2].1 = b"4\n3\n0\n0\nnew 2,2,3\nzero 2,2,3\nnew 2,0,1\n";
+        assert!(MultiAndroidImages::open(Cursor::new(zip_with(&entries))).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn multi_android_reports_nested_dynamic_ota() {
+        let stored = CompressionMethod::Stored;
+        let entries = [
+            (UPDATE_BINARY, &b"updater"[..], stored),
+            ("image/dynamic_partitions_op_list", &b"remove_all_groups"[..], stored),
+            ("image/system.transfer.list", &b"4\n0\n0\n0\n"[..], stored),
+        ];
+        let error = MultiAndroidImages::open(Cursor::new(zip_with(&entries))).err().unwrap();
+        assert!(error.to_string().contains("dynamic OTA"), "{error:#}");
+    }
+
+    #[test]
+    #[ignore = "requires a locally available static Raphael OTA ZIP"]
+    fn local_static_ota_streams_system_and_vendor() -> Result<()> {
+        let path = std::env::var_os("SKYWARD_STATIC_OTA").context("set SKYWARD_STATIC_OTA")?;
+        let mut rom = MultiAndroidImages::open(std::io::BufReader::new(std::fs::File::open(path)?))?;
+        let sizes = rom.static_transfer_sizes().context("expected a static OTA")?;
+        for (name, bytes) in ["system", "vendor"].into_iter().zip(sizes) {
+            rom.with_transfer(name, bytes, |input, ranges| {
+                let mut prefix = [0; 4096];
+                for &(start, end) in ranges {
+                    let mut chunk = input.take(end - start);
+                    if start == 0 {
+                        chunk.read_exact(&mut prefix)?;
+                    }
+                    io::copy(&mut chunk, &mut io::sink())?;
+                    assert_eq!(chunk.limit(), 0, "truncated {name} extent at {start}");
+                }
+                let filesystem: &[u8; 3072] = prefix[1024..].try_into().unwrap();
+                assert!(skyward_block::probe::android_filesystem(filesystem)?.is_some_and(|(_, size)| size <= bytes), "{name}");
+                eprintln!("{name}: {bytes} bytes");
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     #[test]

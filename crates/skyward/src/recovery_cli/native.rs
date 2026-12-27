@@ -30,6 +30,11 @@ enum Operation {
     Update { zip: Option<PathBuf> },
     /// Write an image to a partition supported by the installer and verify the write.
     Flash { partition: String, image: PathBuf },
+    /// Manage boot profiles for systems already installed on Raphael.
+    BootProfile {
+        #[command(subcommand)]
+        command: BootProfileCommand,
+    },
     /// Save the selected groups and partition images in a Skyward backup.
     Backup {
         #[arg(long = "to", value_enum, default_value = "internal")]
@@ -62,6 +67,16 @@ enum Operation {
         #[command(flatten)]
         selection: BackupSelection,
     },
+}
+
+#[derive(Subcommand, Deserialize, Serialize)]
+pub(crate) enum BootProfileCommand {
+    /// List profiles and identify the currently installed boot payload.
+    List,
+    /// Import boot.img and optional dtbo.img and SHA256SUMS from a directory.
+    Import { name: String, directory: PathBuf },
+    /// Save the device's current boot and dtbo partitions before switching.
+    Save { name: String },
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, ValueEnum)]
@@ -124,8 +139,8 @@ fn parse_backup_name(name: &str) -> Result<String> {
 
 #[cfg(target_os = "android")]
 pub(super) fn matches(args: &[&str]) -> bool {
-    matches!(args, ["about" | "set" | "update" | "flash" | "backup" | "restore", ..]
-        | ["help", "about" | "set" | "update" | "flash" | "backup" | "restore", ..])
+    let command = if let ["help", rest @ ..] = args { rest } else { args };
+    matches!(command, ["about" | "set" | "update" | "flash" | "boot-profile" | "backup" | "restore", ..])
 }
 
 #[cfg(target_os = "android")]
@@ -137,6 +152,7 @@ pub(super) fn parse(args: &[&str]) -> Result<Action> {
         Operation::Update { zip: Some(zip) } => Action::UpdateLocal { zip },
         Operation::Update { zip: None } => Action::UpdateCheck,
         Operation::Flash { partition, image } => Action::Flash { partition: volume_name(&partition)?.into(), image },
+        Operation::BootProfile { command } => Action::BootProfile(command),
         Operation::Backup { name, location, selection, compress, raw_images, password_stdin } => Action::Backup {
             name, location, selection, compress, raw_images, password: password(password_stdin)?,
         },

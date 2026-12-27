@@ -10,6 +10,7 @@ use skyward_block::erase;
 use skyward_block::fsck::{self, Fixed};
 use skyward_block::fstab::{self, Entry};
 use skyward_block::{mount, probe};
+use std::io::Write;
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
 
@@ -19,6 +20,14 @@ pub enum Task {
     Filesystem { part: Part, format: Option<String>, raphael: bool, wifi: Option<crate::wlan::Interlock> },
     SwitchLayout { current: Box<skyward_config::DeviceConfig>, change: LayoutChange, wifi: Option<crate::wlan::Interlock> },
     BootSwitch { current: Box<skyward_config::DeviceConfig>, root: PathBuf, target: skyward_ui::app::BootProfile, allow_write: bool },
+    BootProfile { root: PathBuf, command: crate::recovery_cli::BootProfileCommand },
+    MultiAndroidPreflight { input: PathBuf, package: skyward_ui::app::MultiAndroidPackage, data_gib: u64 },
+    InstallMultiAndroid {
+        cfg: Box<skyward_config::DeviceConfig>, input: PathBuf, from_data: bool, data_gib: u64,
+        options: skyward_ui::app::MultiAndroidOptions,
+    },
+    ManageMultiAndroid { cfg: Box<skyward_config::DeviceConfig>, id: [u8; 16], delete: bool },
+    UpdateMultiAndroid { cfg: Box<skyward_config::DeviceConfig>, id: [u8; 16], input: PathBuf, options: skyward_ui::app::MultiAndroidOptions },
 }
 
 pub enum LayoutChange {
@@ -63,6 +72,15 @@ pub enum Event {
     LayoutBlocked,
     GptAlreadyStock,
     BootSwitchBlocked,
+    BootProfile(Result<String, String>),
+    MultiAndroidStage(skyward_ui::app::MultiAndroidProgress),
+    MultiAndroidOutput(String),
+    MultiAndroidDone { outcome: Result<(), String>, gpt: bool },
+    MultiAndroidPreflight {
+        package: skyward_ui::app::MultiAndroidPackage,
+        data_gib: u64,
+        outcome: Result<skyward_ui::app::MultiAndroidCapacity, String>,
+    },
     /// Every partition has ended, or the work stopped before them.
     Done(Result<(), Stop>),
 }
@@ -94,6 +112,38 @@ impl Worker {
                             if recovery_only { tell(Event::BootSwitchBlocked); }
                             Stop::Failed(said(&error))
                         })
+                }
+                Task::BootProfile { root, command } => {
+                    let result = crate::raphael_boot::profile_command(&root, command).map_err(|error| said(&error));
+                    tell(Event::BootProfile(result));
+                    return;
+                }
+                Task::MultiAndroidPreflight { input, package, data_gib } => {
+                    let outcome = crate::raphael_resize::multi_android_preflight(&input, data_gib).map_err(|error| {
+                        let error = said(&error);
+                        let _ = skyward_sys::kmsg(&format!("multi-Android preflight for {} ({data_gib} GiB):\n{error}", input.display()));
+                        error
+                    });
+                    tell(Event::MultiAndroidPreflight { package, data_gib, outcome });
+                    return;
+                }
+                Task::InstallMultiAndroid { cfg, input, from_data, data_gib, options } => {
+                    multi_android_install(&mut tell, true, |report| {
+                        crate::raphael_resize::multi_system::install(&cfg, &input, from_data, data_gib, options, report)
+                    });
+                    return;
+                }
+                Task::ManageMultiAndroid { cfg, id, delete } => {
+                    let outcome = crate::raphael_resize::multi_system::manage(&cfg, id, delete, |stage| tell(Event::MultiAndroidStage(stage)));
+                    tell(Event::MultiAndroidDone { outcome: outcome.map_err(|error| said(&error)), gpt: true });
+                    return;
+                }
+                Task::UpdateMultiAndroid { cfg, id, input, options } => {
+                    let gpt = options.activate;
+                    multi_android_install(&mut tell, gpt, |report| {
+                        crate::raphael_resize::multi_system::update(&cfg, id, &input, options, report)
+                    });
+                    return;
                 }
                 Task::SwitchLayout { current, change, wifi } => {
                     let guard = match crate::wlan::pause_for(wifi.as_ref(), "layout-switch") {
@@ -150,6 +200,37 @@ impl Worker {
     pub fn events(&self) -> Vec<Event> {
         self.worker.events()
     }
+}
+
+fn multi_android_install(
+    tell: &mut impl FnMut(Event), gpt: bool,
+    run: impl FnOnce(&mut dyn FnMut(crate::raphael_resize::multi_system::InstallEvent)) -> Result<()>,
+) {
+    use crate::raphael_resize::multi_system::InstallEvent;
+    let mut log = std::fs::File::create(skyward_install::SCRIPT_LOG).ok();
+    let mut report = |event| {
+        let output = match event {
+            InstallEvent::Progress(stage) => {
+                tell(Event::MultiAndroidStage(stage));
+                stage.output()
+            }
+            InstallEvent::Output(output) => Some(output),
+        };
+        if let Some(output) = output {
+            for line in output.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                if let Some(log) = &mut log {
+                    let _ = writeln!(log, "{line}");
+                }
+                tell(Event::MultiAndroidOutput(line.to_owned()));
+            }
+        }
+    };
+    let outcome = run(&mut report).map_err(|error| {
+        let output = said(&error);
+        report(InstallEvent::Output(output.clone()));
+        output
+    });
+    tell(Event::MultiAndroidDone { outcome, gpt });
 }
 
 /// Why something failed, as the page shows it.

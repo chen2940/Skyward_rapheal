@@ -64,6 +64,24 @@ pub fn make(device: &Path, filesystem: &str, extras: &[String], casefold: bool) 
     prepare(device, filesystem, extras, casefold)?.make()
 }
 
+/// Like [`make`], but instructs `mke2fs`/`make_f2fs` not to issue `BLKDISCARD`.
+/// Used when formatting loop-backed `Area` containers so the kernel loop driver
+/// does not punch sparse holes (`FALLOC_FL_PUNCH_HOLE`) into the backing file.
+pub fn make_no_discard(device: &Path, filesystem: &str, extras: &[String], casefold: bool) -> Result<()> {
+    let mut prepared = prepare(device, filesystem, extras, casefold)?;
+    let insert_at = prepared.args.iter().position(|a| a == device.to_string_lossy().as_ref()).unwrap_or(prepared.args.len());
+    match filesystem {
+        "ext4" => {
+            prepared.args.splice(insert_at..insert_at, ["-E".to_string(), "nodiscard".to_string()]);
+        }
+        "f2fs" => {
+            prepared.args.splice(insert_at..insert_at, ["-t".to_string(), "0".to_string()]);
+        }
+        _ => {}
+    }
+    prepared.make()
+}
+
 pub struct PreparedFormat {
     tool: tools::Tool,
     args: Vec<String>,

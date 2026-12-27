@@ -142,7 +142,7 @@ impl App {
 
     pub(super) fn typing_line(&self) -> Option<LineTarget> {
         match self.screen() {
-            Screen::Rename | Screen::CreateFolder => Some(LineTarget::Rename),
+            Screen::Rename | Screen::CreateFolder | Screen::MultiAndroidLabel(_) => Some(LineTarget::Rename),
             Screen::Search => Some(LineTarget::Search),
             Screen::WlanPassword => Some(LineTarget::WlanPassword),
             Screen::WlanAdd => match self.state.adding.as_ref()?.field {
@@ -156,7 +156,7 @@ impl App {
 
     pub(super) fn line_mut(&mut self, target: LineTarget) -> Option<&mut Line> {
         match (self.screen(), target) {
-            (Screen::Rename | Screen::CreateFolder, LineTarget::Rename) => Some(&mut self.state.new_name),
+            (Screen::Rename | Screen::CreateFolder | Screen::MultiAndroidLabel(_), LineTarget::Rename) => Some(&mut self.state.new_name),
             (Screen::Search, LineTarget::Search) => Some(&mut self.state.search),
             (Screen::WlanAdd, LineTarget::WlanName) => Some(&mut self.state.adding.as_mut()?.name),
             (Screen::WlanAdd | Screen::WlanPassword, LineTarget::WlanPassword) => Some(&mut self.state.password),

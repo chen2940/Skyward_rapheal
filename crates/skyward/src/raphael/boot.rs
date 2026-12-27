@@ -18,6 +18,7 @@ const IMAGES: [&str; 2] = ["boot.img", "dtbo.img"];
 const LIMITS: [u64; 2] = [128 << 20, 32 << 20];
 const MANIFEST: &str = "SHA256SUMS";
 const INDEX: &str = "index.json";
+const MANAGED: &str = ".profiles";
 const CONFIG_LIMIT: u64 = 64 << 10;
 type Images = [Option<Vec<u8>>; 2];
 type DigestBytes = [u8; 32];
@@ -101,7 +102,7 @@ fn inspect(dir: &Path) -> Result<(bool, Option<[Option<DigestBytes>; 2]>)> {
 fn profile_name(name: &str) -> bool {
     use std::path::Component;
     let mut parts = Path::new(name).components();
-    !name.starts_with('.') && !name.contains(['/', '\\']) && !name.chars().any(char::is_control)
+    profile_label(name) && !name.starts_with('.') && !name.contains(['/', '\\'])
         && matches!(parts.next(), Some(Component::Normal(part)) if part == name) && parts.next().is_none()
 }
 
@@ -142,12 +143,11 @@ struct Candidate {
 struct Catalog {
     candidates: Vec<Candidate>,
     index_dir: PathBuf,
-    revision: Option<DigestBytes>,
+    demo: bool,
 }
 
 impl Catalog {
     fn selected(&self, profile: &BootProfile) -> Result<&Candidate> {
-        ensure!(self.revision == profile.revision, "boot configuration changed; reopen the boot menu");
         self.candidates.iter().find(|candidate| candidate.profile == *profile)
             .context("profile changed; reopen the boot menu to review it")
     }
@@ -213,18 +213,127 @@ fn setboot(data: &Path, stop: &AtomicBool) -> Result<Option<Catalog>> {
         }
     }
     if demo { candidates.clear(); }
-    Ok(Some(Catalog { candidates, index_dir, revision }))
+    Ok(Some(Catalog { candidates, index_dir, demo }))
 }
 
 fn catalog(data: &Path, legacy: &Path, stop: &AtomicBool) -> Result<Option<Catalog>> {
-    if let Some(catalog) = setboot(data, stop)? { return Ok(Some(catalog)); }
-    Ok(discover(legacy, stop)?.map(|candidates| Catalog { candidates, index_dir: legacy.to_owned(), revision: None }))
+    let mut catalog = match setboot(data, stop)? {
+        Some(catalog) => catalog,
+        None => {
+            let Some(candidates) = discover(legacy, stop)? else { return Ok(None) };
+            Catalog { candidates, index_dir: legacy.to_owned(), demo: false }
+        }
+    };
+    if !catalog.demo && let Some(managed) = discover(&legacy.join(MANAGED), stop)? {
+        for candidate in managed {
+            if !catalog.candidates.iter().any(|item| item.profile.name == candidate.profile.name) {
+                catalog.candidates.push(candidate);
+            }
+        }
+    }
+    Ok(Some(catalog))
 }
 
 fn legacy_candidate(dir: &Path, name: String) -> Result<Candidate> {
     let (with_dtbo, hashes) = inspect(dir)?;
-    Ok(Candidate { profile: BootProfile { name, with_dtbo, revision: None }, hashes,
+    let revision = hashes.map(|hashes| {
+        let mut digest = Sha256::new();
+        digest.update(b"Skyward boot profile v1\0");
+        for hash in hashes.into_iter().flatten() {
+            digest.update(hash);
+        }
+        digest.finalize().into()
+    });
+    Ok(Candidate { profile: BootProfile { name, with_dtbo, revision }, hashes,
         paths: [Some(dir.join(IMAGES[0])), with_dtbo.then(|| dir.join(IMAGES[1]))] })
+}
+
+fn save_profile(data: &Path, root: &Path, name: &str, mut files: [Option<(File, u64)>; 2],
+    expected: [Option<DigestBytes>; 2],
+) -> Result<PathBuf> {
+    ensure!(profile_name(name), "invalid boot profile name {name:?}");
+    ensure!(files[0].is_some(), "a boot profile needs boot.img");
+    fs::create_dir_all(root)?;
+    ensure!(fs::symlink_metadata(root)?.is_dir(), "invalid Boot directory");
+    let existing = catalog(data, root, &AtomicBool::new(false))?.context("boot catalog is unavailable")?;
+    ensure!(!existing.demo, "setboot demo mode is active");
+    ensure!(!existing.candidates.iter().any(|item| item.profile.name == name), "boot profile {name:?} already exists");
+
+    let managed = root.join(MANAGED);
+    match fs::create_dir(&managed) {
+        Ok(()) => File::open(root)?.sync_all()?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            ensure!(fs::symlink_metadata(&managed)?.is_dir(), "invalid boot profile directory");
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let dest = managed.join(name);
+    match fs::symlink_metadata(&dest) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+        Ok(_) => anyhow::bail!("boot profile {name:?} already exists"),
+    }
+    let stage = tempfile::Builder::new().prefix(".import-").tempdir_in(&managed)?;
+    let mut manifest = File::create(stage.path().join(MANIFEST))?;
+    for (index, input) in files.iter_mut().enumerate() {
+        let Some((input, size)) = input else { continue };
+        let image = IMAGES[index];
+        let mut output = OpenOptions::new().read(true).write(true).create_new(true).open(stage.path().join(image))?;
+        ensure!(io::copy(&mut input.take(*size), &mut output)? == *size, "short read: {image}");
+        output.sync_all()?;
+        let hash = read_back(&mut output, *size)?;
+        let original = match expected[index] {
+            Some(hash) => hash,
+            None => read_back(input, *size)?,
+        };
+        ensure!(hash == original, "checksum mismatch: {image}");
+        writeln!(manifest, "{}  {image}", hex::encode(hash))?;
+    }
+    manifest.sync_all()?;
+    File::open(stage.path())?.sync_all()?;
+    fs::rename(stage.path(), &dest).with_context(|| format!("publish boot profile {name:?}"))?;
+    File::open(&managed)?.sync_all()?;
+    Ok(dest)
+}
+
+fn import_profile(data: &Path, root: &Path, name: &str, source: &Path) -> Result<PathBuf> {
+    let (with_dtbo, hashes) = inspect(source)?;
+    let files = [Some(regular(&source.join(IMAGES[0]), LIMITS[0])?),
+        with_dtbo.then(|| regular(&source.join(IMAGES[1]), LIMITS[1])).transpose()?];
+    save_profile(data, root, name, files, hashes.unwrap_or_default())
+}
+
+#[cfg(target_os = "android")]
+pub(crate) fn profile_command(root: &Path, command: crate::recovery_cli::BootProfileCommand) -> Result<String> {
+    use crate::recovery_cli::BootProfileCommand;
+    use std::fmt::Write as _;
+
+    let data = Path::new("/data");
+    let stop = AtomicBool::new(false);
+    let path = match command {
+        BootProfileCommand::List => {
+            let Some(catalog) = catalog(data, root, &stop)? else { return Ok("No boot profiles".into()) };
+            if catalog.candidates.is_empty() {
+                return Ok("No boot profiles".into());
+            }
+            let (mut devices, sizes) = open_partitions(false)?;
+            let index = Index::read(&catalog.index_dir);
+            let current = identify(&catalog.candidates, &index, &mut devices, sizes, &stop)?;
+            let mut output = format!("Current: {}\n", current.as_deref().unwrap_or("unknown"));
+            for candidate in catalog.candidates {
+                let payload = if candidate.profile.with_dtbo { "boot, dtbo" } else { "boot" };
+                writeln!(output, "{}\t{payload}", candidate.profile.name)?;
+            }
+            return Ok(output.trim_end().to_owned());
+        }
+        BootProfileCommand::Import { name, directory } => import_profile(data, root, &name, &directory)?,
+        BootProfileCommand::Save { name } => {
+            let ([boot, dtbo], sizes) = open_partitions(false)?;
+            ensure!(sizes == LIMITS, "unexpected Raphael boot/dtbo partition sizes");
+            save_profile(data, root, &name, [Some((boot, sizes[0])), Some((dtbo, sizes[1]))], [None; 2])?
+        }
+    };
+    Ok(path.display().to_string())
 }
 
 fn discover(root: &Path, stop: &AtomicBool) -> Result<Option<Vec<Candidate>>> {
@@ -342,6 +451,14 @@ pub(crate) fn flash(device: &mut File, mut source: impl Read, len: u64, expected
     Ok(())
 }
 
+#[cfg(target_os = "android")]
+fn open_partitions(writable: bool) -> Result<([File; 2], [u64; 2])> {
+    let paths = NAMES.map(partition);
+    let sizes = [skyward_block::size_bytes(&paths[0])?, skyward_block::size_bytes(&paths[1])?];
+    let open = |path| OpenOptions::new().read(true).write(writable).open(path);
+    Ok(([open(&paths[0])?, open(&paths[1])?], sizes))
+}
+
 fn snapshot(devices: &mut [File; 2], sizes: [u64; 2], images: &Images, scratch: &Path) -> Result<(tempfile::TempDir, [Option<DigestBytes>; 2])> {
     let stage = tempfile::Builder::new().prefix("skyward-boot-rollback-").tempdir_in(scratch)?;
     let mut hashes = [None; 2];
@@ -436,6 +553,68 @@ mod tests {
         let boot_only = package(root.path(), "XNU", &images[..1], false);
         let candidate = legacy_candidate(&boot_only, "XNU".into()).unwrap();
         assert_eq!(load(&candidate, LIMITS).unwrap(), [Some(images[0].clone()), None]);
+    }
+
+    #[test]
+    fn import_emits_a_verified_profile_alongside_setboot_and_rejects_partial_imports() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data = temp.path().canonicalize()?;
+        let root = data.join("Boot");
+        let setboot = data.join("setboot");
+        fs::create_dir(&setboot)?;
+        fs::write(setboot.join("boot.img"), b"old")?;
+        let config = setboot.join("file.txt");
+        let settings = "Existing|setboot/boot.img\n";
+        fs::write(&config, settings)?;
+        let images = test_images();
+        let source = package(&data, "incoming", &images, true);
+        let dest = import_profile(&data, &root, "Secondary", &source)?;
+        assert_eq!(fs::read_to_string(&config)?, settings);
+        let stop = AtomicBool::new(false);
+        let listed = catalog(&data, &root, &stop)?.unwrap();
+        assert_eq!(listed.candidates.iter().map(|item| item.profile.name.as_str()).collect::<Vec<_>>(), ["Existing", "Secondary"]);
+        let profile = listed.candidates[1].profile.clone();
+        assert_eq!(load(listed.selected(&profile)?, LIMITS)?, images.map(Some));
+        assert!(import_profile(&data, &root, "Existing", &source).is_err());
+        assert!(import_profile(&data, &root, "Secondary", &source).is_err());
+        fs::write(source.join(IMAGES[0]), b"changed")?;
+        assert!(import_profile(&data, &root, "Broken", &source).is_err());
+        assert_eq!(fs::read_dir(root.join(MANAGED))?.count(), 1);
+        fs::write(dest.join(MANIFEST), fs::read(source.join(MANIFEST))?.into_iter().map(|byte| {
+            if byte == b'a' { b'b' } else { byte }
+        }).collect::<Vec<_>>())?;
+        assert!(catalog(&data, &root, &stop)?.unwrap().selected(&profile).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn saved_boot_pair_round_trips_through_the_switch_writer() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data = temp.path();
+        let root = data.join("Boot");
+        let images = test_images();
+        let sizes = images.each_ref().map(|image| image.len() as u64);
+        let paths = NAMES.map(|name| data.join(name));
+        for (path, image) in paths.iter().zip(&images) {
+            fs::write(path, image)?;
+        }
+        let files = [Some((File::open(&paths[0])?, sizes[0])), Some((File::open(&paths[1])?, sizes[1]))];
+        save_profile(data, &root, "Primary", files, [None; 2])?;
+        let catalog = catalog(data, &root, &AtomicBool::new(false))?.unwrap();
+        let payload = load(&catalog.candidates[0], sizes)?;
+        for (path, size) in paths.iter().zip(sizes) {
+            File::create(path)?.set_len(size)?;
+        }
+        let open = |path| OpenOptions::new().read(true).write(true).open(path);
+        let mut devices = [open(&paths[0])?, open(&paths[1])?];
+        let (backup, hashes) = snapshot(&mut devices, sizes, &payload, data)?;
+        apply(&mut devices, sizes, payload, backup.path(), hashes, |file, image| {
+            flash(file, image, image.len() as u64, Sha256::digest(image).into())
+        }, || Ok(())).map_err(|(error, _)| error)?;
+        for (path, image) in paths.iter().zip(images) {
+            assert_eq!(fs::read(path)?, image);
+        }
+        Ok(())
     }
 
     #[test]
@@ -636,9 +815,7 @@ impl Scanner {
                 let Some(catalog) = &catalog else { return Ok(None); };
                 let root = &catalog.index_dir;
                 let current = if candidates.is_empty() { None } else {
-                    let paths = NAMES.map(partition);
-                    let mut devices = [File::open(&paths[0])?, File::open(&paths[1])?];
-                    let sizes = [skyward_block::size_bytes(&paths[0])?, skyward_block::size_bytes(&paths[1])?];
+                    let (mut devices, sizes) = open_partitions(false)?;
                     identify(candidates, &index, &mut devices, sizes, &cancelled)?
                 };
                 if current != index.current {
@@ -678,18 +855,21 @@ pub fn switch(cfg: &skyward_config::DeviceConfig, root: &Path, target: &BootProf
         ensure!(supported(cfg), "only unslotted Raphael with separate recovery is supported");
         let catalog = catalog(Path::new("/data"), root, &AtomicBool::new(false))?.context("no boot catalog")?;
         let candidate = catalog.selected(target)?;
-        let paths = NAMES.map(partition);
-        let sizes = [skyward_block::size_bytes(&paths[0])?, skyward_block::size_bytes(&paths[1])?];
+        let (mut installed, sizes) = open_partitions(false)?;
         ensure!(sizes == LIMITS, "unexpected Raphael boot/dtbo partition sizes");
         let images = load(candidate, sizes)?;
-        let mut installed = [File::open(&paths[0])?, File::open(&paths[1])?];
         if installed_images_match(&mut installed, &images)? {
+            let _guard = INDEX_WRITE.lock().unwrap();
+            let index = Index { current: Some(target.name.clone()), last: Some(target.name.clone()) };
+            if Index::read(&catalog.index_dir) != index && let Err(error) = index.save(&catalog.index_dir) {
+                let _ = skyward_sys::kmsg(&format!("Boot index: {error:#}"));
+            }
             return Ok(None);
         }
         ensure!(allow_write, "installed boot images changed; reopen the boot menu to switch targets");
         ensure!(crate::raphael_layout::battery_ready()?, "at least 40% battery or a connected charger is required to flash Boot");
-        let open = |path| OpenOptions::new().read(true).write(true).open(path);
-        Ok(Some(([open(&paths[0])?, open(&paths[1])?], sizes, images, catalog.index_dir)))
+        let (devices, _) = open_partitions(true)?;
+        Ok(Some((devices, sizes, images, catalog.index_dir)))
     };
     let Some((mut devices, sizes, images, root)) = prepare().map_err(|e| (e, false))? else {
         return Ok(());

@@ -10,6 +10,34 @@ use anyhow::{ensure, Context, Result};
 use skyward_ui::app::{Effect, PartKind, Place, Screen, Target};
 
 impl Pages<'_> {
+    pub(super) fn read_multi_android_groups(&mut self) {
+        let groups = crate::raphael_resize::multi_android_groups();
+        self.app.state.multi_android.managed = groups.as_ref().is_ok_and(|(_, managed)| *managed);
+        self.app.set_multi_android_groups(groups.map(|(groups, _)| groups).map_err(|error| format!("{error:#}")));
+    }
+
+    pub(super) fn start_multi_android(&mut self, task: partwork::Task, now: u64) -> Result<()> {
+        let release_storage = !matches!(task, partwork::Task::UpdateMultiAndroid { .. });
+        let switch_after = match &task {
+            partwork::Task::InstallMultiAndroid { options, .. } | partwork::Task::UpdateMultiAndroid { options, .. } => options.activate,
+            _ => false,
+        };
+        if let Some(reason) = self.preflight_op(OpSpec {
+            name: "multi-android",
+            release_storage,
+            require_storage_open: false,
+            require_rom_ready: true,
+            protect_old_userdata: true,
+            min_battery_40: true,
+            mtp: MtpRelease::Stop,
+        }, now)? {
+            anyhow::bail!("{reason}");
+        }
+        self.part_worker = Some(partwork::Worker::start(task)?);
+        self.layout_restart_required = true;
+        self.app.multi_android_started(switch_after);
+        Ok(())
+    }
     pub(super) fn start_post_install_patch(
         &mut self, baseline: AutoPatchBaseline, outcome: skyward_install::Outcome, now: u64,
     ) {
@@ -300,6 +328,10 @@ impl Pages<'_> {
     }
 
     pub(super) fn can_leave_for(&mut self, target: Target, now: u64) -> Result<bool> {
+        if self.cli_boot_profile.is_some() {
+            self.app.report(self.raphael_partition_notice(), now);
+            return Ok(false);
+        }
         if self.root_module_write_active {
             let l = self.app.state.lang;
             self.app.report(l.among("模块操作尚未完成。", "模組操作尚未完成。", "Module changes are still being saved."), now);

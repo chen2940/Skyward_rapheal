@@ -3,10 +3,11 @@
 //! more, and a network that wants a login in a browser first answers in
 //! its stead, most often sending on to its login page.
 
-use crate::dns;
+use crate::{dns, http};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use ureq::http::Uri;
 
@@ -40,11 +41,36 @@ impl std::fmt::Display for Reach {
     }
 }
 
-/// Ask `page`, a plain HTTP address, looking its host up in `servers`.
+/// Ask the HTTP probe first so a captive portal can answer. If that fails,
+/// try the same endpoint over HTTPS and require a verified 204 response.
 pub fn probe(page: &str, servers: &[Ipv4Addr]) -> Reach {
-    match answer(page, servers) {
+    probe_with_https(page, servers, |url| {
+        let agent = http::agent(Arc::new(Mutex::new(servers.to_vec())));
+        agent.get(url)
+            .config()
+            .max_redirects(0)
+            .timeout_global(Some(WAIT))
+            .build()
+            .call()
+            .with_context(|| format!("ask {url}"))
+            .and_then(|response| {
+                ensure!(response.status() == 204, "{url} answered {}", response.status().as_u16());
+                Ok(())
+            })
+    })
+}
+
+fn probe_with_https(page: &str, servers: &[Ipv4Addr], confirm: impl FnOnce(&str) -> Result<()>) -> Reach {
+    let reach = match answer(page, servers) {
         Ok((code, location)) => judge(page, code, location),
         Err(e) => Reach::Offline(format!("{e:#}")),
+    };
+    match (reach, page.strip_prefix("http://")) {
+        (Reach::Offline(why), Some(endpoint)) => match confirm(&format!("https://{endpoint}")) {
+            Ok(()) => Reach::Online,
+            Err(error) => Reach::Offline(format!("{why}; HTTPS check failed: {error:#}")),
+        },
+        (reach, _) => reach,
     }
 }
 
@@ -71,9 +97,11 @@ fn answer(page: &str, servers: &[Ipv4Addr]) -> Result<(u16, Option<String>)> {
     let mut tried = Vec::new();
     for address in dns::lookup(host, servers)? {
         let at = SocketAddr::new(IpAddr::V4(address), port);
-        match TcpStream::connect_timeout(&at, WAIT) {
-            Ok(stream) => return ask(stream, authority, path).with_context(|| format!("ask {page} at {at}")),
-            Err(e) => tried.push(format!("{at}: {e}")),
+        match TcpStream::connect_timeout(&at, WAIT).context("connect")
+            .and_then(|stream| ask(stream, authority, path))
+        {
+            Ok(answer) => return Ok(answer),
+            Err(error) => tried.push(format!("{at}: {error:#}")),
         }
     }
     Err(anyhow!("could not reach {host}: {}", tried.join("; ")))
@@ -145,9 +173,19 @@ mod tests {
     }
 
     #[test]
+    fn https_can_confirm_reachability_after_the_http_connection_closes() {
+        let page = gateway("");
+        let reach = probe_with_https(&page, &[], |url| {
+            assert_eq!(url, page.replacen("http://", "https://", 1));
+            Ok(())
+        });
+        assert_eq!(reach, Reach::Online);
+    }
+
+    #[test]
     fn a_network_that_wants_a_login_sends_on_to_its_page() {
         let page = gateway("HTTP/1.1 302 Moved Temporarily\r\nCache-Control: no-cache\r\nLocation: http://192.168.64.254:2060/redirect/?pip=192.168.72.76\r\n\r\n");
-        let login = probe(&page, &[]);
+        let login = probe_with_https(&page, &[], |_| panic!("the HTTP response identified a captive portal"));
         assert_eq!(login, Reach::Login(Some("http://192.168.64.254:2060/redirect/?pip=192.168.72.76".into())), "the head is read as it ends, the rest not waited for");
     }
 

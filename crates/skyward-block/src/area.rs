@@ -103,13 +103,14 @@ fn unhex(id: &str) -> Result<[u8; 16]> {
 
 #[cfg(target_os = "android")]
 mod sys {
-    use super::{Area, HEADER};
-    use crate::dm;
+    use super::{Area, HEADER, SECTOR};
+    use crate::dm::{self, Target};
+    use crate::loopdev;
     use anyhow::{bail, ensure, Context, Result};
     use std::fs::{self, File, OpenOptions};
     use std::io::{ErrorKind, Write};
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
 
     const F2FS_MAGIC: i64 = 0xF2F5_2010;
@@ -227,6 +228,45 @@ mod sys {
         Ok(out)
     }
 
+    /// Fill any sparse holes or unwritten extents in `f` (up to `size` bytes)
+    /// with zeros so that `FS_IOC_FIEMAP` sees contiguous, allocated physical
+    /// blocks across `0..size`.
+    fn fill_holes(f: &File, size: u64) -> Result<()> {
+        let mut buf = vec![0u8; FIEMAP_LEN + MAX_EXTENTS * EXTENT_LEN];
+        buf[8..16].copy_from_slice(&u64::MAX.to_ne_bytes());
+        buf[16..20].copy_from_slice(&FIEMAP_FLAG_SYNC.to_ne_bytes());
+        buf[24..28].copy_from_slice(&(MAX_EXTENTS as u32).to_ne_bytes());
+        ioctl(f, FS_IOC_FIEMAP, buf.as_mut_ptr() as *mut libc::c_void).context("scan file holes")?;
+        let u64_at = |at: usize| u64::from_ne_bytes(buf[at..at + 8].try_into().expect("eight bytes"));
+        let u32_at = |at: usize| u32::from_ne_bytes(buf[at..at + 4].try_into().expect("four bytes"));
+        let count = u32_at(20) as usize;
+        let zeros = vec![0u8; 1 << 20];
+        let write_zero_range = |mut at: u64, end: u64| -> Result<()> {
+            while at < end {
+                let n = (end - at).min(zeros.len() as u64) as usize;
+                f.write_all_at(&zeros[..n], at).with_context(|| format!("fill hole at {at}"))?;
+                at += n as u64;
+            }
+            Ok(())
+        };
+        let mut next_logical = 0u64;
+        for k in 0..count {
+            let at = FIEMAP_LEN + k * EXTENT_LEN;
+            let (logical, length, flags) = (u64_at(at), u64_at(at + 16), u32_at(at + 40));
+            if logical > next_logical {
+                write_zero_range(next_logical, logical.min(size))?;
+            }
+            if flags & UNFIT != 0 {
+                write_zero_range(logical, (logical + length).min(size))?;
+            }
+            next_logical = (logical + length).min(size);
+        }
+        if next_logical < size {
+            write_zero_range(next_logical, size)?;
+        }
+        Ok(())
+    }
+
     /// Whether f2fs holds the file's blocks where they are: the file is
     /// pinned, and no block of it has been moved.
     fn pinned(f: &File) -> Result<bool> {
@@ -305,22 +345,28 @@ mod sys {
             let (partition, raw) = partition_under(&block_name((libc::major(dev) as u32, libc::minor(dev) as u32))?)?;
             let area = Area { partition, file: path.to_path_buf(), id: super::new_id()?, size, extents };
             area.pieces(0, size)?;
+            // Write the 4 KiB header through the file first (before locking
+            // FS_IMMUTABLE_FL). On unencrypted directories like /data/skyward
+            // this lands directly at extents[0].0 without needing dm-linear
+            // while /data is mounted on the raw partition (which returns EBUSY).
+            f.write_all_at(&area.header()?, 0).with_context(|| format!("write the header of {}", path.display()))?;
+            f.sync_all().with_context(|| format!("sync the header of {}", path.display()))?;
             set_flags(&f, flags(&f)? | FS_IMMUTABLE_FL)?;
             let device = Path::new(crate::BY_NAME).join(&area.partition);
             ensure!(crate::devnum(&device)? == raw, "{} is not the partition under {}", device.display(), path.display());
-            // Written through a device of its own, as everything in the
-            // area is: a kernel may keep the partition from being written
-            // while the filesystem on it is mounted.
-            let node = area.map(NEW)?;
-            let header = (|| -> Result<()> {
-                use std::os::unix::fs::FileExt;
-                let out = OpenOptions::new().write(true).open(&node)?;
-                out.write_all_at(&area.header()?, 0)?;
-                out.sync_all()?;
-                Ok(())
-            })();
-            dm::remove(NEW)?;
-            header.with_context(|| format!("write the header of {}", path.display()))?;
+            if area.check_header().is_err() {
+                // Directory is fscrypt-encrypted; write the raw header through dm-linear.
+                let node = area.map(NEW)?;
+                let header = (|| -> Result<()> {
+                    let out = OpenOptions::new().write(true).open(&node)?;
+                    out.write_all_at(&area.header()?, 0)?;
+                    out.sync_all()?;
+                    Ok(())
+                })();
+                dm::remove(NEW)?;
+                header.with_context(|| format!("write the header of {}", path.display()))?;
+                area.check_header()?;
+            }
             progress(size, size);
             Ok(area)
         })();
@@ -334,7 +380,184 @@ mod sys {
     /// The device a new area's header is written through.
     const NEW: &str = "skyward-area-new";
 
+    /// An active block device backed by an [`Area`]: prefers `dm-linear`,
+    /// falling back to a loop device over the unencrypted backing file when
+    /// the host partition is directly mounted (causing `dm-linear` `EBUSY`).
+    pub struct MappedArea {
+        node: PathBuf,
+        kind: MappedKind,
+    }
+
+    enum MappedKind {
+        Dm(String),
+        Loop { dm_name: String, dev: PathBuf, file: PathBuf, restore_immutable: bool },
+    }
+
+    impl MappedArea {
+        pub fn path(&self) -> &Path {
+            &self.node
+        }
+
+        pub fn close(mut self) -> Result<()> {
+            self.teardown()
+        }
+
+        fn teardown(&mut self) -> Result<()> {
+            match &self.kind {
+                MappedKind::Dm(name) if !name.is_empty() => {
+                    let name = name.clone();
+                    self.kind = MappedKind::Dm(String::new());
+                    dm::remove(&name)
+                }
+                MappedKind::Dm(_) => Ok(()),
+                MappedKind::Loop { dm_name, dev, file, restore_immutable } => {
+                    let dm_name = dm_name.clone();
+                    let dev = dev.clone();
+                    let file = file.clone();
+                    let restore = *restore_immutable;
+                    self.kind = MappedKind::Dm(String::new());
+                    let dm_res = if !dm_name.is_empty() { dm::remove(&dm_name) } else { Ok(()) };
+                    let detach = loopdev::detach(&dev);
+                    if let Ok(f) = File::open(&file) {
+                        let _ = f.sync_all();
+                        if restore && let Ok(fl) = flags(&f) {
+                            let _ = set_flags(&f, fl | FS_IMMUTABLE_FL);
+                        }
+                    }
+                    dm_res.and(detach)
+                }
+            }
+        }
+    }
+
+    impl Drop for MappedArea {
+        fn drop(&mut self) {
+            let _ = self.teardown();
+        }
+    }
+
     impl Area {
+        /// Map either the whole area (`from_header = false`) or its payload
+        /// after the 4 KiB header (`from_header = true`) as a block device.
+        /// Tries `dm-linear` first; if the backing partition is directly
+        /// mounted (`EBUSY`), falls back to a loop device over `self.file`.
+        pub fn map_range(&self, dm_name: &str, from_header: bool, writable: bool) -> Result<MappedArea> {
+            let (offset, len) = if from_header {
+                (HEADER, self.size - HEADER)
+            } else {
+                (0, self.size)
+            };
+            let device = crate::devnum(Path::new(crate::BY_NAME).join(&self.partition))?;
+            if dm::status(dm_name)?.is_some() {
+                dm::remove(dm_name)?;
+            }
+            if let Ok(node) = dm::create(dm_name, &self.targets(offset, len, device)?, !writable) {
+                return Ok(MappedArea { node, kind: MappedKind::Dm(dm_name.to_string()) });
+            }
+            // Fallback: /data is mounted directly on the raw partition (EBUSY).
+            // Verify the raw header matches before exposing the file via loop.
+            self.check_header()?;
+            let mut restore_immutable = false;
+            if writable {
+                let f = File::open(&self.file).with_context(|| format!("open {}", self.file.display()))?;
+                let fl = flags(&f)?;
+                if fl & FS_IMMUTABLE_FL != 0 {
+                    set_flags(&f, fl & !FS_IMMUTABLE_FL)?;
+                    restore_immutable = true;
+                }
+            }
+            let dev = if writable {
+                loopdev::attach_rw(&self.file, offset, len)
+            } else {
+                loopdev::attach(&self.file, offset, len)
+            };
+            match dev {
+                Ok(dev) => {
+                    // Wrap the loop device in a two-target dm-linear table so
+                    // `dm_blk_ioctl` (`dm_table_get_num_targets != 1`) refuses
+                    // to forward `LOOP_CLR_FD` (issued by toybox `umount` inside
+                    // ROM scripts such as `backuptool.sh`) to the loop device.
+                    let wrapped = (|| -> Result<PathBuf> {
+                        ensure!(len % SECTOR == 0, "mapped length {len} is not in whole sectors");
+                        let sectors = len / SECTOR;
+                        let loop_dev = crate::devnum(&dev)?;
+                        let targets = if sectors >= 16 {
+                            vec![
+                                Target::Linear { sectors: 8, device: loop_dev, offset: 0 },
+                                Target::Linear { sectors: sectors - 8, device: loop_dev, offset: 8 },
+                            ]
+                        } else {
+                            vec![Target::Linear { sectors, device: loop_dev, offset: 0 }]
+                        };
+                        dm::create(dm_name, &targets, !writable)
+                    })();
+                    match wrapped {
+                        Ok(node) => Ok(MappedArea {
+                            node,
+                            kind: MappedKind::Loop {
+                                dm_name: dm_name.to_string(),
+                                dev,
+                                file: self.file.clone(),
+                                restore_immutable,
+                            },
+                        }),
+                        Err(err) => {
+                            let _ = loopdev::detach(&dev);
+                            if restore_immutable && let Ok(f) = File::open(&self.file) && let Ok(fl) = flags(&f) {
+                                let _ = set_flags(&f, fl | FS_IMMUTABLE_FL);
+                            }
+                            Err(err).with_context(|| format!("wrap loop device {} in dm-linear {dm_name}", dev.display()))
+                        }
+                    }
+                }
+                Err(err) => {
+                    if restore_immutable && let Ok(f) = File::open(&self.file) && let Ok(fl) = flags(&f) {
+                        let _ = set_flags(&f, fl | FS_IMMUTABLE_FL);
+                    }
+                    Err(err)
+                }
+            }
+        }
+
+        /// Re-read FIEMAP extents after in-place writes and verify the raw header.
+        /// If a tool issued `BLKDISCARD` through a loop fallback (punching holes in
+        /// the backing ext4/f2fs file), zero-fill any punched holes so every byte
+        /// has a fixed physical extent before re-pinning and re-checking the header.
+        pub fn refresh_extents(&mut self) -> Result<()> {
+            let f = File::open(&self.file).with_context(|| format!("open {}", self.file.display()))?;
+            f.sync_all()?;
+            let ok_extents = extents(&f).ok().filter(|ext| ext.iter().map(|(_, l)| *l).sum::<u64>() >= self.size);
+            if let Some(ext) = ok_extents {
+                self.extents = ext;
+            } else {
+                let orig_flags = flags(&f)?;
+                let was_immutable = orig_flags & FS_IMMUTABLE_FL != 0;
+                if was_immutable {
+                    set_flags(&f, orig_flags & !FS_IMMUTABLE_FL)?;
+                }
+                let repaired = (|| -> Result<Vec<(u64, u64)>> {
+                    let rw = OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&self.file)
+                        .with_context(|| format!("open {} for hole fill", self.file.display()))?;
+                    fill_holes(&rw, self.size)?;
+                    let (kind, _) = filesystem(&self.file)?;
+                    if kind == F2FS_MAGIC && !pinned(&rw)? {
+                        pin(&rw)?;
+                    }
+                    rw.sync_all()?;
+                    extents(&rw)
+                })();
+                if was_immutable && let Ok(fl) = flags(&f) {
+                    let _ = set_flags(&f, fl | FS_IMMUTABLE_FL);
+                }
+                self.extents = repaired?;
+            }
+            self.pieces(0, self.size)?;
+            self.check_header()
+        }
+
         /// Check that the area is still where it was made: its file is
         /// there, pinned and immutable, lies where it did, and the place
         /// still starts with the area's header.
@@ -382,7 +605,7 @@ mod sys {
 }
 
 #[cfg(target_os = "android")]
-pub use sys::create;
+pub use sys::{create, MappedArea};
 
 #[cfg(test)]
 mod tests {

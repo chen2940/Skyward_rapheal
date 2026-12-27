@@ -133,6 +133,16 @@ enum Cmd {
     },
     /// Tell what a package or image is, the way the installer reads it.
     Identify { file: PathBuf },
+    /// Preview Raphael A-only partition groups without modifying the disk.
+    #[cfg(target_os = "android")]
+    MultiAndroidPlan {
+        /// Capacity of the secondary userdata in GiB.
+        #[arg(long)]
+        secondary_data_gib: u64,
+        /// Check this ROM ZIP along with the device's installation prerequisites.
+        #[arg(long)]
+        package: Option<PathBuf>,
+    },
     /// Discard all a block device holds and write zeros over its start, as
     /// a factory reset erases the data partition.
     #[cfg(target_os = "android")]
@@ -310,6 +320,26 @@ fn run_developer(cli: Cli) -> Result<()> {
         Cmd::Mkfs { device, filesystem } => skyward_block::erase::make(&device, &filesystem, &[], false),
         Cmd::Lp { super_dev, slot } => lp(&super_dev, slot),
         Cmd::Identify { file } => identify(&file),
+        #[cfg(target_os = "android")]
+        Cmd::MultiAndroidPlan { secondary_data_gib, package } => {
+            let cfg = DeviceConfig::load(Path::new("/").join(ramdisk::CONFIG))?;
+            check_profile(&cfg)?;
+            anyhow::ensure!(ramdisk::in_recovery() && cfg.raphael_dual_layout, "Raphael dual-layout Recovery is required");
+            anyhow::ensure!(std::env::var_os(ramdisk::INSTALLER_MOUNT_NAMESPACE).is_none(), "run the plan from Recovery, outside an installer");
+            let plan = if let Some(package) = package {
+                let capacity = raphael_resize::multi_android_preflight(&package, secondary_data_gib)?;
+                serde_json::json!({
+                    "read_only": true,
+                    "primary_data_before_bytes": capacity.primary_before,
+                    "primary_data_after_bytes": capacity.primary_after,
+                    "transaction_bytes": capacity.transaction_bytes,
+                })
+            } else {
+                raphael_resize::multi_android_plan(secondary_data_gib)?
+            };
+            println!("{}", serde_json::to_string_pretty(&plan)?);
+            Ok(())
+        }
         #[cfg(target_os = "android")]
         Cmd::LegacyKeys => keys::report_legacy(),
         #[cfg(target_os = "android")]
@@ -657,7 +687,16 @@ fn recovery() -> Result<()> {
         let misc = bcb::misc();
         let message = bcb::read(&misc)?;
         #[cfg(target_os = "android")]
-        let message = if raphael_resize::pending(&message) {
+        let message = if raphael_resize::multi_system::pending(&message) {
+            let cfg = DeviceConfig::load(Path::new("/").join(ramdisk::CONFIG))?;
+            check_profile(&cfg)?;
+            anyhow::ensure!(raphael_resize::multi_android_supported(&cfg), "multi-Android recovery journal requires A-only Raphael");
+            if raphael_resize::multi_system::resume()? {
+                return Ok(());
+            }
+            bcb::clear(&misc)?;
+            bcb::read(&misc)?
+        } else if raphael_resize::pending(&message) {
             let cfg = DeviceConfig::load(Path::new("/").join(ramdisk::CONFIG))?;
             check_profile(&cfg)?;
             anyhow::ensure!(cfg.raphael_dual_layout, "GPT recovery journal requires Raphael dual-layout Recovery");
@@ -675,6 +714,13 @@ fn recovery() -> Result<()> {
         check_profile(&cfg)?;
         #[cfg(target_os = "android")]
         let cfg = standalone::select_raphael_layout(cfg)?;
+        #[cfg(target_os = "android")]
+        if raphael_resize::multi_android_supported(&cfg) && raphael_resize::multi_system::layout_present()?
+            && !matches!(request.work, bcb::Work::Menu | bcb::Work::Exit | bcb::Work::Unsupported(_))
+        {
+            request.work = bcb::Work::Unsupported("Use the Multi-Android page to manage physical partition groups".into());
+            bcb::clear(&misc)?;
+        }
         #[cfg(target_os = "android")]
         if cfg.raphael_dual_layout {
             raphael_layout::publish_cmdline(cfg.raphael_retrofit)?;

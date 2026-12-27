@@ -5,7 +5,7 @@ use crate::app::{
     ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, EFS_PART, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, SYSTEM_PART, TARGETS, TIME_ZONES, UTC, installs, listed,
 };
 use crate::canvas::Canvas;
-use crate::app::{ArchiveAction, FileSort, GPT_CAPACITIES, LineTarget, Popup, SystemKernel};
+use crate::app::{ArchiveAction, FileSort, GPT_CAPACITIES, LineTarget, MULTI_ANDROID_CAPACITIES, Popup, SystemKernel};
 use crate::color::{over, Rgba};
 use crate::editor;
 use crate::files;
@@ -78,6 +78,11 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::WipePartition => filesystem(cx, true),
         Screen::Mount => mount(cx),
         Screen::Install => install(cx),
+        Screen::MultiAndroidSource => multi_android_source(cx),
+        Screen::MultiAndroidPlan => multi_android_plan(cx),
+        Screen::MultiAndroidGroup(id) => multi_android_group(cx, id),
+        Screen::MultiAndroidLabel(_) => multi_android_label(cx),
+        Screen::MultiAndroidWork => multi_android_work(cx),
         Screen::Choose(place) => choose(cx, place),
         Screen::Installing => installing(cx),
         Screen::About => about(cx),
@@ -152,6 +157,10 @@ pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
         Confirm::RestoreBoot => return (s.lang.pick(crate::texts::ext::SWIPE_RESTORE_BOOT), true),
         Confirm::RemoveRootModule => return (s.lang.pick(crate::texts::ext::SWIPE_CONFIRM_REMOVE), true),
         Confirm::BootSwitch => (confirm::SWITCH_AND_REBOOT, true),
+        Confirm::MultiAndroidInstall => return (s.lang.among("确认安装副系统", "確認安裝副系統", "Confirm secondary installation"), true),
+        Confirm::MultiAndroidManage(false) => return (s.lang.among("设置为启动系统", "設為啟動系統", "Set as boot system"), true),
+        Confirm::MultiAndroidManage(true) => return (s.lang.among("删除副系统及其数据", "刪除副系統及其資料", "Delete secondary system and its data"), true),
+        Confirm::MultiAndroidUpdate => return (s.lang.among("更新副系统", "更新副系統", "Update secondary system"), true),
         Confirm::SwitchLayout => unreachable!(),
         Confirm::RestoreGpt => return (s.lang.among("滑动还原分区表", "滑動還原分割區表", "Swipe to restore partition table"), true),
         Confirm::DisableAvb => return (s.lang.among("滑动关闭 AVB", "滑動關閉 AVB", "Swipe to disable AVB"), true),
@@ -2229,7 +2238,12 @@ fn boot_switch(cx: &Ctx) -> Frame {
     let catalog = &s.boot_catalog;
     let mut c = sheet(cx, (t.m.h * 3).max(t.m.h + (catalog.profiles.len() as f32 * t.m.dp(112.0)).ceil() as u32), t.pal.bg);
     let top = t.m.content_top;
-    let y = widgets::section_first(&mut c, t, f, top, l.pick(crate::texts::ext::TARGET_OS));
+    let legacy = if s.multi_android.supported {
+        l.among("引导镜像配置", "引導映像設定", "Boot image profiles")
+    } else {
+        l.pick(crate::texts::ext::TARGET_OS)
+    };
+    let y = widgets::section_first(&mut c, t, f, top, legacy);
     let rows: Vec<_> = catalog.profiles.iter().enumerate().map(|(i, profile)| {
         let detail = if catalog.current.as_ref() == Some(&profile.name) {
             l.pick(crate::texts::ext::CURRENT_BOOT)
@@ -2269,7 +2283,196 @@ fn boot_switch(cx: &Ctx) -> Frame {
         out.push(Hit { rect: track, action: Action::Confirm(Confirm::BootSwitch) });
         y = track.y + track.h;
     }
+    if s.multi_android.supported {
+        y = widgets::section(&mut c, t, f, y, multi_android_title(l));
+        match &s.multi_android.groups {
+            Some(Ok(groups)) if !groups.is_empty() => {
+                let titles: Vec<_> = groups.iter().map(|group| multi_android_name(l, group)).collect();
+                let details: Vec<_> = groups.iter().map(|group| multi_android_detail(l, group)).collect();
+                let rows: Vec<_> = titles.iter().zip(&details).map(|(title, detail)| {
+                    Row::new(title).icon(BLUE, Icon::Phone).subtitle(detail)
+                }).collect();
+                let list = widgets::list(&mut c, t, f, y, &rows);
+                let actions: Vec<_> = groups.iter().map(|group| Action::Open(Screen::MultiAndroidGroup(group.id))).collect();
+                out.extend(hits(&list.rows, &actions));
+                y = list.bottom;
+            }
+            Some(Ok(_)) => {
+                y = widgets::footnote(&mut c, t, f, y, l.among("没有多安卓分区组", "沒有多 Android 分割區群組", "No multi-Android partition groups"));
+            }
+            Some(Err(error)) => y = widgets::footnote(&mut c, t, f, y, error),
+            None => y = widgets::footnote(&mut c, t, f, y, l.among("正在读取分区表", "正在讀取分割表", "Reading partition tables")),
+        }
+    }
     Frame::new(t, fit(c, t, y), out, boot_switch_title(l), top)
+}
+
+fn multi_android_title(lang: Lang) -> &'static str {
+    lang.among("多安卓系统", "多 Android 系統", "Multi-Android")
+}
+
+fn multi_android_data_size(bytes: u64) -> String {
+    format!("{:.2} GiB", bytes as f64 / (1u64 << 30) as f64)
+}
+
+fn multi_android_slot(slot: u8) -> String {
+    format!("_{}", char::from(b'a' + slot))
+}
+
+fn multi_android_name(lang: Lang, group: &crate::app::MultiAndroidGroup) -> String {
+    if !group.label.is_empty() {
+        return group.label.clone();
+    }
+    if group.primary {
+        return lang.among("主系统", "主系統", "Primary system").into();
+    }
+    format!("{} {}", lang.among("副系统", "副系統", "Secondary system"), multi_android_slot(group.slot))
+}
+
+fn multi_android_detail(lang: Lang, group: &crate::app::MultiAndroidGroup) -> String {
+    format!("{} · {} · {}", multi_android_slot(group.slot), multi_android_group_name(lang, group.active),
+        multi_android_data_size(group.data_bytes))
+}
+
+fn multi_android_label_title(lang: Lang) -> &'static str {
+    lang.among("系统标签", "系統標籤", "System label")
+}
+
+fn multi_android_group_name(lang: Lang, active: bool) -> &'static str {
+    if active {
+        lang.among("当前分区组", "目前的分割區群組", "Active partition group")
+    } else {
+        lang.among("停用分区组", "停用的分割區群組", "Inactive partition group")
+    }
+}
+
+fn multi_android_group(cx: &Ctx, id: [u8; 16]) -> Frame {
+    let (theme, fonts, lang) = (cx.t, cx.f, cx.state.lang);
+    let mut canvas = long_page(cx);
+    let top = theme.m.content_top;
+    let group = cx.state.multi_android.groups.as_ref().and_then(|groups| groups.as_ref().ok())
+        .and_then(|groups| groups.iter().find(|group| group.id == id));
+    let mut out = Vec::new();
+    let bottom = if let Some(group) = group {
+        let title = multi_android_name(lang, group);
+        let data = multi_android_detail(lang, group);
+        let rows = [
+            Row::new(&title).icon(BLUE, Icon::Phone).subtitle(&data).trail(Trail::None),
+            Row::new(lang.among("设置为启动系统", "設為啟動系統", "Set as boot system")).trail(Trail::Switch(false)).tint(SLATE),
+            Row::new(lang.pick(texts::page::INSTALL)).subtitle(lang.among("补丁、镜像、Magisk", "修補套件、映像、Magisk", "Patches, images and Magisk")).trail(Trail::None).tint(SLATE),
+            Row::new(lang.among("文件管理", "檔案管理", "File manager")).trail(Trail::None).tint(SLATE),
+            Row::new(lang.among("删除", "刪除", "Delete")).trail(Trail::None).tint(SLATE),
+        ];
+        let list = widgets::list(&mut canvas, theme, fonts, top, &rows[..if cx.state.multi_android.managed { 1 } else { rows.len() }]);
+        if cx.state.multi_android.managed {
+            let label = widgets::list(&mut canvas, theme, fonts, list.bottom + theme.m.card_gap,
+                &[Row::new(multi_android_label_title(lang))]);
+            out.extend(hits(&label.rows, &[Action::EditMultiAndroidLabel(Some(group.id))]));
+            let mut bottom = label.bottom;
+            if group.active {
+                let row = Row::new(lang.among("文件管理", "檔案管理", "File manager")).icon(BLUE, Icon::Folder);
+                let files = widgets::list(&mut canvas, theme, fonts, bottom + theme.m.card_gap, &[row]);
+                out.extend(hits(&files.rows, &[Action::BrowseFiles(FileLocation::Storage)]));
+                bottom = files.bottom;
+            } else if group.ready {
+                if group.may_restore_recovery {
+                    bottom = widgets::footnote(&mut canvas, theme, fonts, bottom, lang.among(
+                        "该 ROM 含原厂 Recovery 恢复组件，启动后可能覆盖 Skyward。切换前请确认可以重新刷入 Skyward。",
+                        "此 ROM 含原廠 Recovery 還原元件，啟動後可能覆蓋 Skyward。切換前請確認可以重新刷入 Skyward。",
+                        "This ROM may restore stock Recovery and overwrite Skyward on boot. Verify that you can reflash Skyward before switching.",
+                    ));
+                }
+                let (label, danger) = confirm_label(Confirm::MultiAndroidManage(false), cx.state);
+                let track = widgets::confirm(&mut canvas, theme, fonts, bottom + theme.m.card_gap, label, danger, cx.state.confirm);
+                out.push(Hit { rect: track, action: Action::Confirm(Confirm::MultiAndroidManage(false)) });
+                bottom = track.y + track.h;
+            } else {
+                bottom = widgets::footnote(&mut canvas, theme, fonts, bottom, lang.among(
+                    "系统镜像不完整，请重新安装镜像包。",
+                    "系統映像不完整，請重新安裝映像套件。",
+                    "System images are incomplete. Reinstall the image ZIP.",
+                ));
+            }
+            if !group.active && !group.primary {
+                let row = Row::new(lang.pick(texts::page::INSTALL)).subtitle(lang.among("完整 ROM 镜像包或静态 OTA", "完整 ROM 映像套件或靜態 OTA", "Full ROM image ZIP or static OTA"));
+                let install = widgets::list(&mut canvas, theme, fonts, bottom + theme.m.card_gap, &[row]);
+                out.extend(hits(&install.rows, &[Action::ChooseMultiAndroidUpdate(group.id)]));
+                bottom = install.bottom;
+                if matches!(&cx.state.multi_android.groups, Some(Ok(groups)) if groups.iter().all(|other| !other.active || other.primary)) {
+                    let (label, danger) = confirm_label(Confirm::MultiAndroidManage(true), cx.state);
+                    let track = widgets::confirm(&mut canvas, theme, fonts, bottom + theme.m.card_gap, label, danger, cx.state.confirm);
+                    out.push(Hit { rect: track, action: Action::Confirm(Confirm::MultiAndroidManage(true)) });
+                    bottom = track.y + track.h;
+                }
+            }
+            bottom
+        } else { widgets::footnote(&mut canvas, theme, fonts, list.bottom, lang.among(
+            "已识别 GPT 分区组。启动和管理操作需要可验证的安装事务记录。",
+            "已辨識 GPT 分割區群組。啟動和管理操作需要可驗證的安裝交易記錄。",
+            "GPT partition group detected. Boot and management require a verified installation record.",
+        )) }
+    } else {
+        widgets::footnote(&mut canvas, theme, fonts, top, lang.among("分区组当前不可用", "分割區群組目前無法使用", "Partition group unavailable"))
+    };
+    Frame::new(theme, fit(canvas, theme, bottom), out, multi_android_title(lang), top)
+}
+
+fn multi_android_work(cx: &Ctx) -> Frame {
+    use crate::app::MultiAndroidProgress;
+    let (theme, fonts, lang, multi) = (cx.t, cx.f, cx.state.lang, &cx.state.multi_android);
+    let mut canvas = long_page(cx);
+    let top = theme.m.content_top;
+    let message = match &multi.work {
+        None => match multi.progress {
+            MultiAndroidProgress::CheckData => lang.among("正在检查主系统 Data", "正在檢查主系統 Data", "Checking primary Data"),
+            MultiAndroidProgress::Stage(1) => lang.among("正在离线缩容 Data", "正在離線縮容 Data", "Shrinking Data offline"),
+            MultiAndroidProgress::Stage(2) | MultiAndroidProgress::Image { .. } =>
+                lang.among("正在写入并回读镜像", "正在寫入並回讀映像", "Writing and verifying images"),
+            MultiAndroidProgress::Stage(3) => lang.among("正在提交 GPT", "正在提交 GPT", "Committing GPT"),
+            MultiAndroidProgress::Stage(4) => lang.among("校验完成", "驗證完成", "Verification complete"),
+            _ => lang.among("正在验证布局与镜像", "正在驗證配置與映像", "Verifying layout and images"),
+        },
+        Some(Err(error)) => error,
+        Some(Ok(())) if multi.restart && multi.switch_after =>
+            lang.among("重启 Recovery 以核验并启用目标系统", "重新啟動 Recovery 以核驗並啟用目標系統", "Restart Recovery to verify and activate the target"),
+        Some(Ok(())) if multi.restart => lang.among("重启 Recovery 以核验并完成操作", "重新啟動 Recovery 以核驗並完成操作", "Restart Recovery to verify and finish"),
+        Some(Ok(())) => lang.among("副系统镜像已验证", "副系統映像已驗證", "Secondary system images verified"),
+    };
+    let mut bottom = match (&multi.work, multi.progress) {
+        (Some(Err(_)), MultiAndroidProgress::CheckData) => widgets::footnote(&mut canvas, theme, fonts, top, lang.among(
+            "主系统 Data 检查失败。如果日志提示文件系统错误，请先备份 Data，再到「文件系统 → Data → 修复」处理后重试。",
+            "主系統 Data 檢查失敗。如果記錄顯示檔案系統錯誤，請先備份 Data，再到「檔案系統 → Data → 修復」處理後重試。",
+            "Primary Data check failed. If the log reports filesystem errors, back up Data, then use Filesystems → Data → Repair and retry.",
+        )),
+        (None, MultiAndroidProgress::Image { name, index, total }) => {
+            let detail = format!("{name} · {} / {total}", index + 1);
+            widgets::progress_card(&mut canvas, theme, fonts, top, message, &detail, Some(index as f32 / total as f32))
+        }
+        _ => widgets::footnote(&mut canvas, theme, fonts, top, message),
+    };
+    let mut out = Vec::new();
+    if multi.restart {
+        let row = Row::new(lang.among("重启到 Recovery", "重啟至 Recovery", "Restart Recovery"));
+        let list = widgets::list(&mut canvas, theme, fonts, bottom, &[row]);
+        out.extend(hits(&list.rows, &[Action::RestartMultiAndroid]));
+        bottom = list.bottom;
+    }
+    let mut rows = None;
+    bottom = script_output(&mut canvas, cx, bottom, &multi.output, &mut rows);
+    Frame { rows, ..Frame::new(theme, fit(canvas, theme, bottom), out, multi_android_title(lang), top) }
+}
+
+fn multi_android_label(cx: &Ctx) -> Frame {
+    let (theme, fonts, state, lang) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut canvas = page(cx);
+    let mut out = Vec::new();
+    let top = theme.m.content_top;
+    let (bottom, caret, touch) = widgets::line_field(&mut canvas, theme, fonts, top, &state.new_name);
+    let note = lang.among("留空以使用默认名称", "留空以使用預設名稱", "Leave empty to use the default name");
+    widgets::footnote(&mut canvas, theme, fonts, bottom, note);
+    keyboard_hits(&mut canvas, theme, fonts, state, lang.pick(texts::common::DONE), &mut out);
+    Frame { caret: Some(caret), edit_lines: vec![(LineTarget::Rename, touch)],
+        ..Frame::new(theme, canvas, out, multi_android_label_title(lang), top) }
 }
 
 fn partition_layout(cx: &Ctx) -> Frame {
@@ -2402,15 +2605,116 @@ pub fn install(cx: &Ctx) -> Frame {
     rows.push(Row::new(install_title(l, Source::Computer)).icon(GREEN, Icon::Usb).subtitle(sideload));
     let methods = widgets::list(&mut c, t, f, y, &rows);
     let from_usb = Action::Open(Screen::Choose(Place::UsbDrive));
-    let out = hits(&methods.rows[methods.rows.len() - 3..], &[from_storage, from_usb, Action::Sideload]);
-    // A phone that can hold a second system installs one from here too.
-    let y = widgets::footnote(&mut c, t, f, methods.bottom, install_description(cx.state));
+    let mut out = hits(&methods.rows, &[from_storage, from_usb, Action::Sideload]);
+    let mut y = widgets::footnote(&mut c, t, f, methods.bottom, install_description(cx.state));
+    if cx.state.multi_android.supported {
+        y = widgets::section(&mut c, t, f, y, multi_android_title(l));
+        let row = Row::new(l.among("安装为副系统", "安裝為副系統", "Install as secondary system")).icon(BLUE, Icon::Phone);
+        let entry = widgets::list(&mut c, t, f, y, &[row]);
+        out.extend(hits(&entry.rows, &[Action::Open(Screen::MultiAndroidSource)]));
+        y = entry.bottom;
+    }
     let can_patch = cx.state.can_select_auto_patch();
     Frame {
         button: can_patch.then_some((widgets::Glyph::More, Action::AutoPatchMenu)),
         popup: (can_patch && cx.state.auto_patch_menu).then(|| auto_patch_menu(cx)),
         ..Frame::new(t, fit(c, t, y), out, l.pick(texts::page::INSTALL), top)
     }
+}
+
+fn multi_android_source(cx: &Ctx) -> Frame {
+    let (theme, fonts, state, lang) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut canvas = long_page(cx);
+    let top = theme.m.content_top;
+    let y = widgets::section_first(&mut canvas, theme, fonts, top, lang.among("选择 ROM 包", "選擇 ROM 套件", "Choose ROM package"));
+    let storage_open = state.data.storage_open();
+    let storage = if storage_open { Action::Open(Screen::Choose(Place::Storage)) } else { Action::Open(Screen::Decrypt) };
+    let storage_row = Row::new(place_name(lang, Place::Storage)).icon(BLUE, Icon::Phone);
+    let rows = [
+        if storage_open { storage_row } else { storage_row.subtitle(lang.pick(texts::decrypt::NEEDED)) },
+        Row::new(place_name(lang, Place::UsbDrive)).icon(PURPLE, Icon::UsbDrive),
+    ];
+    let sources = widgets::list(&mut canvas, theme, fonts, y, &rows);
+    let out = hits(&sources.rows, &[storage, Action::Open(Screen::Choose(Place::UsbDrive))]);
+    Frame::new(theme, fit(canvas, theme, sources.bottom), out, multi_android_title(lang), top)
+}
+
+fn multi_android_plan(cx: &Ctx) -> Frame {
+    let (theme, fonts, lang) = (cx.t, cx.f, cx.state.lang);
+    let multi = &cx.state.multi_android;
+    let mut canvas = long_page(cx);
+    let top = theme.m.content_top;
+    let mut bottom = top;
+    let mut out = Vec::new();
+    if let Some(package) = &multi.package {
+        let name = Path::new(&package.path).file_name().and_then(|name| name.to_str()).unwrap_or(&package.path);
+        let row = Row::new(name).icon(GREEN, Icon::Install).subtitle(place_name(lang, package.place)).trail(Trail::None);
+        bottom = widgets::list(&mut canvas, theme, fonts, bottom, &[row]).bottom;
+    }
+    let fallback = lang.among("默认名称", "預設名稱", "Default name");
+    let label = if multi.options.label.is_empty() { fallback } else { &multi.options.label };
+    let choices = [
+        Row::new(multi_android_label_title(lang)).subtitle(label),
+        Row::new(lang.among("安装完成后切换为目标系统", "安裝完成後切換至目標系統", "Set target as boot system after installation"))
+            .trail(Trail::Switch(multi.options.activate)),
+    ];
+    let options = widgets::list(&mut canvas, theme, fonts, bottom + theme.m.card_gap, &choices);
+    out.extend(hits(&options.rows, &[Action::EditMultiAndroidLabel(None), Action::ToggleMultiAndroidActivate]));
+    bottom = options.bottom;
+    if multi.update_target.is_some() {
+        let (label, danger) = confirm_label(Confirm::MultiAndroidUpdate, cx.state);
+        let track = widgets::confirm(&mut canvas, theme, fonts, bottom + theme.m.card_gap, label, danger, cx.state.confirm);
+        out.push(Hit { rect: track, action: Action::Confirm(Confirm::MultiAndroidUpdate) });
+        return Frame::new(theme, fit(canvas, theme, track.y + track.h), out, multi_android_title(lang), top);
+    }
+    bottom = widgets::section(&mut canvas, theme, fonts, bottom, lang.among("副系统 Data 容量", "副系統 Data 容量", "Secondary Data capacity"));
+    let sizes = MULTI_ANDROID_CAPACITIES.map(|gib| format!("{gib} GiB"));
+    let rows: Vec<_> = sizes.iter().zip(MULTI_ANDROID_CAPACITIES).map(|(label, gib)| {
+        Row::new(label).trail(Trail::Check(multi.data_gib == Some(gib)))
+    }).collect();
+    let choices = widgets::list(&mut canvas, theme, fonts, bottom, &rows);
+    bottom = choices.bottom;
+    let pending = multi.data_gib.is_some() && multi.capacity.is_none();
+    if !pending {
+        out.extend(hits(&choices.rows, &MULTI_ANDROID_CAPACITIES.map(Action::MultiAndroidCapacity)));
+    }
+    match &multi.capacity {
+        Some(Ok(plan)) => {
+            let before = multi_android_data_size(plan.primary_before);
+            let after = multi_android_data_size(plan.primary_after);
+            let tx = format!("{} MiB", plan.transaction_bytes >> 20);
+            let facts = [
+                (lang.among("目标分区组", "目標分割區群組", "Target group"), multi_android_slot(plan.slot)),
+                (lang.among("主系统 Data", "主系統 Data", "Primary Data"), format!("{before} → {after}")),
+                (lang.among("事务空间", "交易空間", "Transaction space"), tx),
+            ];
+            bottom = widgets::info_card(&mut canvas, theme, fonts, bottom, &facts);
+            bottom = widgets::footnote(&mut canvas, theme, fonts, bottom,
+                lang.among("确认已在外部保存主系统数据备份。安装会离线缩容 Data。",
+                    "確認已在外部保存主系統資料備份。安裝會離線縮容 Data。",
+                    "Confirm that you have an external backup of primary Data. Installation shrinks Data offline."));
+            if multi.package.as_ref().is_some_and(|package| cx.state.place_open(package.place)) {
+                let (label, danger) = confirm_label(Confirm::MultiAndroidInstall, cx.state);
+                let track = widgets::confirm(&mut canvas, theme, fonts, bottom + theme.m.card_gap, label, danger, cx.state.confirm);
+                out.push(Hit { rect: track, action: Action::Confirm(Confirm::MultiAndroidInstall) });
+                bottom = track.y + track.h;
+            }
+        }
+        Some(Err(error)) => {
+            let title = lang.among("安装预检失败", "安裝預檢失敗", "Installation preflight failed");
+            let row = Row::new(title).icon(RED, Icon::Install).trail(Trail::None);
+            bottom = widgets::list(&mut canvas, theme, fonts, bottom, &[row]).bottom;
+            bottom = widgets::paragraph_card(&mut canvas, theme, fonts, bottom + theme.m.card_gap, error);
+            bottom = widgets::footnote(&mut canvas, theme, fonts, bottom, lang.among(
+                "预检只读，无需回收空间。", "預檢為唯讀，無須回收空間。", "The read-only check allocated no space.",
+            ));
+        }
+        None if pending => {
+            bottom = widgets::footnote(&mut canvas, theme, fonts, bottom, lang.among("正在检查容量", "正在檢查容量", "Checking capacity"));
+        }
+        None => {}
+    }
+    Frame::new(theme, fit(canvas, theme, bottom), out, multi_android_title(lang), top)
 }
 
 /// How installing from `source` is named: on the install page, and as the
@@ -2478,8 +2782,7 @@ fn script_stage<'a>(l: Lang, stage: Option<&Stage>, said: &'a [String]) -> (&'a 
 
 /// What the install script showed, where there is any: its heading, and
 /// under it the lines as the page's long list, the last thing on the page.
-fn script_output(c: &mut Canvas, cx: &Ctx, y: f32, rows: &mut Option<Rows>) -> f32 {
-    let lines = &cx.state.script_output;
+fn script_output(c: &mut Canvas, cx: &Ctx, y: f32, lines: &[String], rows: &mut Option<Rows>) -> f32 {
     if lines.is_empty() {
         return y;
     }
@@ -2643,7 +2946,7 @@ pub fn installing(cx: &Ctx) -> Frame {
             let (detail, done) = script_stage(l, stage.as_ref(), &s.script_output);
             let y = widgets::progress_card(&mut c, t, f, top, l.pick(texts::installing::SCRIPT), detail, done);
             let y = widgets::footnote(&mut c, t, f, y, until_installed(l, s.source));
-            script_output(&mut c, cx, y, &mut rows)
+            script_output(&mut c, cx, y, &s.script_output, &mut rows)
         }
         Install::Wiping => {
             let y = widgets::progress_card(&mut c, t, f, top, l.pick(texts::wipe::WIPING), factory_reset(s), None);
@@ -2764,7 +3067,7 @@ fn finished(
             out.extend(hits(&next.rows, &[Action::RebootTo(Target::System), another]));
             let y = if cx.state.offers_post_install_wipe() { post_install_wipe(c, cx, next.bottom, out) } else { next.bottom };
             let y = afterwards_of(c, cx, y, true);
-            script_output(c, cx, y, rows)
+            script_output(c, cx, y, &cx.state.script_output, rows)
         }
         Outcome::Cancelled => {
             let y = widgets::list(c, t, f, top, &[standing(l.pick(installed::CANCELLED), SLATE, Icon::Install, nothing_written)]).bottom;
@@ -2805,7 +3108,7 @@ fn finished(
                 y = widgets::footnote(c, t, f, y, &d);
             }
             let y = afterwards_of(c, cx, y, false);
-            script_output(c, cx, y, rows)
+            script_output(c, cx, y, &cx.state.script_output, rows)
         }
     }
 }
@@ -4684,6 +4987,7 @@ pub fn row(screen: Screen, cx: &Ctx, i: usize, c: &mut Canvas) {
             files::row(c, cx.t, cx.f, cx.state.lang, &entries[i], folder.listed, cx.state.zone());
         }
         Screen::Installing => widgets::output_row(c, cx.t, cx.f, &cx.state.script_output, i),
+        Screen::MultiAndroidWork => widgets::output_row(c, cx.t, cx.f, &cx.state.multi_android.output, i),
         Screen::PartWork => {
             let work = cx.state.part_work.as_ref().expect("the page of partition work shows work");
             widgets::output_row(c, cx.t, cx.f, &work.output, i)

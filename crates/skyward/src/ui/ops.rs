@@ -82,6 +82,17 @@ impl Pages<'_> {
     pub(super) fn preflight_op(&mut self, spec: OpSpec, now: u64) -> Result<Option<String>> {
         let started = Instant::now();
         let l = self.app.state.lang;
+        if self.app.state.multi_android.supported
+            && matches!(spec.name, "boot-switch" | "root-boot-restore" | "root-boot-patch" | "layout-switch"
+                | "install" | "factory-reset" | "wipe" | "filesystem" | "restore")
+            && crate::raphael_resize::multi_system::layout_present()?
+        {
+            return Ok(Some(l.among(
+                "已启用物理分区组，请从多安卓系统页管理。",
+                "已啟用實體分割區群組，請從多 Android 系統頁管理。",
+                "Physical partition groups are enabled. Manage them from Multi-Android.",
+            ).into()));
+        }
 
         // 1. Automatically suspend benign background readers so they never
         //    unnecessarily block user operations.

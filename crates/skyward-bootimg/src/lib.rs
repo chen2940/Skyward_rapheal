@@ -7,5 +7,5 @@ mod kernel;
 mod ramdisk;
 
 pub use image::BootImage;
-pub use kernel::{kernel_reader, kernel_release};
+pub use kernel::{compress_large_uncompressed_kernel, kernel_reader, kernel_release, patch_dt_fstab, patch_skip_initramfs};
 pub use ramdisk::{lz4_legacy, Entry, Ramdisk};

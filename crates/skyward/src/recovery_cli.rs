@@ -5,6 +5,7 @@ use std::path::PathBuf;
 mod native;
 mod settings;
 pub(crate) use native::{BackupLocation, BackupSelection};
+pub(crate) use native::BootProfileCommand;
 pub(crate) use settings::Setting;
 #[cfg(target_os = "android")]
 pub(crate) use settings::parse_switch;
@@ -43,6 +44,7 @@ pub(crate) enum Action {
     ListMounts,
     Install { zip: PathBuf },
     Flash { partition: String, image: PathBuf },
+    BootProfile(BootProfileCommand),
     Backup {
         name: Option<String>,
         location: BackupLocation,
@@ -144,7 +146,7 @@ mod android {
             [] | ["-h" | "--help" | "help"] => {
                 println!("Skyward recovery CLI\nUsage: {name} <command> [arguments]\n\n{COMMANDS}");
                 if name == "skyward" {
-                    println!("\n  about\n  set [key [value]]\n  update [path.zip]\n  flash <partition> <image>\n  backup [options] [groups...]\n  restore <name> [options] [groups...]\n  dev <command> [arguments] (development tools)");
+                    println!("\n  about\n  set [key [value]]\n  update [path.zip]\n  flash <partition> <image>\n  boot-profile <list|import|save>\n  backup [options] [groups...]\n  restore <name> [options] [groups...]\n  dev <command> [arguments] (development tools)");
                     println!("\nRun skyward <command> --help for more about the native commands.");
                 }
                 return Ok(());
@@ -172,6 +174,9 @@ mod android {
                 match &mut action {
                     Action::Install { zip } | Action::UpdateLocal { zip } | Action::Flash { image: zip, .. } => {
                         *zip = std::path::absolute(&*zip)?;
+                    }
+                    Action::BootProfile(BootProfileCommand::Import { directory, .. }) => {
+                        *directory = std::path::absolute(&*directory)?;
                     }
                     Action::Set { key: Some(Setting::Wallpaper | Setting::Splash), value: Some(path) } if path != "default" => {
                         *path = std::path::absolute(&*path)?.into_os_string().into_string()

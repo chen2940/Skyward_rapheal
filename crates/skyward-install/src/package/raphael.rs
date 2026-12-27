@@ -203,23 +203,49 @@ pub(super) fn identify<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<Retrof
         }
         return Ok(RetrofitScript::Dynamic(plan));
     }
-    if ["system", "vendor"].iter().any(|name| zip.index_for_name(&format!("{name}.transfer.list")).is_some()) {
-        if zip.index_for_name(super::METADATA).is_some() {
-            let metadata = read(zip, super::METADATA, 64 << 10)?;
-            let metadata = std::str::from_utf8(&metadata)?;
-            ensure!(metadata.lines().any(|line| line == "pre-device=raphael"), "static OTA metadata does not name Raphael");
-        }
-        for name in ["system", "vendor"] {
-            ensure!(script.contains(&format!("block_image_update(\"/dev/block/bootdevice/by-name/{name}\", package_extract_file(\"{name}.transfer.list\")")),
-                "the updater does not use the recognized Raphael physical {name} transfer list");
-        }
-        return Ok(RetrofitScript::Static([transfer(zip, "system")?, transfer(zip, "vendor")?]));
+    if has_static_transfers(zip) {
+        let transfers = static_transfers(zip, &script)?;
+        return Ok(RetrofitScript::Static(transfers.map(|transfer| transfer.bytes)));
     }
     let magisk = script.lines().next().is_some_and(|line| line.trim() == "#MAGISK")
         && (zip.index_for_name("module.prop").is_some()
             || (zip.index_for_name("assets/boot_patch.sh").is_some()
                 && zip.index_for_name("assets/util_functions.sh").is_some()));
     Ok(if magisk { RetrofitScript::Magisk } else { RetrofitScript::Ordinary })
+}
+
+pub(super) fn has_static_transfers<R: Read + Seek>(zip: &ZipArchive<R>) -> bool {
+    ["system.transfer.list", "vendor.transfer.list"].iter().any(|name| zip.index_for_name(name).is_some())
+}
+
+pub(super) fn isolated_static_transfers<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<[Transfer; 2]> {
+    let script = read(zip, UPDATER_SCRIPT, MAX_UPDATER_SCRIPT)?;
+    let transfers = static_transfers(zip, std::str::from_utf8(&script)?)?;
+    for transfer in &transfers {
+        // Without a source image, each address may be assigned at most once.
+        let mut ranges = transfer.ranges.clone();
+        ranges.sort_unstable();
+        ensure!(ranges.windows(2).all(|pair| pair[0].1 <= pair[1].0), "overlapping ranges in {}", transfer.member);
+    }
+    Ok(transfers)
+}
+
+fn static_transfers<R: Read + Seek>(zip: &mut ZipArchive<R>, script: &str) -> Result<[Transfer; 2]> {
+    if zip.index_for_name(super::METADATA).is_some() {
+        let metadata = read(zip, super::METADATA, 64 << 10)?;
+        let metadata = super::Metadata::parse(std::str::from_utf8(&metadata)?);
+        ensure!(metadata.get("pre-device").is_some_and(|devices| {
+            devices.split([',', '|']).any(|device| device.trim() == "raphael")
+        }), "static OTA metadata does not name Raphael");
+    }
+    let compact: String = script.lines().filter(|line| !line.trim_start().starts_with('#'))
+        .flat_map(str::chars).filter(|ch| !ch.is_ascii_whitespace()).collect();
+    for name in ["system", "vendor"] {
+        ensure!(["/dev/block/bootdevice/by-name", "/dev/block/by-name"].iter().any(|dir| {
+            compact.contains(&format!("block_image_update(\"{dir}/{name}\",package_extract_file(\"{name}.transfer.list\")"))
+        }), "the updater does not use the recognized Raphael physical {name} transfer list");
+    }
+    Ok([parse_transfer(zip, "system")?, parse_transfer(zip, "vendor")?])
 }
 
 fn dynamic(bytes: &[u8]) -> Result<Dynamic> {
@@ -283,6 +309,23 @@ pub(crate) fn check_static(required: [u64; 2], capacities: [u64; 2]) -> Result<(
 }
 
 fn transfer<R: Read + Seek>(zip: &mut ZipArchive<R>, path: &str) -> Result<u64> {
+    Ok(parse_transfer(zip, path)?.bytes)
+}
+
+pub(super) struct Transfer {
+    pub(super) bytes: u64,
+    pub(super) member: String,
+    pub(super) brotli: bool,
+    ranges: Vec<(u64, u64, bool)>,
+}
+
+impl Transfer {
+    pub(super) fn new_ranges(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.ranges.iter().filter_map(|&(start, end, new)| new.then_some((start, end)))
+    }
+}
+
+fn parse_transfer<R: Read + Seek>(zip: &mut ZipArchive<R>, path: &str) -> Result<Transfer> {
     let list = format!("{path}.transfer.list");
     let bytes = read(zip, &list, 512 << 10)?;
     let mut lines = std::str::from_utf8(&bytes)?.lines();
@@ -292,6 +335,7 @@ fn transfer<R: Read + Seek>(zip: &mut ZipArchive<R>, path: &str) -> Result<u64> 
     let mut end = 0u64;
     let mut new = 0u64;
     let mut zero = 0u64;
+    let mut commands = Vec::new();
     for line in lines {
         let mut words = line.split_whitespace();
         let command = words.next().context("missing transfer command")?;
@@ -302,6 +346,9 @@ fn transfer<R: Read + Seek>(zip: &mut ZipArchive<R>, path: &str) -> Result<u64> 
         for &[first, stop] in ranges[1..].as_chunks::<2>().0 {
             ensure!(first < stop, "empty or reversed transfer range in {list}");
             end = end.max(stop);
+            let start = first.checked_mul(BLOCK).context("transfer range byte overflow")?;
+            let end = stop.checked_mul(BLOCK).context("transfer range byte overflow")?;
+            commands.push((start, end, command == "new"));
             let written = match command { "new" => &mut new, "zero" => &mut zero, _ => continue };
             *written = written.checked_add(stop - first).context("transfer count overflow")?;
         }
@@ -314,10 +361,12 @@ fn transfer<R: Read + Seek>(zip: &mut ZipArchive<R>, path: &str) -> Result<u64> 
         _ => bail!("expected exactly one transfer data stream for {path}"),
     };
     ensure!(entry.is_file() && !entry.is_symlink() && entry.size() > 0, "invalid transfer data for {path}");
-    if entry.name()?.as_ref() == raw {
+    let brotli = entry.name()?.as_ref() == compressed;
+    if !brotli {
         ensure!(new.checked_mul(BLOCK) == Some(entry.size()), "wrong raw transfer data size for {path}");
     }
-    end.checked_mul(BLOCK).context("transfer range byte overflow")
+    let bytes = end.checked_mul(BLOCK).context("transfer range byte overflow")?;
+    Ok(Transfer { bytes, member: if brotli { compressed } else { raw }, brotli, ranges: commands })
 }
 
 #[cfg(test)]

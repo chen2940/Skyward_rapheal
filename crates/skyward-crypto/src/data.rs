@@ -192,6 +192,10 @@ pub struct Reached {
 }
 
 impl Reached {
+    pub(crate) fn physical(device: PathBuf) -> Self {
+        Self { device, mapped: false }
+    }
+
     /// Take the device away again where it was made for this; the
     /// partition itself stays as it is.
     pub fn close(self) -> Result<()> {
@@ -209,7 +213,7 @@ impl Reached {
 fn reach(keys: Option<&KeyMint>, entries: &[Entry], metadata_fallback: Option<&Entry>) -> Result<Reached> {
     let device = skyward_block::fstab::device(&entries[0])?;
     let Some((entry, encryption)) = encryption::whole(entries)? else {
-        return Ok(Reached { device: PathBuf::from(device), mapped: false });
+        return Ok(Reached::physical(PathBuf::from(device)));
     };
     let key = storage_key(key_service(keys)?, entry, &encryption, metadata_fallback)?;
     let sectors = skyward_block::size_bytes(&device)? / 512;

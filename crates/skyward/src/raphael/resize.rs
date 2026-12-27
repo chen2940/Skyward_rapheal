@@ -9,6 +9,9 @@ use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+pub(crate) mod multi_system;
+mod ice_ext4;
+
 const ARGUMENT: &str = "--skyward-raphael-gpt-pending-v1";
 const CACHE: &str = "/cache";
 const JOURNAL: &str = ".skyward-raphael-gpt-v1";
@@ -113,6 +116,98 @@ fn tables(disks: &[Disk; 2]) -> Result<[Gpt; 2]> {
     Ok([read(&disks[0])?, read(&disks[1])?])
 }
 
+pub(crate) fn multi_android_supported(cfg: &skyward_config::DeviceConfig) -> bool {
+    cfg.raphael_image() && cfg.device.codename == "raphael" && a_only()
+}
+
+fn a_only() -> bool {
+    ["ro.boot.slot_suffix", "ro.boot.slot"].into_iter().all(|key| {
+        skyward_sys::prop(key).is_none_or(|value| value.trim().is_empty())
+    })
+}
+
+pub(crate) fn multi_android_groups() -> Result<(Vec<skyward_ui::app::MultiAndroidGroup>, bool)> {
+    ensure!(a_only(), "multi-Android partition groups require A-only Raphael");
+    let disks = disks()?;
+    let before = tables(&disks)?;
+    let groups = multi_system::installed_groups(&disks, &before)?;
+    verify_unchanged(&disks, &before)?;
+    let managed = !groups.is_empty();
+    Ok((groups, managed))
+}
+
+fn verify_unchanged(disks: &[Disk; 2], before: &[Gpt; 2]) -> Result<()> {
+    ensure!(tables(disks)?.iter().zip(before).all(|(left, right)| left.same(right)), "GPT changed during inspection");
+    Ok(())
+}
+
+fn multi_android_layout(secondary_data_gib: u64, rom_bytes: Option<[u64; 2]>) -> Result<([Disk; 2], [Gpt; 2], raphael_gpt::multi_android::Plan, u64)> {
+    use crate::raphael_gpt::multi_android;
+    use std::collections::BTreeSet;
+
+    ensure!(a_only(), "the multi-Android planner requires A-only Raphael");
+    let disks = disks()?;
+    let before = tables(&disks)?;
+    let mut live = BTreeSet::new();
+    let required: BTreeSet<_> = multi_android::live_roles().collect();
+    let expected = required.iter().copied().chain(multi_android::optional_boot()).collect::<BTreeSet<_>>();
+    for device in fs::read_dir("/sys/class/block")? {
+        let device = device?;
+        if !device.path().join("partition").is_file() {
+            continue;
+        }
+        let uevent = fs::read_to_string(device.path().join("uevent"))?;
+        let Some(label) = uevent.lines().find_map(|line| line.strip_prefix("PARTNAME=")) else { continue };
+        let name = label.to_ascii_lowercase();
+        if multi_android::reserved_name(&name) {
+            ensure!(label == name && live.insert(name.clone()) && (before[0].contains(&name)? != before[1].contains(&name)?),
+                "unexpected or duplicate multi-Android partition {label}");
+        }
+        ensure!(name != "super", "the Raphael planner expects a system/vendor layout");
+        if expected.contains(name.as_str()) {
+            ensure!(label == name && live.insert(name), "ambiguous kernel partition label {label}");
+        }
+    }
+    multi_system::ensure_primary(&disks, &before)?;
+    for name in expected {
+        let on_data = before[0].contains(name)?;
+        let on_os = before[1].contains(name)?;
+        if !required.contains(name) && !live.contains(name) && !on_data && !on_os {
+            continue;
+        }
+        ensure!(live.contains(name) && on_data != on_os, "missing or duplicate GPT partition {name}");
+        let index = usize::from(!on_data);
+        disks[index].verify(&before[index], name)?;
+    }
+
+    let data = standalone::device("userdata")?;
+    let ext4_bytes = skyward_block::probe::ext4_size(&data, 0)?
+        .context("userdata has no directly readable ext4 superblock; this layout has no supported shrink plan")?;
+    ensure!(ext4_bytes <= size_bytes(&data)?, "ext4 extends beyond userdata");
+    let plan = multi_android::plan(&before, secondary_data_gib, rom_bytes)?;
+    Ok((disks, before, plan, ext4_bytes))
+}
+
+pub(crate) fn multi_android_preflight(path: &Path, secondary_data_gib: u64) -> Result<skyward_ui::app::MultiAndroidCapacity> {
+    multi_system::preflight(path, secondary_data_gib)
+}
+
+pub(crate) fn multi_android_plan(secondary_data_gib: u64) -> Result<serde_json::Value> {
+    use crate::raphael_gpt::multi_android;
+
+    let (disks, before, plan, ext4_bytes) = multi_android_layout(secondary_data_gib, None)?;
+    let switched = multi_android::activate(&plan.provisioned, plan.target)?;
+    let restored = multi_android::activate(&plan.provisioned, multi_android::Group::A)?;
+    ensure!(restored.iter().zip(&plan.provisioned).all(|(left, right)| left.same(right)), "GPT rename preview does not round-trip");
+    let [data_disk, os_disk] = disks.each_ref().map(|disk| disk.path.to_str().context("UFS disk path is not UTF-8"));
+    let mut report = plan.report(&before, &switched, [data_disk?, os_disk?])?;
+    report["primary_ext4_bytes"] = ext4_bytes.into();
+    report["ext4_shrink_required"] = (ext4_bytes > plan.primary_data_bytes).into();
+    report["shrink_eligibility"] = "requires offline preflight".into();
+    verify_unchanged(&disks, &before)?;
+    Ok(report)
+}
+
 fn verify_kernel(disks: &[Disk; 2], tables: &[Gpt; 2], profile: Profile) -> Result<()> {
     for (name, index) in [("cust", 0), ("userdata", 0), ("vendor", 1), ("system", usize::from(!profile.system)), ("cache", 0)] {
         disks[index].verify(&tables[index], name)?;
@@ -156,21 +251,47 @@ pub(crate) fn choices() -> Result<(Profile, [bool; 4])> {
     Ok((profile, available))
 }
 
+fn unmount_cache(directory: &Path) -> Result<()> {
+    for attempt in 0..10 {
+        match mount::umount(directory) {
+            Ok(()) => return Ok(()),
+            Err(error) if attempt + 1 < 10 && error.chain().any(|cause| {
+                cause.downcast_ref::<std::io::Error>().is_some_and(|io| io.raw_os_error() == Some(libc::EBUSY))
+            }) => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!()
+}
+
 fn with_cache<T>(action: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    static CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = CACHE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let device = standalone::device("cache")?;
     let directory = Path::new(CACHE);
     fs::create_dir_all(directory)?;
     ensure!(fs::canonicalize(directory)? == directory, "cache mountpoint is not direct");
     let mounted = mount::visible(directory)?;
-    if let Some(visible) = mounted {
-        ensure!(!visible.read_only && visible.device == devnum(&device)? && visible.root == Path::new("/")
-            && visible.filesystem == "ext4", "GPT journal requires the original writable cache partition");
-        return action(directory);
-    }
-    ensure!(mount::points_of(devnum(&device)?)?.is_empty(), "cache is in use at another mountpoint");
+    let restore_ro = if let Some(visible) = mounted {
+        ensure!(visible.device == devnum(&device)? && visible.root == Path::new("/")
+            && visible.filesystem == "ext4", "GPT journal requires the original cache partition");
+        if !visible.read_only {
+            return action(directory);
+        }
+        unmount_cache(directory)?;
+        true
+    } else {
+        ensure!(mount::points_of(devnum(&device)?)?.is_empty(), "cache is in use at another mountpoint");
+        false
+    };
     mount::mount(&device, directory, "ext4", &["nodev".into(), "nosuid".into(), "noexec".into()])?;
     let result = action(directory);
-    let unmount = mount::umount(directory);
+    let unmount = unmount_cache(directory);
+    if restore_ro && unmount.is_ok() {
+        let _ = mount::mount_ro(&device, directory);
+    }
     match result {
         Ok(value) => { unmount?; Ok(value) }
         Err(error) => Err(error),
