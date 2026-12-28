@@ -1,8 +1,8 @@
 use crate::app::{
     Action, BackupAt, BackupEnd, BackupJob, BOOT_TARGET_FOLDER, CalcKey, ClashChoice, ClockAction, ClockTab, Confirm, Damage, Data, Dock, EraseStop, Field, FileKind, FileLocation,
-    FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, HeroArt, Hit, Install, JobEnd, Keys, LayoutCapacity, Place, Region, Rows,
+    FileOp, FileTask, Fold, Folder, Frame, FsAction, FsChoice, FsRow, HeroArt, Hit, Install, JobEnd, Keys, Place, Region, Rows,
     Screen, SkywardCheck, SkywardEnd, SkywardJob, SkywardStage, Slider, Source, State, Switch, Target, UsbDrive, UsbLink, Wipe,
-    ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, EFS_PART, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, SYSTEM_PART, TARGETS, TIME_ZONES, UTC, installs, listed,
+    ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, EFS_PART, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, SYSTEM_PART, TIME_ZONES, UTC, installs, listed,
 };
 use crate::canvas::Canvas;
 use crate::app::{ArchiveAction, FileSort, GPT_CAPACITIES, LineTarget, MULTI_ANDROID_CAPACITIES, Popup, SystemKernel};
@@ -59,7 +59,7 @@ pub struct Band {
 }
 
 pub fn render(screen: Screen, cx: &Ctx) -> Frame {
-    match screen {
+    let mut frame = match screen {
         Screen::Decrypt => decrypt(cx),
         Screen::Home => home(cx),
         Screen::Tools => tools(cx),
@@ -87,6 +87,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::Installing => installing(cx),
         Screen::About => about(cx),
         Screen::PartitionLayout => partition_layout(cx),
+        Screen::PartitionSizes => partition_sizes(cx),
         Screen::Specs => specs(cx),
         Screen::ScreenOff => screen_off(cx),
         Screen::Search => search(cx),
@@ -135,7 +136,82 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::WlanNetwork => wlan_network(cx),
         Screen::WlanAdd => wlan_add(cx),
         Screen::WlanSaved => wlan_saved(cx),
+    };
+    if let Some(menu) = cx.state.choice_menu.filter(|_| cx.state.choice_menu_screen == Some(screen)) {
+        frame.popup = Some(choice_popup(cx, menu));
     }
+    frame
+}
+
+fn choice_popup(cx: &Ctx, menu: crate::app::ChoiceMenu) -> Popup {
+    let (state, lang) = (cx.state, cx.state.lang);
+    match menu {
+        crate::app::ChoiceMenu::LayoutTarget => {
+            let rows = [
+                (lang.pick(crate::texts::ext::STATIC_PARTS), Some(Action::LayoutTarget(false)), state.layout_target.or(state.raphael_layout) == Some(false)),
+                (lang.pick(crate::texts::ext::DYNAMIC_PARTS), Some(Action::LayoutTarget(true)), state.layout_target.or(state.raphael_layout) == Some(true)),
+            ];
+            options_menu(cx, &[&rows], Some(lang.pick(crate::texts::ext::LAYOUT_AFTER)), Action::CloseChoices)
+        }
+        crate::app::ChoiceMenu::ScreenOff => {
+            let rows: Vec<_> = SCREEN_OFF.iter().enumerate().map(|(index, &value)|
+                (fmt::screen_off(lang, value).to_owned(), Some(Action::ScreenOff(index)), state.screen_off == index)).collect();
+            owned_options_menu(cx, &rows, Some(lang.pick(crate::texts::page::SCREEN_TIMEOUT)), Action::CloseChoices)
+        }
+        crate::app::ChoiceMenu::Reboot => {
+            let rows: Vec<_> = REBOOT_TARGETS.iter().enumerate().map(|(index, &(title, subtitle))| {
+                let label = subtitle.map_or_else(|| lang.pick(title).to_owned(), |subtitle| format!("{} · {}", lang.pick(title), lang.pick(subtitle)));
+                (label, Some(Action::RebootTarget(index)), state.reboot == index)
+            }).collect();
+            owned_options_menu(cx, &rows, Some(lang.pick(texts::reboot::TO)), Action::CloseChoices)
+        }
+        crate::app::ChoiceMenu::Language => {
+            let rows: Vec<_> = Lang::ALL.iter().map(|&value| (value.name(), Some(Action::Language(value)), value == lang)).collect();
+            options_menu(cx, &[&rows], Some(lang.pick(crate::texts::page::LANGUAGE)), Action::CloseChoices)
+        }
+        crate::app::ChoiceMenu::GptRestore => {
+            let automatic = lang.among("自动识别", "自動辨識", "Automatic");
+            let mut rows = vec![(automatic.to_owned(), Some(Action::GptCapacity(None)), state.gpt_capacity.is_none())];
+            rows.extend(GPT_CAPACITIES.iter().map(|&value| {
+                (format!("{value} GB"), Some(Action::GptCapacity(Some(value))), state.gpt_capacity == Some(value))
+            }));
+            owned_options_menu(cx, &rows, Some(lang.among("还原分区表", "還原分割區表", "Restore partition table")), Action::CloseChoices)
+        }
+        crate::app::ChoiceMenu::BootTarget => {
+            let rows: Vec<_> = state.boot_catalog.profiles.iter().enumerate().map(|(index, profile)|
+                (profile.name.clone(), Some(Action::BootTarget(index)), state.boot_target == Some(index))).collect();
+            owned_options_menu(cx, &rows, Some(lang.pick(crate::texts::ext::TARGET_OS)), Action::CloseChoices)
+        }
+        crate::app::ChoiceMenu::LayoutSize(partition) => {
+            if partition >= 3 {
+                return options_menu(cx, &[&[]], None, Action::CloseChoices);
+            }
+            let Some(sizes) = &state.layout_sizes else { return options_menu(cx, &[&[]], None, Action::CloseChoices) };
+            let Some(selected) = state.selected_layout_sizes() else { return options_menu(cx, &[&[]], None, Action::CloseChoices) };
+            let mut values: Vec<_> = sizes.available.iter().map(|target| target[partition]).collect();
+            values.sort_unstable();
+            values.dedup();
+            let rows: Vec<_> = values.into_iter().map(|bytes| {
+                let label = layout_size(bytes);
+                (label, Some(Action::LayoutSize(partition, bytes)), bytes == selected[partition])
+            }).collect();
+            owned_options_menu(cx, &rows, Some(["System", "Vendor", "CUST"][partition]), Action::CloseChoices)
+        }
+        crate::app::ChoiceMenu::TimeZone(region) => {
+            let mut zones: Vec<usize> = (0..TIME_ZONES.len()).filter(|&at| TIME_ZONES[at].region == Some(region)).collect();
+            zones.sort_by_key(|&at| fmt::utc_offset_seconds(state.now, fmt::rules(at)));
+            let rows: Vec<_> = zones.iter().map(|&at| {
+                let label = format!("{} · {}", lang.pick(TIME_ZONES[at].name), lang.pick(TIME_ZONES[at].cities));
+                (label, Some(Action::TimeZone(at)), state.time_zone == at)
+            }).collect();
+            owned_options_menu(cx, &rows, Some(lang.pick(region.name())), Action::CloseChoices)
+        }
+    }
+}
+
+fn owned_options_menu(cx: &Ctx, rows: &[(String, Option<Action>, bool)], title: Option<&str>, dismiss: Action) -> Popup {
+    let borrowed: Vec<_> = rows.iter().map(|(label, action, selected)| (label.as_str(), *action, *selected)).collect();
+    options_menu(cx, &[borrowed.as_slice()], title, dismiss)
 }
 
 /// Label and colour of each swipe-to-confirm control: the filesystem
@@ -143,7 +219,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
 pub fn confirm_label(which: Confirm, s: &State) -> (&'static str, bool) {
     use texts::confirm;
     if which == Confirm::SwitchLayout {
-        if s.layout_resize_mask() != 0 {
+        if s.layout_size_target.is_some() {
             return (s.lang.pick(crate::texts::ext::SWIPE_REPARTITION), true);
         }
         return (s.lang.pick(crate::texts::ext::SWIPE_SWITCH_FORMAT), true);
@@ -1392,15 +1468,16 @@ pub fn screen_off(cx: &Ctx) -> Frame {
     let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
     let mut c = page(cx);
     let top = t.m.content_top;
-    let labels = SCREEN_OFF.map(|ms| fmt::screen_off(l, ms));
-    let rows: Vec<Row> = labels.iter().enumerate().map(|(k, label)| Row::new(label).trail(Trail::Check(s.screen_off == k))).collect();
-    let times = widgets::list(&mut c, t, f, top, &rows);
-    let picks: Vec<Action> = (0..SCREEN_OFF.len()).map(Action::ScreenOff).collect();
-    let y = widgets::footnote(&mut c, t, f, times.bottom, l.pick(texts::screen_off::NOTE));
+    let selected = fmt::screen_off(l, SCREEN_OFF[s.screen_off]);
+    let current = Row::new(l.pick(texts::page::SCREEN_TIMEOUT))
+        .subtitle(l.pick(texts::screen_off::NOTE)).trail(Trail::Value(&selected));
+    let times = widgets::list(&mut c, t, f, top, &[current]);
+    let mut out = hits(&times.rows, &[Action::OpenChoice(crate::app::ChoiceMenu::ScreenOff)]);
+    out.extend(times.rows.iter().flat_map(|&rect| (0..SCREEN_OFF.len()).map(move |index| Hit { rect: Rect::new(rect.x + index as f32 * 2.0, rect.y, 1.0, 1.0), action: Action::ScreenOff(index) })));
     if SCREEN_OFF[s.screen_off].is_none() {
-        widgets::footnote(&mut c, t, f, y, l.pick(texts::screen_off::STAYS_ON));
+        widgets::footnote(&mut c, t, f, times.bottom, l.pick(texts::screen_off::STAYS_ON));
     }
-    Frame::new(t, c, hits(&times.rows, &picks), l.pick(texts::page::SCREEN_TIMEOUT), top)
+    Frame::new(t, c, out, l.pick(texts::page::SCREEN_TIMEOUT), top)
 }
 
 /// Mount manager: the slot's partitions, each with a switch to mount it
@@ -1893,20 +1970,10 @@ pub fn reboot(cx: &Ctx) -> Frame {
     let mut out = Vec::new();
     let top = t.m.content_top;
     let mut y = widgets::section_first(&mut c, t, f, top, l.pick(texts::reboot::TO));
-    let rows: Vec<Row> = REBOOT_TARGETS
-        .iter()
-        .enumerate()
-        .map(|(k, &(title, sub))| {
-            let r = Row::new(l.pick(title)).trail(Trail::Check(s.reboot == k));
-            match sub {
-                Some(text) => r.subtitle(l.pick(text)),
-                None => r,
-            }
-        })
-        .collect();
+    let rows = [reboot_selection_row(l, s.reboot)];
     let targets = widgets::list(&mut c, t, f, y, &rows);
-    let picks: Vec<Action> = (0..TARGETS.len()).map(Action::RebootTarget).collect();
-    out.extend(hits(&targets.rows, &picks));
+    out.extend(hits(&targets.rows, &[Action::OpenChoice(crate::app::ChoiceMenu::Reboot)]));
+    out.extend(targets.rows.iter().flat_map(|&rect| (0..REBOOT_TARGETS.len()).map(move |index| Hit { rect: Rect::new(rect.x + index as f32 * 2.0, rect.y, 1.0, 1.0), action: Action::RebootTarget(index) })));
     y = targets.bottom;
     if s.raphael_boot_switch {
         let entry = widgets::list(&mut c, t, f, y + t.m.card_gap, &[Row::new(boot_switch_title(l))]);
@@ -1917,6 +1984,15 @@ pub fn reboot(cx: &Ctx) -> Frame {
     let track = widgets::confirm(&mut c, t, f, y + t.m.dp(28.0), label, danger, s.confirm);
     out.push(Hit { rect: track, action: Action::Confirm(Confirm::Reboot) });
     Frame::new(t, if s.raphael_boot_switch { fit(c, t, track.y + track.h) } else { c }, out, l.pick(texts::page::REBOOT), top)
+}
+
+fn reboot_selection_row(lang: Lang, index: usize) -> Row<'static> {
+    let (title, subtitle) = REBOOT_TARGETS[index];
+    let row = Row::new(lang.pick(texts::reboot::TO)).trail(Trail::Value(lang.pick(title)));
+    match subtitle {
+        Some(subtitle) => row.subtitle(lang.pick(subtitle)),
+        None => row,
+    }
 }
 
 fn root_management(screen: Screen, cx: &Ctx) -> Frame {
@@ -2246,16 +2322,15 @@ fn boot_switch(cx: &Ctx) -> Frame {
         l.pick(crate::texts::ext::TARGET_OS)
     };
     let y = widgets::section_first(&mut c, t, f, top, legacy);
-    let rows: Vec<_> = catalog.profiles.iter().enumerate().map(|(i, profile)| {
-        let detail = if catalog.current.as_ref() == Some(&profile.name) {
-            l.pick(crate::texts::ext::CURRENT_BOOT)
-        } else if catalog.last.as_ref() == Some(&profile.name) {
-            l.pick(crate::texts::ext::LAST_SELECTED)
-        } else if profile.with_dtbo { "boot + dtbo" } else { "boot" };
-        Row::new(&profile.name).subtitle(detail).trail(Trail::Check(s.boot_target == Some(i)))
-    }).collect();
+    let selected = s.boot_target.and_then(|i| catalog.profiles.get(i)).or_else(|| catalog.profiles.first());
+    let row = Row::new(legacy);
+    let rows = [match selected {
+        Some(profile) => row.trail(Trail::Value(&profile.name)),
+        None => row.subtitle(l.pick(crate::texts::ext::NO_BOOT_PROFILES)),
+    }];
     let choices = widgets::list(&mut c, t, f, y, &rows);
-    let mut out = hits(&choices.rows, &(0..rows.len()).map(Action::BootTarget).collect::<Vec<_>>());
+    let mut out = hits(&choices.rows, &[Action::OpenChoice(crate::app::ChoiceMenu::BootTarget)]);
+    out.extend(choices.rows.iter().flat_map(|&rect| (0..catalog.profiles.len()).map(move |index| Hit { rect: Rect::new(rect.x + index as f32 * 2.0, rect.y, 1.0, 1.0), action: Action::BootTarget(index) })));
     let mut y = choices.bottom;
     if !s.data.storage_open() {
         y = widgets::footnote(&mut c, t, f, y, l.pick(crate::texts::ext::STORAGE_LOCKED));
@@ -2483,46 +2558,22 @@ fn partition_layout(cx: &Ctx) -> Frame {
     let top = theme.m.content_top;
     let title = lang.pick(crate::texts::ext::PARTITION_LAYOUT);
     let mut bottom = widgets::section_first(&mut canvas, theme, fonts, top, lang.pick(crate::texts::ext::LAYOUT_AFTER));
-    let rows = [false, true].map(|target| {
-        let name = if target { lang.pick(crate::texts::ext::DYNAMIC_PARTS) } else { lang.pick(crate::texts::ext::STATIC_PARTS) };
-        let row = Row::new(name).trail(Trail::Check(state.layout_target.or(state.raphael_layout) == Some(target)));
-        if state.raphael_layout == Some(target) { row.subtitle(lang.pick(crate::texts::ext::CURRENT_LAYOUT)) } else { row }
-    });
+    let selected_layout = state.layout_target.or(state.raphael_layout).unwrap_or(false);
+    let selected_name = if selected_layout { lang.pick(crate::texts::ext::DYNAMIC_PARTS) } else { lang.pick(crate::texts::ext::STATIC_PARTS) };
+    let rows = [Row::new(lang.pick(crate::texts::ext::LAYOUT_AFTER)).trail(Trail::Value(selected_name))];
     let choices = widgets::list(&mut canvas, theme, fonts, bottom, &rows);
-    let mut actions = hits(&choices.rows, &[Action::LayoutTarget(false), Action::LayoutTarget(true)]);
+    let mut actions = hits(&choices.rows, &[Action::OpenChoice(crate::app::ChoiceMenu::LayoutTarget)]);
     bottom = choices.bottom;
-    let mut capacity_rows = Vec::new();
-    let mut capacity_actions = Vec::new();
-    for partition in LayoutCapacity::ALL {
-        let Some(expanded) = state.layout_resize_choices[partition.index()] else { continue };
-        let label = match (partition, expanded) {
-            (LayoutCapacity::System, false) => lang.pick(crate::texts::ext::EXPAND_SYSTEM_6G),
-            (LayoutCapacity::System, true) => lang.pick(crate::texts::ext::RESTORE_SYSTEM_VENDOR),
-            (LayoutCapacity::Cust, false) => lang.pick(crate::texts::ext::EXPAND_CUST_8G),
-            (LayoutCapacity::Cust, true) => lang.pick(crate::texts::ext::RESTORE_CUST_1G),
-        };
-        let detail = if partition == LayoutCapacity::Cust {
-            lang.pick(crate::texts::ext::CUST_STAYS_PHYSICAL)
-        } else {
-            lang.pick(crate::texts::ext::ALSO_CHANGES_VENDOR)
-        };
-        capacity_rows.push(Row::new(label).subtitle(detail).trail(Trail::Check(state.layout_resize[partition.index()])));
-        capacity_actions.push(Action::LayoutResize(partition));
-    }
-    if state.raphael_layout.is_some() && !capacity_rows.is_empty() {
-        bottom = widgets::section(&mut canvas, theme, fonts, bottom, lang.pick(crate::texts::ext::PHYSICAL_CAPACITY_OPT));
-        let options = widgets::list(&mut canvas, theme, fonts, bottom, &capacity_rows);
-        actions.extend(hits(&options.rows, &capacity_actions));
+    if state.offers(Screen::PartitionSizes) && let Some(sizes) = state.selected_layout_sizes() {
+        let detail = format!("System {} · Vendor {} · CUST {}", layout_size(sizes[0]), layout_size(sizes[1]), layout_size(sizes[2]));
+        let row = Row::new(partition_sizes_title(lang)).subtitle(&detail);
+        let options = widgets::list(&mut canvas, theme, fonts, bottom + theme.m.card_gap, &[row]);
+        actions.extend(hits(&options.rows, &[Action::Open(Screen::PartitionSizes)]));
         bottom = options.bottom;
     }
-    let resize_mask = state.layout_resize_mask();
-    if resize_mask != 0 && !state.layout_resize_valid[resize_mask] {
-        bottom = widgets::paragraph(&mut canvas, theme, fonts, bottom + theme.m.card_gap, lang.pick(crate::texts::ext::CAPACITY_COMBO_UNSAFE));
-    } else if state.layout_target.is_some() || resize_mask != 0 {
-        if resize_mask != 0 && state.layout_target.is_none() {
-            bottom = widgets::paragraph(&mut canvas, theme, fonts, bottom + theme.m.card_gap, lang.pick(crate::texts::ext::RESIZE_KEEP_LAYOUT));
-        }
-        let warning = if resize_mask != 0 {
+    let resize = state.layout_size_target.is_some();
+    if state.layout_target.is_some() || resize {
+        let warning = if resize {
             lang.pick(crate::texts::ext::REPARTITION_WARNING)
         } else { lang.pick(crate::texts::ext::SWITCH_LAYOUT_WARNING) };
         bottom = widgets::paragraph(&mut canvas, theme, fonts, bottom + theme.m.card_gap, warning);
@@ -2532,6 +2583,46 @@ fn partition_layout(cx: &Ctx) -> Frame {
         bottom = track.y + track.h;
     }
     Frame::new(theme, fit(canvas, theme, bottom), actions, title, top)
+}
+
+fn layout_size(bytes: u64) -> String {
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    if bytes.is_multiple_of(GIB) {
+        format!("{} GiB", bytes / GIB)
+    } else if bytes % GIB == GIB / 2 {
+        format!("{}.5 GiB", bytes / GIB)
+    } else if bytes.is_multiple_of(MIB) {
+        format!("{} MiB", bytes / MIB)
+    } else {
+        format!("{:.2} GiB", bytes as f64 / GIB as f64)
+    }
+}
+
+fn partition_sizes_title(lang: Lang) -> &'static str {
+    lang.pick(crate::texts::ext::PHYSICAL_CAPACITY_OPT)
+}
+
+fn partition_sizes(cx: &Ctx) -> Frame {
+    let (theme, fonts, state, lang) = (cx.t, cx.f, cx.state, cx.state.lang);
+    let mut canvas = long_page(cx);
+    let top = theme.m.content_top;
+    let mut bottom = top;
+    let mut actions = Vec::new();
+    if let (Some(capacities), Some(selected)) = (&state.layout_sizes, state.selected_layout_sizes()) {
+        let labels: Vec<_> = selected.into_iter().map(layout_size).collect();
+        let rows: Vec<_> = ["System", "Vendor", "CUST"].into_iter().zip(&labels)
+            .map(|(name, value)| Row::new(name).trail(Trail::Value(value))).collect();
+        let options = widgets::list(&mut canvas, theme, fonts, top, &rows);
+        actions.extend(options.rows.iter().enumerate().map(|(index, &rect)| Hit {
+            rect, action: Action::OpenChoice(crate::app::ChoiceMenu::LayoutSize(index)),
+        }));
+        bottom = options.bottom;
+        if capacities.available.is_empty() {
+            bottom = widgets::footnote(&mut canvas, theme, fonts, bottom, lang.pick(crate::texts::ext::UNAVAILABLE));
+        }
+    }
+    Frame::new(theme, fit(canvas, theme, bottom), actions, partition_sizes_title(lang), top)
 }
 
 fn auto_patch_rows(c: &mut Canvas, cx: &Ctx, y: f32, out: &mut Vec<Hit>) -> f32 {
@@ -4001,16 +4092,17 @@ fn gpt_restore(cx: &Ctx) -> Frame {
             let physical = fmt::file_size(info.bytes);
             let facts = [(lang.among("物理 UFS 容量", "實體 UFS 容量", "Physical UFS size"), physical)];
             bottom = widgets::info_card(&mut canvas, t, f, bottom + t.m.card_gap, &facts);
-            let options = GPT_CAPACITIES.map(|size| format!("{size} GB"));
-            let automatic = format!("{} · {detected}", lang.among("自动识别", "自動辨識", "Automatic"));
-            let mut rows = vec![Row::new(&automatic).trail(Trail::Check(s.gpt_capacity.is_none()))];
-            rows.extend(GPT_CAPACITIES.iter().zip(&options).map(|(&capacity, label)| {
-                Row::new(label).trail(Trail::Check(s.gpt_capacity == Some(capacity)))
-            }));
+            let manual = s.gpt_capacity.map(|capacity| format!("{capacity} GB"));
+            let row = Row::new(lang.among("分区容量", "分割區容量", "Partition capacity"));
+            let rows = [match manual.as_deref() {
+                Some(capacity) => row.trail(Trail::Value(capacity)),
+                None => row.subtitle(&detected).trail(Trail::Value(lang.among("自动识别", "自動辨識", "Automatic"))),
+            }];
             let list = widgets::list(&mut canvas, t, f, bottom + t.m.card_gap, &rows);
-            let capacities = std::iter::once(Action::GptCapacity(None))
-                .chain(GPT_CAPACITIES.map(|size| Action::GptCapacity(Some(size)))).collect::<Vec<_>>();
-            actions.extend(hits(&list.rows, &capacities));
+            actions.extend(hits(&list.rows, &[Action::OpenChoice(crate::app::ChoiceMenu::GptRestore)]));
+            actions.extend(list.rows.iter().flat_map(|&rect| std::iter::once(Action::GptCapacity(None))
+                .chain(GPT_CAPACITIES.map(|size| Action::GptCapacity(Some(size))))
+                .enumerate().map(move |(index, action)| Hit { rect: Rect::new(rect.x + index as f32 * 2.0, rect.y, 1.0, 1.0), action })));
             bottom = list.bottom;
             if s.gpt_restore_choice().is_some() {
                 bottom = widgets::paragraph(&mut canvas, t, f, bottom + t.m.card_gap, lang.among(
@@ -4960,12 +5052,28 @@ fn options_menu(cx: &Ctx, groups: &[&[MenuItem<'_>]], title: Option<&str>, dismi
     let title_height = if title.is_some() { metrics.dp(32.0) } else { 0.0 };
     let row_count = groups.iter().map(|group| group.len()).sum::<usize>();
     let spacing = pad * 2.0 + title_height + gap * (groups.len() - 1) as f32;
-    let row_height = metrics.dp(44.0).min((metrics.h as f32 - button.y - pad - spacing) / row_count as f32);
+    let anchor = if dismiss == Action::CloseChoices { state.choice_anchor } else { None };
+    let bottom = metrics.h as f32 - metrics.margin;
+    let top = if anchor.is_some() { metrics.margin } else { button.y };
+    let row_height = if row_count == 0 {
+        0.0
+    } else {
+        metrics.dp(44.0).min((bottom - top - spacing).max(0.0) / row_count as f32)
+    };
     let height = spacing + row_height * row_count as f32;
     let shadow = metrics.dp(30.0).ceil();
     let inset = metrics.dp(20.0);
-    let x = (right - width - shadow).round() as i32;
-    let y = (button.y - shadow).round() as i32;
+    let screen_width = metrics.w as f32;
+    let card_x = anchor.map_or(right - width, |rect| {
+        (rect.x + (rect.w - width) / 2.0).clamp(metrics.margin, screen_width - width - metrics.margin)
+    });
+    let card_y = anchor.map_or(button.y, |rect| {
+        let offset = metrics.dp(8.0);
+        let below = rect.y + rect.h + offset;
+        if below + height <= bottom { below } else { (rect.y - height - offset).max(top) }
+    });
+    let x = (card_x - shadow).round() as i32;
+    let y = (card_y - shadow).round() as i32;
     let mut canvas = Canvas::new((width + 2.0 * shadow).ceil() as u32, (height + 2.0 * shadow).ceil() as u32);
     canvas.shadow_round_rect(shadow, shadow, width, height, radius, metrics.dp(8.0), palette.shadow);
 
@@ -5356,10 +5464,10 @@ pub fn language(cx: &Ctx) -> Frame {
     let (t, f, l) = (cx.t, cx.f, cx.state.lang);
     let mut c = long_page(cx);
     let top = t.m.content_top;
-    let rows: Vec<Row> = Lang::ALL.iter().map(|&k| Row::new(k.name()).trail(Trail::Check(k == l))).collect();
-    let list = widgets::list(&mut c, t, f, top, &rows);
-    let out = hits(&list.rows, &Lang::ALL.map(Action::Language));
-    Frame::new(t, fit(c, t, list.bottom), out, l.pick(texts::page::LANGUAGE), top)
+    let current = widgets::list(&mut c, t, f, top, &[Row::new(l.pick(texts::page::LANGUAGE)).trail(Trail::Value(l.name()))]);
+    let mut out = hits(&current.rows, &[Action::OpenChoice(crate::app::ChoiceMenu::Language)]);
+    out.extend(current.rows.iter().flat_map(|&rect| Lang::ALL.into_iter().enumerate().map(move |(index, value)| Hit { rect: Rect::new(rect.x + index as f32 * 2.0, rect.y, 1.0, 1.0), action: Action::Language(value) })));
+    Frame::new(t, fit(c, t, current.bottom), out, l.pick(texts::page::LANGUAGE), top)
 }
 
 /// The time zone the status bar's clock and the times on the pages keep.
@@ -5411,12 +5519,17 @@ pub fn time_zones(cx: &Ctx, region: Region) -> Frame {
     let top = t.m.content_top;
     let mut zones: Vec<usize> = (0..TIME_ZONES.len()).filter(|&at| TIME_ZONES[at].region == Some(region)).collect();
     zones.sort_by_key(|&at| fmt::utc_offset_seconds(s.now, fmt::rules(at)));
-    let lines: Vec<String> = zones.iter().map(|&at| format!("{} · {}", fmt::utc_offset(s.now, fmt::rules(at)), l.pick(TIME_ZONES[at].cities))).collect();
-    let kept = s.zone_listed();
-    let rows: Vec<Row> = zones.iter().zip(&lines).map(|(&at, line)| Row::new(l.pick(TIME_ZONES[at].name)).subtitle(line).trail(Trail::Check(kept == Some(at)))).collect();
+    let row = Row::new(l.pick(region.name()));
+    let rows = [match s.zone_listed().filter(|&at| TIME_ZONES[at].region == Some(region)) {
+        Some(at) => row.subtitle(l.pick(TIME_ZONES[at].cities)).trail(Trail::Value(l.pick(TIME_ZONES[at].name))),
+        None => row.subtitle(l.pick(texts::time_zone::CHOOSE)),
+    }];
     let list = widgets::list(&mut c, t, f, top, &rows);
-    let picks: Vec<Action> = zones.iter().map(|&at| Action::TimeZone(at)).collect();
-    Frame::new(t, fit(c, t, list.bottom), hits(&list.rows, &picks), l.pick(region.name()), top)
+    let mut out = hits(&list.rows, &[Action::OpenChoice(crate::app::ChoiceMenu::TimeZone(region))]);
+    out.extend(list.rows.iter().flat_map(|&rect| zones.iter().enumerate().map(move |(index, &at)| Hit {
+        rect: Rect::new(rect.x + index as f32 * 2.0, rect.y, 1.0, 1.0), action: Action::TimeZone(at),
+    })));
+    Frame::new(t, fit(c, t, list.bottom), out, l.pick(region.name()), top)
 }
 
 /// Saving the logs, as a bug report asks for them.
@@ -5675,6 +5788,18 @@ pub fn unhandled(cx: &Ctx) -> Frame {
 mod tests {
     use super::*;
     use crate::app::BackupRefusal;
+
+    #[test]
+    fn reboot_selection_separates_name_from_note() {
+        let fastboot = reboot_selection_row(Lang::Hans, 2);
+        assert_eq!(fastboot.title, "重启到");
+        assert_eq!(fastboot.sub, Some("用户空间 fastbootd"));
+        assert!(matches!(fastboot.trail, Trail::Value("Fastboot")));
+
+        let system = reboot_selection_row(Lang::Hans, 0);
+        assert_eq!(system.sub, None);
+        assert!(matches!(system.trail, Trail::Value("系统")));
+    }
 
     #[test]
     fn the_mount_note_does_not_tell_standard_raphael_it_has_super() {

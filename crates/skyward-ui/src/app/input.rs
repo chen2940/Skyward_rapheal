@@ -145,6 +145,9 @@ impl App {
                         .map(|h| (h.action, h.rect))
                 };
                 let action = hit.map(|h| h.0);
+                if let Some((Action::OpenChoice(_), rect)) = hit.as_ref() {
+                    self.state.choice_anchor = Some(Rect { y: rect.y - scroll, ..*rect });
+                }
                 if on_dock.is_none() && on_strip.is_none()
                     && (!self.bar.on || self.state.aera_browser.is_some() || y >= widgets::bar_bottom(&t))
                     && matches!(action, None | Some(Action::TypeInto(_) | Action::Browser(BrowserAction::Address)))
@@ -194,7 +197,7 @@ impl App {
                             self.dirty = true;
                             Drag::Edge { start: x0, from_left, armed: false, x, cy: y0 - m.dp(CUE_LIFT_DP) }
                         }
-                        _ if dy.abs() > slop && (self.state.file_menu || self.state.auto_patch_menu) => Drag::Idle,
+                        _ if dy.abs() > slop && (self.state.file_menu || self.state.auto_patch_menu || self.state.choice_menu.is_some()) => Drag::Idle,
                         _ if dy.abs() > slop => {
                             let history = self.frame.as_ref().and_then(|fr| fr.scrollback).filter(|(r, _)| r.contains(x0, y0 + scroll));
                             if let Some((_, pitch)) = history {

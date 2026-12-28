@@ -222,6 +222,7 @@ impl App {
                 *install = Install::Choosing(Choice { kind, size, partitions, partition: suggestion, })
             }
             Event::Script { dynamic, cust_pool } => *install = Install::ConfirmingScript { dynamic, cust_pool },
+            Event::GptWriting => {}
             Event::Running => {
                 *install = Install::Scripting { stage: None, running: true };
                 self.state.script_output.clear();

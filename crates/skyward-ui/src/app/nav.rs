@@ -15,6 +15,7 @@ impl App {
 
     pub(super) fn push(&mut self, screen: Screen) {
         self.state.auto_patch_menu = false;
+        self.state.clear_choice_menu();
         self.stack.push((screen, 0.0, Focus::Unset));
         self.settle_page();
         self.refresh();
@@ -393,8 +394,9 @@ impl App {
             }
             Screen::PartitionLayout => {
                 self.state.layout_target = None;
-                self.state.layout_resize = [false; 2];
+                self.state.layout_size_target = None;
                 self.state.confirm = 0.0;
+                self.state.clear_choice_menu();
                 Vec::new()
             }
             Screen::Restore => vec![self.find_backups()],

@@ -20,8 +20,8 @@ pub struct AeraCatalog {
 }
 
 impl State {
-    pub(crate) fn layout_resize_mask(&self) -> usize {
-        usize::from(self.layout_resize[0]) | (usize::from(self.layout_resize[1]) << 1)
+    pub(crate) fn selected_layout_sizes(&self) -> Option<[u64; 3]> {
+        self.layout_sizes.as_ref().map(|sizes| self.layout_size_target.unwrap_or(sizes.current))
     }
 }
 
@@ -132,9 +132,11 @@ pub struct State {
     pub gpt_restore: Option<Result<GptRestoreInfo, String>>,
     pub gpt_capacity: Option<u16>,
     pub layout_target: Option<bool>,
-    pub layout_resize: [bool; 2],
-    pub layout_resize_choices: [Option<bool>; 2],
-    pub layout_resize_valid: [bool; 4],
+    pub layout_sizes: Option<LayoutCapacities>,
+    pub layout_size_target: Option<[u64; 3]>,
+    pub choice_menu: Option<ChoiceMenu>,
+    pub choice_menu_screen: Option<Screen>,
+    pub choice_anchor: Option<Rect>,
     /// Recovery is using its own storage because Android media does not exist yet.
     pub raphael_staging: bool,
     /// Where a backup goes.
@@ -318,9 +320,11 @@ impl Default for State {
             gpt_restore: None,
             gpt_capacity: None,
             layout_target: None,
-            layout_resize: [false; 2],
-            layout_resize_choices: [None; 2],
-            layout_resize_valid: [false; 4],
+            layout_sizes: None,
+            layout_size_target: None,
+            choice_menu: None,
+            choice_menu_screen: None,
+            choice_anchor: None,
             raphael_staging: false,
             backup_to: Place::Storage,
             compress: false,
@@ -391,6 +395,14 @@ impl Default for State {
             skyward_job: None,
             traffic: Traffic::default(),
         }
+    }
+}
+
+impl State {
+    pub(crate) fn clear_choice_menu(&mut self) {
+        self.choice_menu = None;
+        self.choice_menu_screen = None;
+        self.choice_anchor = None;
     }
 }
 
@@ -475,6 +487,8 @@ impl State {
         match screen {
             Screen::Wlan | Screen::WlanSaved | Screen::WifiTransfer => self.wlan.is_some(),
             Screen::PartitionLayout | Screen::GptRestore => self.raphael_layout.is_some(),
+            Screen::PartitionSizes => self.raphael_layout.is_some()
+                && self.layout_sizes.as_ref().is_some_and(|sizes| sizes.available.len() > 1),
             Screen::SkywardUpdate => self.wlan.is_some() && (self.raphael_retrofit || self.raphael_layout.is_some()),
             Screen::Avb | Screen::Selinux => self.raphael_security,
             Screen::Relabel => self.raphael_security,

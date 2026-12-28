@@ -8,7 +8,7 @@ use crate::adb::{self, Connection, Offer, Service};
 use crate::asked::Asked;
 use crate::blockmap::BlockMap;
 use crate::ffs::{self, Endpoints, Shared, Usb};
-use crate::fuse::{self, Fault, LocalFile, Mount};
+use crate::fuse::{self, Fault, LocalFile};
 use crate::image::{self, Image, ImageKind, Layout, RaphaelImageRoute};
 use crate::package::{self, Package, RetrofitScript};
 use crate::script::{self, Bar, Request};
@@ -247,6 +247,7 @@ enum Done {
     /// The install script ended with this status; `wipe_cache` when it
     /// asked for the cache partition to be erased after.
     Script { code: i32, wipe_cache: bool },
+    Repartition(tempfile::TempDir),
     Error(anyhow::Error),
 }
 
@@ -276,7 +277,7 @@ fn receive(ctx: &mut Context, mut conn: Connection<Endpoints>, offer: Offer, res
     };
     let verify_blocks = ctx.options.verify_install || ctx.options.check_signature;
     let mount = mounted.serve_with_verify(conn, verify_blocks);
-    let done = install(ctx, Some(&mount), offer.size, None).unwrap_or_else(Done::Error);
+    let done = install(ctx, offer.size, None, !rescue).unwrap_or_else(Done::Error);
     let (mut conn, served) = mount.unmount();
     let adb::Transfer { bytes, elapsed } = conn.take_transfer();
     let rate = if elapsed.is_zero() { 0.0 } else { bytes as f64 / (1 << 20) as f64 / elapsed.as_secs_f64() };
@@ -284,7 +285,7 @@ fn receive(ctx: &mut Context, mut conn: Connection<Endpoints>, offer: Offer, res
         "install: sideload fetched {bytes} bytes in {} ms ({rate:.2} MiB/s, verify={verify_blocks}); install elapsed {} ms",
         elapsed.as_millis(), started.elapsed().as_millis(),
     ));
-    let outcome = conclude(done, served, ctx.origin);
+    let outcome = conclude(ctx, done, served);
     finish(&mut conn, ending(&outcome));
     (outcome, conn)
 }
@@ -350,10 +351,10 @@ fn run_file(ctx: &mut Context, path: &Path) -> Outcome {
                     let started = Instant::now();
                     let _ = kmsg(&format!("install: {}, {} bytes (direct bind mount)", path.display(), meta.len()));
                     ctx.send(Event::Checking { size: meta.len() });
-                    let done = install::<LocalFile>(ctx, None, meta.len(), file_name).unwrap_or_else(Done::Error);
+                    let done = install(ctx, meta.len(), file_name, true).unwrap_or_else(Done::Error);
                     drop(direct);
                     let _ = kmsg(&format!("install: direct local install elapsed {} ms", started.elapsed().as_millis()));
-                    return conclude(done, Ok(None), ctx.origin);
+                    return conclude(ctx, done, Ok(None));
                 }
                 Err(e) => {
                     let _ = kmsg(&format!("install: direct bind mount unavailable ({e:#}); falling back to FUSE"));
@@ -396,9 +397,9 @@ fn serve_local<S: fuse::Source + Send + 'static>(ctx: &mut Context, source: S, o
     };
     let verify_blocks = ctx.options.verify_install || ctx.options.check_signature;
     let mount = mounted.serve_with_verify(source, verify_blocks);
-    let done = install(ctx, Some(&mount), offer.size, file_name).unwrap_or_else(Done::Error);
+    let done = install(ctx, offer.size, file_name, true).unwrap_or_else(Done::Error);
     let (_, served) = mount.unmount();
-    conclude(done, served, ctx.origin)
+    conclude(ctx, done, served)
 }
 
 /// Tell the computer the package has been read, so `adb sideload` ends; in
@@ -491,7 +492,8 @@ fn rescue_answer(name: &str) -> String {
 
 /// The outcome, given how serving the package went: a package that stopped
 /// being readable explains whatever failed after.
-fn conclude(done: Done, served: Result<Option<Fault>>, origin: Origin) -> Outcome {
+fn conclude(ctx: &mut Context, done: Done, served: Result<Option<Fault>>) -> Outcome {
+    let origin = ctx.origin;
     match (done, served) {
         (_, Ok(Some(Fault::Changed(index)))) => {
             let _ = kmsg(&format!("install: package block {index} changed during installation"));
@@ -516,6 +518,11 @@ fn conclude(done: Done, served: Result<Option<Fault>>, origin: Origin) -> Outcom
             Origin::Computer => Failure::Disconnected,
             Origin::File | Origin::Asked { .. } => Failure::Unreadable(why),
         }),
+        (Done::Repartition(staged), Ok(None)) => match run_gpt_script(ctx, &staged.path().join("package.zip")) {
+            Ok(0) => Outcome::Ran { wipe_cache: false },
+            Ok(code) => Outcome::Failed(Failure::Script(code)),
+            Err(error) => failed(error),
+        },
         (Done::Script { code, .. }, Ok(None)) => Outcome::Failed(Failure::Script(code)),
         (Done::Error(e), Ok(None)) => failed(e),
     }
@@ -523,7 +530,7 @@ fn conclude(done: Done, served: Result<Option<Fault>>, origin: Origin) -> Outcom
 
 /// Install the package being served; `file_name` is the name
 /// of its file, where it is one on the phone.
-fn install<S>(ctx: &mut Context, _mount: Option<&Mount<S>>, size: u64, file_name: Option<&str>) -> Result<Done> {
+fn install(ctx: &mut Context, size: u64, file_name: Option<&str>, interactive_gpt: bool) -> Result<Done> {
     let opened = Instant::now();
     let file = File::open(fuse::PACKAGE).context("open the package")?;
     let retrofit = ctx.options.prepare_raphael_system.is_some();
@@ -553,10 +560,10 @@ fn install<S>(ctx: &mut Context, _mount: Option<&Mount<S>>, size: u64, file_name
             let mut zip = archive.context("script package has no ZIP directory")?;
             let started = Instant::now();
             let raphael = ctx.options.raphael_ota_keys;
+            let mut gpt = false;
             if raphael {
                 let requirements = package::inspect_script_requirements(&mut zip)?;
-                ensure!(!requirements.raw_disk_restore,
-                    "this ZIP writes a raw GPT to a whole UFS disk; use Raphael Partition Management to restore a supported layout instead");
+                gpt = requirements.edits_gpt || requirements.raw_disk_restore;
                 ensure!(!requirements.twrp || script_tool_exists("twrp"),
                     "the package requires the twrp command before checking partition layout; use the recovery specified by the package author or a Skyward-compatible ZIP");
             }
@@ -566,7 +573,7 @@ fn install<S>(ctx: &mut Context, _mount: Option<&Mount<S>>, size: u64, file_name
                 Ok((false, RetrofitScript::Ordinary))
             };
             let _ = kmsg(&format!("install: ZIP preflight {} ms", started.elapsed().as_millis()));
-            run_script(ctx, hints, zip)
+            run_script(ctx, hints, zip, gpt, interactive_gpt, size)
         }
         Package::Unknown => Ok(Done::Decided(Outcome::Refused(Refusal::Unknown))),
     }
@@ -938,7 +945,9 @@ fn script_tool_exists(tool: &str) -> bool {
     })
 }
 
-fn run_script<R: Read + io::Seek>(ctx: &mut Context, hints: Result<(bool, RetrofitScript)>, mut zip: zip::ZipArchive<R>) -> Result<Done> {
+fn run_script<R: Read + io::Seek>(ctx: &mut Context, hints: Result<(bool, RetrofitScript)>,
+    mut zip: zip::ZipArchive<R>, gpt: bool, interactive_gpt: bool, size: u64) -> Result<Done>
+{
     if let Some(refusal) = short_of_charge(ctx.origin, ctx.options.allow_low_battery)? {
         return Ok(Done::Decided(Outcome::Refused(refusal)));
     }
@@ -950,7 +959,12 @@ fn run_script<R: Read + io::Seek>(ctx: &mut Context, hints: Result<(bool, Retrof
     // agrees to it first; the system agreed to what it asked for.
     let dynamic = hints.as_ref().is_ok_and(|(dynamic, _)| *dynamic);
     let cust_pool = matches!(&hints, Ok((_, RetrofitScript::CustPool(_))));
+    let gpt = gpt || matches!(&hints, Ok((_, RetrofitScript::LegacyCustResize)));
     let external = external_script_source(ctx.origin, ctx.source_path.as_deref());
+    if gpt {
+        ensure!(interactive_gpt && !matches!(ctx.origin, Origin::Asked { .. })
+            && ctx.options.prepare_raphael_gpt.is_some(), "select the GPT ZIP in Recovery or use ADB sideload");
+    }
     if cust_pool || !matches!(ctx.origin, Origin::Asked { .. }) {
         ctx.send(Event::Script { dynamic, cust_pool });
         match ctx.commands.recv() {
@@ -960,8 +974,10 @@ fn run_script<R: Read + io::Seek>(ctx: &mut Context, hints: Result<(bool, Retrof
         }
     }
     let (_, script) = hints?;
-    ensure!(!matches!(script, RetrofitScript::LegacyCustResize),
-        "this ZIP rewrites GPT; use Partition Management to change the partition layout");
+    if gpt {
+        drop(zip);
+        return stage_gpt_zip(size);
+    }
     if cust_pool {
         ensure!(ctx.options.prepare_raphael_cust_pool.is_some(), "switch to the Raphael dynamic partition mode before installing this CUST pool ROM");
     }
@@ -1034,8 +1050,39 @@ fn run_script<R: Read + io::Seek>(ctx: &mut Context, hints: Result<(bool, Retrof
         None
     };
     let (code, wipe_cache) = run_binary(ctx, true, system, magisk, scratch.as_ref(), raphael, cache,
-        mounts.as_ref().map_or(&[], |table| table.entries.as_slice()))?;
+        mounts.as_ref().map_or(&[], |table| table.entries.as_slice()), Path::new(fuse::PACKAGE))?;
     Ok(Done::Script { code, wipe_cache })
+}
+
+fn stage_gpt_zip(size: u64) -> Result<Done> {
+    let stage = tempfile::Builder::new().prefix("gpt-install-").tempdir_in("/tmp")?;
+    let source = File::open(fuse::PACKAGE)?;
+    let mut staged = File::create_new(stage.path().join("package.zip"))?;
+    ensure!(io::copy(&mut source.take(size.saturating_add(1)), &mut staged).context("stage GPT ZIP in Recovery RAM")? == size,
+        "GPT ZIP changed length while staging");
+    Ok(Done::Repartition(stage))
+}
+
+fn run_gpt_script(ctx: &mut Context, path: &Path) -> Result<i32> {
+    let prepare = ctx.options.prepare_raphael_gpt.context("GPT installation is unavailable")?;
+    let mut zip = package::open_zip(File::open(path)?)?;
+    extract_script(&mut zip, false)?;
+    drop(zip);
+    shell_at_sbin()?;
+    prepare_raphael_write(ctx)?;
+    let dynamic = ctx.options.prepare_raphael_system.is_some();
+    if dynamic {
+        detach_system(ctx)?;
+    }
+    let check = prepare(dynamic).context("prepare for the GPT installer")?;
+    let result = run_binary(ctx, true, None, false, None, true, None, &[], path);
+    let changed = check();
+    if !matches!(changed, Ok(false)) {
+        ctx.send(Event::GptWriting);
+    }
+    let (code, _) = result?;
+    changed.context("check the disk partition tables after the GPT installer")?;
+    Ok(code)
 }
 
 fn offers_installed_rom(script: &RetrofitScript, block_ota: bool) -> bool {
@@ -1140,7 +1187,7 @@ impl Drop for Group {
 /// keep all it asks for and writes in the log, and give how it ended and
 /// whether it asked for the cache partition to be erased after. What it
 /// leaves running is ended with it.
-fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>, magisk: bool, scratch: Option<&InstallScratch>, wide_sh: bool, cache: Option<BlockOtaCache>, mounts: &[RaphaelInstallMount]) -> Result<(i32, bool)> {
+fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>, magisk: bool, scratch: Option<&InstallScratch>, wide_sh: bool, cache: Option<BlockOtaCache>, mounts: &[RaphaelInstallMount], zip_path: &Path) -> Result<(i32, bool)> {
     let system = system.map(|system| -> Result<_> {
         let logical = CString::new(system.logical.as_os_str().as_encoded_bytes())?;
         let backing = CString::new(system.backing.as_os_str().as_encoded_bytes())?;
@@ -1190,7 +1237,7 @@ fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>
         command.env("SHELL", SHELL).env_remove("BASH_ENV").env_remove("ENV");
     }
     let fd_str = fd.to_string();
-    command.args([API_VERSION, &fd_str, fuse::PACKAGE]);
+    command.args([API_VERSION, &fd_str]).arg(zip_path);
     // A script started again after a restart cut it off is told so, as
     // Android's own recovery tells it, to pick up where it was.
     if ctx.origin == (Origin::Asked { retry: true }) {
@@ -1205,7 +1252,7 @@ fn run_binary(ctx: &Context, private_mounts: bool, system: Option<RaphaelSystem>
         .env("ANDROID_DATA", "/data")
         .env("RECOVERY_API_VERSION", API_VERSION)
         .env("OUTFD", &fd_str)
-        .env("ZIPFILE", fuse::PACKAGE)
+        .env("ZIPFILE", zip_path)
         .env("BOOTMODE", "false")
         .env("IS_RECOVERY", "true")
         .env(skyward_config::ramdisk::INSTALLER_MOUNT_NAMESPACE, if private_mounts { "private" } else { "shared" })
@@ -1471,36 +1518,36 @@ mod tests {
             Ok(())
         };
         write_script("#!/system/bin/sh\nmkdir -p /data/adb || exit 10\ncp /system/bin/toybox /data/adb/toybox || exit 11\nexec /data/adb/toybox true\n")?;
-        assert_eq!(run_binary(&ctx, true, None, false, None, false, None, &[])?, (126, false));
+        assert_eq!(run_binary(&ctx, true, None, false, None, false, None, &[], Path::new(fuse::PACKAGE))?, (126, false));
         assert!(!fs::read_to_string(SCRIPT_LOG)?.contains("installer-only executable view"));
 
         fs::copy("/system/bin/toybox", "/data/toybox")?;
         write_script("#!/system/bin/sh\n[ \"$KEEPFORCEENCRYPT\" = true ] || exit 12\n/data/adb/toybox true || exit 13\n/data/toybox true\n[ \"$?\" -eq 126 ]\n")?;
-        assert_eq!(run_binary(&ctx, true, None, true, None, false, None, &[])?, (0, false));
+        assert_eq!(run_binary(&ctx, true, None, true, None, false, None, &[], Path::new(fuse::PACKAGE))?, (0, false));
         assert!(fs::read_to_string(SCRIPT_LOG)?.contains("[installer-only executable view: /data/adb]"));
         assert_eq!(std::process::Command::new("/data/adb/toybox").arg("true").status().unwrap_err().raw_os_error(), Some(libc::EACCES));
 
         assert_eq!(unsafe { libc::mount(null(), c"/data".as_ptr(), null(), libc::MS_REMOUNT | libc::MS_RDONLY | noexec, null()) }, 0);
         assert!(!Path::new("/cache/data_adb").exists());
         write_script("#!/system/bin/sh\n[ \"$KEEPFORCEENCRYPT\" = true ] || exit 14\ncp /system/bin/toybox /cache/data_adb/toybox || exit 15\nexec /cache/data_adb/toybox true\n")?;
-        let cache_outcome = run_binary(&ctx, true, None, true, None, false, None, &[])?;
+        let cache_outcome = run_binary(&ctx, true, None, true, None, false, None, &[], Path::new(fuse::PACKAGE))?;
         let cache_log = fs::read_to_string(SCRIPT_LOG)?;
         assert_eq!(cache_outcome, (0, false), "{cache_log}");
         assert!(cache_log.contains("[installer-only executable view: /cache/data_adb]"));
         assert_eq!(std::process::Command::new("/cache/data_adb/toybox").arg("true").status().unwrap_err().raw_os_error(), Some(libc::EACCES));
 
         mount_fixture(c"/data", c"tmpfs", noexec)?;
-        assert_eq!(run_binary(&ctx, true, None, true, None, false, None, &[])?, (0, false));
+        assert_eq!(run_binary(&ctx, true, None, true, None, false, None, &[], Path::new(fuse::PACKAGE))?, (0, false));
         assert!(fs::read_to_string(SCRIPT_LOG)?.contains("[installer-only executable view: /cache/data_adb]"));
         assert!(!Path::new("/data/adb").exists());
         assert!(told.take().contains(&Event::Running));
         write_script("#!/system/bin/sh\necho 'not for the install screen'\necho 'mount: Device or resource busy' >&2\nexit 1\n")?;
-        assert_eq!(run_binary(&ctx, true, None, false, None, false, None, &[])?, (1, false));
+        assert_eq!(run_binary(&ctx, true, None, false, None, false, None, &[], Path::new(fuse::PACKAGE))?, (1, false));
         let events = told.take();
         assert!(events.contains(&Event::Print("mount: Device or resource busy".into())));
         assert!(!events.contains(&Event::Print("not for the install screen".into())));
         write_script("#!/system/bin/sh\necho 'nonfatal warning' >&2\nexit 0\n")?;
-        assert_eq!(run_binary(&ctx, true, None, false, None, false, None, &[])?, (0, false));
+        assert_eq!(run_binary(&ctx, true, None, false, None, false, None, &[], Path::new(fuse::PACKAGE))?, (0, false));
         assert!(!told.take().contains(&Event::Print("nonfatal warning".into())));
         Ok(())
     }

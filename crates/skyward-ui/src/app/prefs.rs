@@ -724,7 +724,9 @@ mod tests {
             for region in Region::ALL {
                 let mut app = App::new(Screen::TimeZones(region), W, H, PPD);
                 app.set_now(now);
-                let zones: Vec<usize> = app.frame(&f, &i).hits.iter().map(|h| match h.action {
+                assert!(app.frame(&f, &i).hits.iter().any(|h| h.action == Action::OpenChoice(crate::app::ChoiceMenu::TimeZone(region))));
+                app.act(Action::OpenChoice(crate::app::ChoiceMenu::TimeZone(region)), 0);
+                let zones: Vec<usize> = app.frame(&f, &i).popup.as_ref().unwrap().hits.iter().map(|h| match h.action {
                     Action::TimeZone(at) => at,
                     other => panic!("{region:?} lists only zones, not {other:?}"),
                 }).collect();
@@ -763,8 +765,8 @@ mod tests {
         assert_eq!(frame.title, "息屏时间");
         assert!(frame.back);
         // The choices sit in order, top to bottom.
-        let actions: Vec<Action> = frame.hits.iter().map(|h| h.action).collect();
-        assert_eq!(actions, (0..SCREEN_OFF.len()).map(Action::ScreenOff).collect::<Vec<_>>());
+        assert_eq!(frame.hits.first().map(|h| h.action), Some(Action::OpenChoice(crate::app::ChoiceMenu::ScreenOff)));
+        tap(&mut app, &f, &i, Action::OpenChoice(crate::app::ChoiceMenu::ScreenOff));
         tap(&mut app, &f, &i, Action::ScreenOff(0));
         assert_eq!(app.state.screen_off, 0);
         assert_eq!(app.screen(), Screen::ScreenOff, "the page stays");

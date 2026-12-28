@@ -506,7 +506,7 @@ mod android {
         let cust = crate::raphael_parts::device("cust")?.canonicalize()?;
         let capacities = [system_size, vendor_size, size_bytes(&cust)?];
         if capacities[2] == raphael::EXPANDED_CUST_BYTES {
-            let (profile, _) = crate::raphael_resize::choices().context("verify expanded physical CUST GPT and kernel boundaries")?;
+            let profile = crate::raphael_resize::legacy_profile().context("verify expanded physical CUST GPT and kernel boundaries")?;
             ensure!(profile.cust && !profile.system, "unsupported expanded Raphael profile for CUST pool");
         }
         let paths = [&system, &vendor, &cust];

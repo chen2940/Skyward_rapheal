@@ -287,6 +287,7 @@ impl App {
             }
             Action::RebootTarget(i) => {
                 self.state.reboot = i;
+                self.state.clear_choice_menu();
                 self.refresh();
             }
             Action::BootTarget(target) => {
@@ -294,6 +295,7 @@ impl App {
                     && self.state.boot_catalog.profiles.get(target).is_some()
                 {
                     self.state.boot_target = Some(target);
+                    self.state.clear_choice_menu();
                     self.state.confirm = 0.0;
                     self.refresh();
                 }
@@ -301,25 +303,37 @@ impl App {
             Action::LayoutTarget(target) => {
                 if self.screen() == Screen::PartitionLayout && self.state.raphael_layout.is_some() {
                     self.state.layout_target = self.state.raphael_layout.filter(|&current| current != target).map(|_| target);
+                    self.state.clear_choice_menu();
                     self.state.confirm = 0.0;
                     self.refresh();
                 }
+            }
+            Action::OpenChoice(menu) => {
+                self.state.choice_menu = Some(menu);
+                self.state.choice_menu_screen = Some(self.screen());
+                self.refresh();
             }
             Action::GptCapacity(choice) => {
                 if self.screen() == Screen::GptRestore {
                     self.state.gpt_capacity = choice;
+                    self.state.clear_choice_menu();
                     self.state.confirm = 0.0;
                     self.refresh();
                 }
             }
-            Action::LayoutResize(partition) => {
-                if self.screen() == Screen::PartitionLayout
-                    && self.state.raphael_layout.is_some()
-                    && self.state.layout_resize_choices[partition.index()].is_some()
+            Action::LayoutSize(partition, bytes) => {
+                if self.screen() == Screen::PartitionSizes
+                    && let Some(sizes) = &self.state.layout_sizes
+                    && let Some(mut target) = self.state.selected_layout_sizes()
+                    && let Some(size) = target.get_mut(partition)
                 {
-                    self.state.layout_resize[partition.index()] ^= true;
-                    self.state.confirm = 0.0;
-                    self.refresh();
+                    *size = bytes;
+                    if sizes.available.contains(&target) {
+                        self.state.layout_size_target = (target != sizes.current).then_some(target);
+                        self.state.clear_choice_menu();
+                        self.state.confirm = 0.0;
+                        self.refresh();
+                    }
                 }
             }
             // Everything takes in every part, so choosing it leaves the
@@ -517,16 +531,19 @@ impl App {
             }
             Action::ScreenOff(k) => {
                 self.state.screen_off = k;
+                self.state.clear_choice_menu();
                 self.refresh();
             }
             Action::TimeZone(k) => {
                 self.state.time_zone = k;
                 self.state.follow_system_zone = false;
+                self.state.clear_choice_menu();
                 self.refresh();
             }
             Action::Language(l) => {
                 self.state.lang = l;
                 self.state.language_chosen = true;
+                self.state.clear_choice_menu();
                 self.refresh();
             }
             Action::ToggleBackupEncryption => self.state.encrypt_backup = !self.state.encrypt_backup,
@@ -843,7 +860,10 @@ impl App {
                 self.refresh();
             }
             Action::CloseChoices => {
-                self.state.adding.as_mut().expect("the protections open on the page that adds a network").choosing = false;
+                if let Some(adding) = self.state.adding.as_mut() {
+                    adding.choosing = false;
+                }
+                self.state.clear_choice_menu();
                 self.refresh();
             }
             // Asking takes a network, which the WLAN page joins.
@@ -1148,14 +1168,15 @@ impl App {
             }
             Confirm::SwitchLayout => {
                 if self.screen() == Screen::PartitionLayout && let Some(current) = self.state.raphael_layout {
-                    let mask = self.state.layout_resize_mask();
-                    if mask != 0 && !self.state.layout_resize_valid[mask] { return fx; }
+                    let sizes = self.state.layout_size_target;
+                    let resize = sizes.zip(self.state.layout_sizes.as_ref());
+                    if sizes.is_some() && !resize.is_some_and(|(target, sizes)| sizes.available.contains(&target)) {
+                        return fx;
+                    }
                     let target = self.state.layout_target.take().unwrap_or(current);
-                    if mask != 0 {
-                        let [system, cust] = std::mem::take(&mut self.state.layout_resize);
-                        let [system_state, cust_state] = self.state.layout_resize_choices;
-                        let changes = [if system { system_state } else { None }, if cust { cust_state } else { None }];
-                        fx.push(Effect::ResizeLayout { dynamic: target, changes });
+                    if let Some((capacities, sizes)) = resize {
+                        self.state.layout_size_target = None;
+                        fx.push(Effect::ResizeLayout { dynamic: target, expected: sizes.current, target: capacities });
                     } else if target != current {
                         fx.push(Effect::SwitchLayout(target));
                     }

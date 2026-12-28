@@ -63,6 +63,7 @@ fn read<R: Read + Seek>(zip: &mut ZipArchive<R>, name: &str, limit: u64) -> Resu
 pub(crate) struct ScriptRequirements {
     pub(crate) twrp: bool,
     pub(crate) raw_disk_restore: bool,
+    pub(crate) edits_gpt: bool,
 }
 
 pub(super) fn script_requirements<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<ScriptRequirements> {
@@ -82,6 +83,7 @@ pub(super) fn script_requirements<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Re
         line.starts_with("command -v twrp >/dev/null || fail ")
             || line.starts_with("command -v twrp >/dev/null 2>&1 || fail ")
     });
+    let edits_gpt = edits_gpt(script);
     // These files have .gz names, but contain raw GPT sectors. Only match
     // literal whole-LUN redirection of a matching raw GPT payload.
     let mut raw_disk_restore = false;
@@ -100,7 +102,52 @@ pub(super) fn script_requirements<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Re
             }
         }
     }
-    Ok(ScriptRequirements { twrp, raw_disk_restore })
+    Ok(ScriptRequirements { twrp, raw_disk_restore, edits_gpt })
+}
+
+fn edits_gpt(script: &str) -> bool {
+    let script = script.replace("\\\n", " ");
+    let active = || script.lines().filter(|line| !line.trim_start().starts_with('#'));
+    let uses_tool = |line: &str, tool: &str| {
+        line.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_').any(|word| word == tool)
+    };
+    let writes = |tool: &str, choices: &[&str]| {
+        let aliases: Vec<_> = active().filter_map(|line| {
+            let (name, value) = line.trim_start().split_once('=')?;
+            (!name.is_empty() && name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                && uses_tool(value, tool)).then_some(name)
+        }).collect();
+        active().any(|line| {
+            let words = line.split_whitespace().map(|word| word.trim_matches(['\'', '"', ';', '(', ')']));
+            let uses_alias = words.clone().any(|word| word.strip_prefix('$')
+                .is_some_and(|name| aliases.contains(&name.trim_matches(['{', '}']))));
+            (uses_tool(line, tool) || uses_alias)
+                && words.clone().any(|word| choices.contains(&word.split_once('=').map_or(word, |(option, _)| option)))
+        })
+    };
+    writes("sgdisk", &["--delete", "--new", "--change-name", "--typecode", "--load-backup",
+        "--zap", "--zap-all", "--resize-table", "--replicate", "--clear", "--move-second-header",
+        "-d", "-n", "-c", "-t", "-l", "-z", "-Z", "-S", "-R", "-o", "-e"])
+        || writes("parted", &["mklabel", "mkpart", "resizepart", "name", "rm", "set", "toggle"])
+        || writes("sfdisk", &["--delete", "--append", "--part-label", "--part-type", "--part-uuid"])
+        || (active().any(|line| uses_tool(line, "sfdisk")) && active().any(|line| line.trim() == "label: gpt"))
+}
+
+#[cfg(test)]
+#[test]
+fn detects_gpt_writes_without_package_specific_members() {
+    for script in [
+        "sgdisk --new=3:0:+1G /dev/block/sda",
+        "tool=/tmp/sgdisk\n\"$tool\" -d 54 /dev/block/sde",
+        "parted -s /dev/block/mmcblk0 mkpart system 2048s 8191s",
+        "sfdisk /dev/block/sda <<EOF\nlabel: gpt\nEOF",
+    ] {
+        assert!(edits_gpt(script), "{script}");
+    }
+    for script in ["sgdisk --print /dev/block/sda\n[ -d /tmp ]", "# parted rm 1",
+        "parted /dev/block/sda print\nrm -f /tmp/scan", "unzip -p /tmp/sgdisk"] {
+        assert!(!edits_gpt(script), "{script}");
+    }
 }
 
 pub(super) fn cust_pool<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<Option<Metadata>> {
@@ -407,10 +454,10 @@ mod tests {
         let downloads = std::path::PathBuf::from(std::env::var_os("SKYWARD_TEST_DOWNLOADS").context("set SKYWARD_TEST_DOWNLOADS")?);
         let inspect = |path| super::super::raphael_script_requirements(std::io::BufReader::new(std::fs::File::open(path)?));
         for name in ["Flyme_9.3.1.0A_raphael_Recovery.zip", "Raphael_Layout_5GiB_System_1p5GiB_Vendor_r2.zip"] {
-            assert_eq!(inspect(downloads.join(name))?, ScriptRequirements { twrp: true, raw_disk_restore: false }, "{name}");
+            assert_eq!(inspect(downloads.join(name))?, ScriptRequirements { twrp: true, ..ScriptRequirements::default() }, "{name}");
         }
         for name in ["K20PRO还原官方分区(128GB).zip", "K20PRO还原官方分区(512GB).zip"] {
-            assert_eq!(inspect(base.join(name))?, ScriptRequirements { twrp: false, raw_disk_restore: true }, "{name}");
+            assert_eq!(inspect(base.join(name))?, ScriptRequirements { raw_disk_restore: true, ..ScriptRequirements::default() }, "{name}");
         }
         for name in ["K20PRO还原官方分区（64GB).zip", "K20PRO还原官方分区(256GB).zip"] {
             let error = inspect(base.join(name)).expect_err("these archives declare the updater encrypted");

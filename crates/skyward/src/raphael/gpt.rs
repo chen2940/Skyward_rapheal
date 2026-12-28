@@ -4,6 +4,10 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 
 pub(super) mod multi_android;
+mod capacity;
+#[cfg(target_os = "android")]
+pub(crate) use capacity::Capacities;
+pub(crate) use capacity::{CapacityLayout, measured_capacities};
 
 const MIB: u64 = 1 << 20;
 const ENTRY_BYTES: usize = 128;
@@ -33,6 +37,7 @@ pub(crate) struct Profile {
     pub cust: bool,
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Resize {
     System,
@@ -40,6 +45,7 @@ pub(crate) enum Resize {
 }
 
 impl Profile {
+    #[cfg(test)]
     pub fn expanded(self, which: Resize) -> bool {
         match which {
             Resize::System => self.system,
@@ -47,6 +53,7 @@ impl Profile {
         }
     }
 
+    #[cfg(test)]
     pub fn change(self, which: Resize) -> Self {
         match which {
             Resize::System => Self { system: !self.system, ..self },
@@ -54,6 +61,7 @@ impl Profile {
         }
     }
 
+    #[cfg(test)]
     pub fn resize(self, changes: [Option<bool>; 2]) -> Result<Self> {
         let mut target = self;
         for (which, expected) in [Resize::System, Resize::Cust].into_iter().zip(changes) {
@@ -66,10 +74,12 @@ impl Profile {
         Ok(target)
     }
 
+    #[cfg(test)]
     pub fn write_order(self) -> [usize; 2] {
         if self.system { [1, 0] } else { [0, 1] }
     }
 
+    #[cfg(test)]
     pub fn backings(self, tables: &[Gpt; 2]) -> Result<[u64; 2]> {
         let (system_start, system_end) = tables[usize::from(!self.system)].range("system")?;
         let (vendor_start, vendor_end) = tables[1].range("vendor")?;
@@ -627,6 +637,51 @@ mod tests {
 
     fn fixture(sector: u64, data_bytes: u64) -> ([File; 2], [Gpt; 2]) {
         fixture_with_data_entries(sector, data_bytes, 32)
+    }
+
+    #[test]
+    fn capacities_plan_from_stock_and_from_both_backings_on_data() -> Result<()> {
+        const GIB: u64 = 1 << 30;
+        for sector in [512, 4096] {
+            let (files, stock) = fixture(sector, 64 * GIB);
+            let layout = CapacityLayout::read(&stock)?;
+            let split = layout.plan([5 * GIB, 7 * GIB, GIB])?;
+            assert!(split[1].contains("system")? && split[0].contains("vendor")?);
+            let split_layout = CapacityLayout::read(&split)?;
+            let expanded = split_layout.plan([5 * GIB, 8 * GIB, 4 * GIB])?;
+            assert_eq!(measured_capacities(&expanded)?, [5 * GIB, 8 * GIB, 4 * GIB]);
+            assert_eq!(expanded[1].range("system")?, split[1].range("system")?);
+            let custom_sizes = [5 * GIB, 7 * GIB, 2 * GIB];
+            assert!(layout.choices().contains(&custom_sizes));
+            let relocated = layout.plan([6 * GIB, 7 * GIB, 2 * GIB])?;
+            let custom = CapacityLayout::read(&relocated)?.plan(custom_sizes)?;
+            assert_eq!(measured_capacities(&custom)?, custom_sizes);
+            assert!(custom[0].contains("system")? && custom[0].contains("vendor")?);
+            assert_eq!(custom[0].range("cache")?, stock[0].range("cache")?);
+            assert_eq!(custom[1].entry(55), stock[1].entry(55));
+            assert_eq!(custom[0].range("userdata")?.1, stock[0].range("userdata")?.1);
+
+            let layout = CapacityLayout::read(&custom)?;
+            assert_eq!(layout.current(), custom_sizes);
+            let target = [8 * GIB, 7 * GIB, 4 * GIB];
+            let next = layout.plan(target)?;
+            assert_eq!(measured_capacities(&next)?, target);
+            assert_eq!(next[0].range("userdata")?.0, next[0].range("vendor")?.1.max(next[0].range("system")?.1));
+            assert!(layout.plan([60 * GIB, 7 * GIB, 4 * GIB]).is_err());
+            assert!(layout.plan([8 * GIB, 7 * GIB, 4 * GIB + 1]).is_err());
+
+            let refs = [&files[0], &files[1]];
+            assert_eq!(transaction_state(refs, &stock, &custom)?, TransactionState::Original);
+            custom[0].write_from(refs[0], &stock[0])?;
+            assert_eq!(transaction_state(refs, &stock, &custom)?, TransactionState::Interrupted);
+            stock[0].write_from(refs[0], &custom[0])?;
+            assert_eq!(transaction_state(refs, &stock, &custom)?, TransactionState::Original);
+            for (index, file) in refs.into_iter().enumerate() {
+                custom[index].write_from(file, &stock[index])?;
+            }
+            assert_eq!(transaction_state(refs, &stock, &custom)?, TransactionState::Target);
+        }
+        Ok(())
     }
 
     fn fixture_with_data_entries(sector: u64, data_bytes: u64, data_entries: usize) -> ([File; 2], [Gpt; 2]) {

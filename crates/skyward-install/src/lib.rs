@@ -130,9 +130,12 @@ pub struct Options {
     pub prepare_raphael_static: Option<fn() -> anyhow::Result<()>>,
     pub release_raphael_static_script_mounts: Option<fn(Option<&std::path::Path>) -> anyhow::Result<()>>,
     pub prepare_external_raphael_script: Option<fn() -> anyhow::Result<()>>,
+    pub prepare_raphael_gpt: Option<fn(bool) -> anyhow::Result<CheckGpt>>,
     pub prepare_raphael_physical: Option<fn(&str, (u32, u32), Option<&std::path::Path>) -> anyhow::Result<()>>,
     pub before_raphael_write: Option<std::sync::Arc<dyn Fn() -> anyhow::Result<Box<dyn Send>> + Send + Sync>>,
 }
+
+pub type CheckGpt = Box<dyn FnOnce() -> anyhow::Result<bool>>;
 
 pub struct RaphaelLegacyPool {
     pub group: String,
@@ -157,6 +160,7 @@ pub enum Event {
     /// until [`Command::Install`]: a script may write over any partition,
     /// so it always waits.
     Script { dynamic: bool, cust_pool: bool },
+    GptWriting,
     /// The install script has started.
     Running,
     /// A line the install script shows.

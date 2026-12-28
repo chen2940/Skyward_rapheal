@@ -799,10 +799,7 @@ impl<'a> Pages<'a> {
         app.state.multi_android.supported = app.state.raphael_boot_switch && crate::raphael_resize::multi_android_supported(cfg);
         if cfg.raphael_dual_layout {
             match crate::raphael_resize::choices() {
-                Ok((profile, valid)) => {
-                    app.state.layout_resize_choices = [(valid[1] || valid[3]).then_some(profile.system), (valid[2] || valid[3]).then_some(profile.cust)];
-                    app.state.layout_resize_valid = valid;
-                }
+                Ok(sizes) => app.state.layout_sizes = Some(sizes),
                 Err(error) => skyward_sys::kmsg(&format!("Raphael GPT capacity options unavailable: {error:#}"))?,
             }
         }
@@ -1628,12 +1625,13 @@ impl Pages<'_> {
                     }
                 }
                 Told::Reboot(target) => self.rescue_leaves = Some(rescue_target(target)),
+                Told::GptWriting => self.layout_restart_required = true,
                 _ => {}
             }
             let patch_outcome = match &ev {
                 Told::Finished(outcome) => {
                     let baseline = self.auto_patch_baseline.take();
-                    baseline.filter(|_| crate::root_management::post_install_boot_candidate(outcome))
+                    baseline.filter(|_| !self.layout_restart_required && crate::root_management::post_install_boot_candidate(outcome))
                         .map(|baseline| (baseline, outcome.clone()))
                 }
                 _ => None,
@@ -1644,6 +1642,21 @@ impl Pages<'_> {
             if finished {
                 let finished_installer = self.installer.take();
                 self.sideloading = false;
+                if self.layout_restart_required {
+                    drop(finished_installer);
+                    self.closed.clear();
+                    self.app.data_unmounted();
+                    self.done_with_request()?;
+                    if let Some((reply, result)) = cli_result {
+                        self.defer_twrp_usb();
+                        reply.send(result);
+                    }
+                    if installed {
+                        self.leave = Target::Recovery;
+                        self.leave_at = Some(now + LEAVE_AFTER_MS);
+                    }
+                    continue;
+                }
                 if self.raphael_rom_mounts() && let Err(error) = crate::prepare_unslotted(self.cfg, true) {
                     skyward_sys::kmsg(&format!("Raphael ROM mounts and services not restored after installing: {error:#}"))?;
                 }
@@ -3088,8 +3101,8 @@ impl Pages<'_> {
                     self.app.report(&format!("{error:#}"), now);
                 }
             }
-            Effect::ResizeLayout { dynamic, changes } => {
-                if let Err(error) = self.switch_raphael_layout(partwork::LayoutChange::Resize { dynamic, changes }, now) {
+            Effect::ResizeLayout { dynamic, expected, target } => {
+                if let Err(error) = self.switch_raphael_layout(partwork::LayoutChange::Resize { dynamic, expected, target }, now) {
                     skyward_sys::kmsg(&format!("Raphael layout resize: {error:#}"))?;
                     self.app.report(&format!("{error:#}"), now);
                 }
@@ -3471,6 +3484,9 @@ impl Pages<'_> {
 
     fn installer_options(&self) -> (Detach, Options) {
         let mut options = install_options(&self.app, self.cfg.device.codename == "raphael");
+        if self.cfg.raphael_dual_layout && self.cfg.device.codename == "raphael" {
+            options.prepare_raphael_gpt = Some(crate::raphael_resize::prepare_gpt_zip);
+        }
         if self.cfg.raphael_image() {
             options.prepare_raphael_physical = Some(crate::raphael_unmount::check_physical_write);
         }

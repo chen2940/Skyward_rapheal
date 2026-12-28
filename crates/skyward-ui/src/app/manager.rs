@@ -612,6 +612,25 @@ mod tests {
     }
 
     #[test]
+    fn the_file_menu_fits_beside_the_toolbar_button() {
+        let (fonts, device) = (fonts(), info());
+        for height in [H, (440.0 * PPD) as u32] {
+            let mut app = App::new(Screen::Files, W, height, PPD);
+            let theme = app.theme();
+            let button = widgets::button_rect(&theme);
+            app.state.choice_anchor = Some(Rect::new(0.0, theme.m.content_top, W as f32, theme.m.row_h));
+            tap_button(&mut app, &fonts, &device, 0);
+            let popup = app.frame(&fonts, &device).popup.as_ref().unwrap();
+            assert_eq!(popup.hits.len(), 8);
+            let first = popup.hits.first().unwrap().rect;
+            let last = popup.hits.last().unwrap().rect;
+            assert!((first.y - button.y - theme.m.dp(8.0)).abs() <= 0.5);
+            assert!(first.x + first.w <= button.x);
+            assert!(last.y + last.h + theme.m.dp(8.0) <= height as f32 - theme.m.margin + 0.5);
+        }
+    }
+
+    #[test]
     fn creating_a_folder_uses_the_current_directory_and_keeps_a_refused_name() {
         let (fonts, device) = (fonts(), info());
         let mut app = in_sdcard(&fonts, &device);

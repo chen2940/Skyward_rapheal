@@ -130,6 +130,7 @@ pub enum Screen {
     Installing,
     About,
     PartitionLayout,
+    PartitionSizes,
     GptRestore,
     Avb,
     RecoveryProtect,
@@ -266,21 +267,10 @@ pub enum Confirm {
     Filesystem,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LayoutCapacity {
-    System,
-    Cust,
-}
-
-impl LayoutCapacity {
-    pub(crate) const ALL: [Self; 2] = [Self::System, Self::Cust];
-
-    pub(crate) fn index(self) -> usize {
-        match self {
-            Self::System => 0,
-            Self::Cust => 1,
-        }
-    }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayoutCapacities {
+    pub current: [u64; 3],
+    pub available: Vec<[u64; 3]>,
 }
 
 /// What a control does when touched.
@@ -322,7 +312,8 @@ pub enum Action {
     BootTarget(usize),
     LayoutTarget(bool),
     GptCapacity(Option<u16>),
-    LayoutResize(LayoutCapacity),
+    LayoutSize(usize, u64),
+    OpenChoice(ChoiceMenu),
     /// Choose or leave out what the wipe page erases.
     WipeItem(Wipe),
     PostInstallData,
@@ -476,6 +467,18 @@ pub enum Action {
     Unavailable(&'static str),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChoiceMenu {
+    LayoutTarget,
+    LayoutSize(usize),
+    ScreenOff,
+    Reboot,
+    Language,
+    GptRestore,
+    BootTarget,
+    TimeZone(Region),
+}
+
 /// One finger, in screen pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Touch {
@@ -537,7 +540,7 @@ pub enum Effect {
     DisableAvb,
     ReadSelinux,
     SetSelinux(bool),
-    ResizeLayout { dynamic: bool, changes: [Option<bool>; 2] },
+    ResizeLayout { dynamic: bool, expected: [u64; 3], target: [u64; 3] },
     /// A short tap of the vibration motor.
     Haptic,
     /// The motor's two quick ticks as the power key turns the screen off,

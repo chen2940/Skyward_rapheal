@@ -32,7 +32,7 @@ pub enum Task {
 
 pub enum LayoutChange {
     Switch(bool),
-    Resize { dynamic: bool, changes: [Option<bool>; 2] },
+    Resize { dynamic: bool, expected: [u64; 3], target: [u64; 3] },
     RestoreStock { bytes: u64, capacity: u16 },
 }
 
@@ -162,7 +162,7 @@ impl Worker {
                         tell(Event::LayoutStage(index));
                     };
                     let result = match change {
-                        LayoutChange::Resize { dynamic, changes } => crate::raphael_resize::start(&current, dynamic, changes, stage),
+                        LayoutChange::Resize { dynamic, expected, target } => crate::raphael_resize::start(&current, dynamic, expected, target, stage),
                         LayoutChange::Switch(dynamic) => crate::raphael_layout::switch(&current, dynamic, stage),
                         LayoutChange::RestoreStock { bytes, capacity } => {
                             match crate::raphael_resize::restore_stock(&current, bytes, capacity, stage) {

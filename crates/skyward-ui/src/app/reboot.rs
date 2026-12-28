@@ -133,8 +133,10 @@ mod tests {
             tap(&mut app, &fonts, &info, Action::Open(Screen::PartitionLayout));
             assert_eq!(app.screen(), Screen::PartitionLayout);
             assert!(!app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::Confirm(Confirm::SwitchLayout)));
+            tap(&mut app, &fonts, &info, Action::OpenChoice(crate::app::ChoiceMenu::LayoutTarget));
             assert!(tap(&mut app, &fonts, &info, Action::LayoutTarget(current)).is_empty());
             assert!(app.confirmed(Confirm::SwitchLayout, 0).is_empty());
+            tap(&mut app, &fonts, &info, Action::OpenChoice(crate::app::ChoiceMenu::LayoutTarget));
             assert!(tap(&mut app, &fonts, &info, Action::LayoutTarget(!current)).is_empty());
             assert_eq!(swipe(&mut app, &fonts, &info, Confirm::SwitchLayout), vec![Effect::SwitchLayout(!current)]);
             assert!(app.confirmed(Confirm::SwitchLayout, 0).is_empty());
@@ -150,16 +152,21 @@ mod tests {
         for dynamic in [false, true] {
             let mut app = App::new(Screen::PartitionLayout, W, H, PPD);
             app.state.raphael_layout = Some(dynamic);
-            app.state.layout_resize_choices = [Some(false), Some(true)];
-            app.state.layout_resize_valid = [false, true, true, true];
+            let current = [5 << 30, 7 << 30, 1 << 30];
+            let target = [8 << 30, 7 << 30, 1 << 30];
+            app.state.layout_sizes = Some(LayoutCapacities { current, available: vec![current, target] });
             app.refresh();
             assert!(app.confirmed(Confirm::SwitchLayout, 0).is_empty());
-            for (partition, changes) in [(LayoutCapacity::Cust, [None, Some(true)]), (LayoutCapacity::System, [Some(false), None])] {
-                assert!(tap(&mut app, &fonts, &info, Action::LayoutResize(partition)).is_empty());
-                assert_eq!(swipe(&mut app, &fonts, &info, Confirm::SwitchLayout),
-                    vec![Effect::ResizeLayout { dynamic, changes }]);
-                assert!(app.confirmed(Confirm::SwitchLayout, 0).is_empty());
-            }
+            tap(&mut app, &fonts, &info, Action::Open(Screen::PartitionSizes));
+            assert_eq!(app.screen(), Screen::PartitionSizes);
+            tap(&mut app, &fonts, &info, Action::OpenChoice(crate::app::ChoiceMenu::LayoutSize(0)));
+            tap(&mut app, &fonts, &info, Action::LayoutSize(0, target[0]));
+            assert!(app.confirmed(Confirm::SwitchLayout, 0).is_empty());
+            app.act(Action::Back, 0);
+            assert_eq!(app.screen(), Screen::PartitionLayout);
+            assert_eq!(swipe(&mut app, &fonts, &info, Confirm::SwitchLayout),
+                vec![Effect::ResizeLayout { dynamic, expected: current, target }]);
+            assert!(app.confirmed(Confirm::SwitchLayout, 0).is_empty());
         }
     }
 
@@ -168,15 +175,22 @@ mod tests {
         let (fonts, info) = (fonts(), info());
         let mut app = App::new(Screen::PartitionLayout, W, H, PPD);
         app.state.raphael_layout = Some(false);
-        app.state.layout_resize_choices = [Some(false), Some(false)];
-        app.state.layout_resize_valid = [false, true, true, true];
+        let current = [5 << 30, 7 << 30, 1 << 30];
+        let target = [5 << 30, 8 << 30, 2 << 30];
+        app.state.layout_sizes = Some(LayoutCapacities {
+            current, available: vec![current, [current[0], target[1], current[2]], target],
+        });
         app.refresh();
-        assert!(tap(&mut app, &fonts, &info, Action::LayoutResize(LayoutCapacity::Cust)).is_empty());
-        assert!(tap(&mut app, &fonts, &info, Action::LayoutResize(LayoutCapacity::System)).is_empty());
+        tap(&mut app, &fonts, &info, Action::OpenChoice(crate::app::ChoiceMenu::LayoutTarget));
         assert!(tap(&mut app, &fonts, &info, Action::LayoutTarget(true)).is_empty());
-        assert_eq!(app.state.layout_resize, [true, true]);
+        tap(&mut app, &fonts, &info, Action::Open(Screen::PartitionSizes));
+        tap(&mut app, &fonts, &info, Action::OpenChoice(crate::app::ChoiceMenu::LayoutSize(1)));
+        tap(&mut app, &fonts, &info, Action::LayoutSize(1, target[1]));
+        tap(&mut app, &fonts, &info, Action::OpenChoice(crate::app::ChoiceMenu::LayoutSize(2)));
+        tap(&mut app, &fonts, &info, Action::LayoutSize(2, target[2]));
+        app.act(Action::Back, 0);
         assert_eq!(swipe(&mut app, &fonts, &info, Confirm::SwitchLayout),
-            vec![Effect::ResizeLayout { dynamic: true, changes: [Some(false), Some(false)] }]);
+            vec![Effect::ResizeLayout { dynamic: true, expected: current, target }]);
     }
 
     #[test]
@@ -184,17 +198,23 @@ mod tests {
         let (fonts, info) = (fonts(), info());
         let mut app = App::new(Screen::PartitionLayout, W, H, PPD);
         app.state.raphael_layout = Some(false);
-        app.state.layout_resize_choices = [Some(false), Some(false)];
-        app.state.layout_resize_valid = [false, true, true, false];
+        let current = [5 << 30, 7 << 30, 1 << 30];
+        let target = [6 << 30, 7 << 30, 1 << 30];
+        app.state.layout_sizes = Some(LayoutCapacities {
+            current, available: vec![current, target, [current[0], current[1], 8 << 30]],
+        });
         app.refresh();
+        tap(&mut app, &fonts, &info, Action::OpenChoice(crate::app::ChoiceMenu::LayoutTarget));
         tap(&mut app, &fonts, &info, Action::LayoutTarget(true));
-        tap(&mut app, &fonts, &info, Action::LayoutResize(LayoutCapacity::Cust));
-        tap(&mut app, &fonts, &info, Action::LayoutResize(LayoutCapacity::System));
-        assert!(!app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == Action::Confirm(Confirm::SwitchLayout)));
-        assert!(app.confirmed(Confirm::SwitchLayout, 0).is_empty());
-        tap(&mut app, &fonts, &info, Action::LayoutResize(LayoutCapacity::Cust));
+        tap(&mut app, &fonts, &info, Action::Open(Screen::PartitionSizes));
+        tap(&mut app, &fonts, &info, Action::OpenChoice(crate::app::ChoiceMenu::LayoutSize(0)));
+        tap(&mut app, &fonts, &info, Action::LayoutSize(0, target[0]));
+        let unsafe_choice = Action::LayoutSize(2, 8 << 30);
+        assert!(!app.frame(&fonts, &info).hits.iter().any(|hit| hit.action == unsafe_choice));
+        assert!(app.act(unsafe_choice, 0).is_empty());
+        app.act(Action::Back, 0);
         assert_eq!(swipe(&mut app, &fonts, &info, Confirm::SwitchLayout),
-            vec![Effect::ResizeLayout { dynamic: true, changes: [Some(false), None] }]);
+            vec![Effect::ResizeLayout { dynamic: true, expected: current, target }]);
     }
 
     #[test]

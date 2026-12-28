@@ -13,7 +13,8 @@ pub const BOOTSTRAP_BYTES: usize = 1 << 20;
 pub const STANDARD_WAITING: &[u8] = b"SKYWARD-RAPHAEL-STANDARD-WAITING-v1\0";
 
 fn empty_layout(capacities: [u64; 2]) -> Result<Metadata> {
-    ensure!(matches!(capacities, LEGACY_CAPACITIES | EXPANDED_CAPACITIES), "unsupported Raphael physical layout");
+    ensure!(capacities.into_iter().all(|size| size > MIB && size.is_multiple_of(4096)),
+        "invalid Raphael physical backing capacity");
     Ok(Metadata {
         geometry: Geometry { metadata_max_size: 65_536, metadata_slot_count: 2, logical_block_size: 4096 },
         major_version: 10,
@@ -519,7 +520,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("skyward-raphael-bootstrap-{}", std::process::id()));
         let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(&path).unwrap();
         std::fs::remove_file(path).unwrap();
-        for capacities in [LEGACY_CAPACITIES, EXPANDED_CAPACITIES] {
+        for capacities in [LEGACY_CAPACITIES, EXPANDED_CAPACITIES, [5120 * MIB, 7168 * MIB]] {
             let prefix = bootstrap(capacities).unwrap();
             file.write_all_at(&prefix, 0).unwrap();
             for slot in 0..2 {
@@ -532,7 +533,8 @@ mod tests {
             let damaged = crate::read_from(&file, 0).unwrap();
             assert!(!is_empty_layout(&damaged, capacities));
         }
-        assert!(bootstrap([EXPANDED_CAPACITIES[0], LEGACY_CAPACITIES[1]]).is_err());
+        assert!(bootstrap([EXPANDED_CAPACITIES[0], MIB]).is_err());
+        assert!(bootstrap([EXPANDED_CAPACITIES[0], LEGACY_CAPACITIES[1] - 1]).is_err());
     }
 
     #[test]
