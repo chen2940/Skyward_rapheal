@@ -1,7 +1,7 @@
 //! What a partition holds now: the filesystem on it, which need not be the
 //! one the phone's own table names for it. blkid names the filesystems it
-//! knows. For EROFS, read the superblock signature directly because some
-//! recovery ramdisks carry neither EROFS-aware blkid nor dump.erofs.
+//! knows. Read Android filesystem signatures directly when blkid is
+//! unavailable or does not recognize the filesystem.
 
 use crate::tools;
 use anyhow::{Context, Result, ensure};
@@ -14,34 +14,50 @@ use std::path::Path;
 const BOX: &str = "toybox";
 const BLKID: &str = "blkid";
 
-const EROFS_SUPER_OFFSET: u64 = 1024;
+const SUPER_OFFSET: u64 = 1024;
+const EXT4_MAGIC_OFFSET: u64 = SUPER_OFFSET + 0x38;
+const F2FS_SECONDARY_OFFSET: u64 = SUPER_OFFSET + 4096;
+const EXT4_SUPER_MAGIC: [u8; 2] = [0x53, 0xef];
 const EROFS_SUPER_MAGIC: [u8; 4] = [0xe2, 0xe1, 0xf5, 0xe0];
 const F2FS_SUPER_MAGIC: [u8; 4] = [0x10, 0x20, 0xf5, 0xf2];
 
 /// The filesystem on `device`; none where it holds nothing known, which is
 /// how a partition reads after it has been discarded.
 pub fn filesystem(device: &Path) -> Result<Option<String>> {
-    let ran = tools::find(BOX)?.run(&[BLKID.to_string(), tools::path(device)?])?;
-    if let Some(named) = named(&ran.said) {
-        return Ok(Some(named));
+    if let Ok(tool) = tools::find(BOX)
+        && let Ok(path) = tools::path(device)
+        && let Ok(ran) = tool.run(&[BLKID.to_string(), path])
+        && ran.status == 0
+        && let Some(filesystem) = named(&ran.said)
+    {
+        return Ok(Some(filesystem));
     }
     let file = File::open(device).with_context(|| format!("open {}", device.display()))?;
-    let signature = primary_signature(file).with_context(|| format!("read the filesystem signature on {}", device.display()))?;
+    let signature = android_signature(file).with_context(|| format!("read the filesystem signatures on {}", device.display()))?;
     Ok(signature.map(str::to_owned))
 }
 
-fn primary_signature(mut device: impl Read + Seek) -> io::Result<Option<&'static str>> {
-    device.seek(SeekFrom::Start(EROFS_SUPER_OFFSET))?;
-    let mut signature = [0; EROFS_SUPER_MAGIC.len()];
+fn signature_at<const N: usize>(device: &mut (impl Read + Seek), offset: u64) -> io::Result<Option<[u8; N]>> {
+    device.seek(SeekFrom::Start(offset))?;
+    let mut signature = [0; N];
     match device.read_exact(&mut signature) {
-        Ok(()) => Ok(match signature {
-            EROFS_SUPER_MAGIC => Some("erofs"),
-            F2FS_SUPER_MAGIC => Some("f2fs"),
-            _ => None,
-        }),
+        Ok(()) => Ok(Some(signature)),
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+fn android_signature(mut device: impl Read + Seek) -> io::Result<Option<&'static str>> {
+    match signature_at(&mut device, SUPER_OFFSET)? {
+        Some(EROFS_SUPER_MAGIC) => return Ok(Some("erofs")),
+        Some(F2FS_SUPER_MAGIC) => return Ok(Some("f2fs")),
+        None => return Ok(None),
+        _ => {}
+    }
+    if signature_at(&mut device, EXT4_MAGIC_OFFSET)? == Some(EXT4_SUPER_MAGIC) {
+        return Ok(Some("ext4"));
+    }
+    Ok((signature_at(&mut device, F2FS_SECONDARY_OFFSET)? == Some(F2FS_SUPER_MAGIC)).then_some("f2fs"))
 }
 
 /// Read the size declared by the primary ext4 superblock without mounting.
@@ -87,7 +103,7 @@ fn ext4_file_encryption(superblock: &[u8; 1024]) -> Result<bool> {
 }
 
 pub fn ext4_size_from_superblock(sb: &[u8; 1024]) -> Result<Option<u64>> {
-    if sb[0x38..0x3a] != [0x53, 0xef] {
+    if sb[0x38..0x3a] != EXT4_SUPER_MAGIC {
         return Ok(None);
     }
     let word = |at| u32::from_le_bytes(sb[at..at + 4].try_into().unwrap());
@@ -103,7 +119,7 @@ pub fn ext4_size_from_superblock(sb: &[u8; 1024]) -> Result<Option<u64>> {
 }
 
 pub fn ext4_used_from_superblock(sb: &[u8; 1024]) -> Result<Option<u64>> {
-    if sb[0x38..0x3a] != [0x53, 0xef] {
+    if sb[0x38..0x3a] != EXT4_SUPER_MAGIC {
         return Ok(None);
     }
     let word = |at| u32::from_le_bytes(sb[at..at + 4].try_into().unwrap());
@@ -133,7 +149,7 @@ pub fn erofs_size_from_superblock(sb: &[u8; 1024]) -> Result<Option<u64>> {
     ensure!((9..=16).contains(&shift), "invalid EROFS block size shift {shift}");
     let blocks = u64::from(u32::from_le_bytes(sb[0x24..0x28].try_into()?));
     let bytes = blocks << shift;
-    ensure!(bytes >= EROFS_SUPER_OFFSET + 128, "invalid EROFS filesystem size");
+    ensure!(bytes >= SUPER_OFFSET + 128, "invalid EROFS filesystem size");
     Ok(Some(bytes))
 }
 
@@ -152,7 +168,7 @@ pub fn f2fs_size_from_superblock(sb: &[u8; 3072]) -> Result<Option<u64>> {
 /// Identify a single-device Android filesystem from bytes 1024..4096.
 pub fn android_filesystem(sb: &[u8; 3072]) -> Result<Option<(&'static str, u64)>> {
     let primary: &[u8; 1024] = sb[..1024].try_into()?;
-    let ext4 = primary[0x38..0x3a] == [0x53, 0xef];
+    let ext4 = primary[0x38..0x3a] == EXT4_SUPER_MAGIC;
     let erofs = primary[..4] == EROFS_SUPER_MAGIC;
     let f2fs = sb[..4] == F2FS_SUPER_MAGIC;
     ensure!(u8::from(ext4) + u8::from(erofs) + u8::from(f2fs) <= 1, "conflicting filesystem signatures");
@@ -221,14 +237,23 @@ mod tests {
     }
 
     #[test]
-    fn erofs_probe_distinguishes_discarded_devices_and_truncated_signatures() {
-        let mut image = [0; 4096];
-        assert_eq!(primary_signature(io::Cursor::new(image)).unwrap(), None);
+    fn android_signatures_distinguish_blank_and_truncated_devices() {
+        let mut image = [0; 8192];
+        assert_eq!(android_signature(io::Cursor::new(image)).unwrap(), None);
         image[1024..1028].copy_from_slice(&[0xe2, 0xe1, 0xf5, 0xe0]);
-        assert_eq!(primary_signature(io::Cursor::new(image)).unwrap(), Some("erofs"));
-        assert_eq!(primary_signature(io::Cursor::new(&image[..1027])).unwrap(), None);
+        assert_eq!(android_signature(io::Cursor::new(image)).unwrap(), Some("erofs"));
+        assert_eq!(android_signature(io::Cursor::new(&image[..1027])).unwrap(), None);
         image[1024..1028].copy_from_slice(&F2FS_SUPER_MAGIC);
-        assert_eq!(primary_signature(io::Cursor::new(image)).unwrap(), Some("f2fs"));
+        assert_eq!(android_signature(io::Cursor::new(image)).unwrap(), Some("f2fs"));
+    }
+
+    #[test]
+    fn f2fs_backup_signature_is_used_when_no_primary_filesystem_is_present() {
+        let mut image = [0; 8192];
+        image[5120..5124].copy_from_slice(&F2FS_SUPER_MAGIC);
+        assert_eq!(android_signature(io::Cursor::new(image)).unwrap(), Some("f2fs"));
+        image[1080..1082].copy_from_slice(&EXT4_SUPER_MAGIC);
+        assert_eq!(android_signature(io::Cursor::new(image)).unwrap(), Some("ext4"));
     }
 
     #[test]
