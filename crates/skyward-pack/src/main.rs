@@ -73,6 +73,8 @@ enum Cmd {
         aera_browser_jail: PathBuf,
         #[arg(long)]
         tinyplay: Option<PathBuf>,
+        #[arg(long, help = "Directory containing the standalone Toybox dd and LICENSE")]
+        toybox_dd: PathBuf,
         /// Known Raphael Android 11 SQE firmware, for a local test image only.
         #[arg(long)]
         test_gpu_firmware: Option<PathBuf>,
@@ -202,8 +204,8 @@ fn main() -> Result<()> {
         }
         Cmd::RaphaelTest155 { reference, binary, out } => raphael_ramdisk::pack_test155(&reference, &binary, &out),
         Cmd::RaphaelBase { reference, artifacts, out } => raphael_ramdisk::pack_base(&reference, &artifacts, &out),
-        Cmd::RaphaelRelease { reference, sepolicy, binary, aera_browser_jail, tinyplay, test_gpu_firmware, test_rom_boot, version, build_number, out } =>
-            raphael_ramdisk::pack_release(&reference, &sepolicy, &binary, &aera_browser_jail, tinyplay.as_deref(), &version, build_number, test_gpu_firmware.as_deref(), test_rom_boot.as_deref(), &out),
+        Cmd::RaphaelRelease { reference, sepolicy, binary, aera_browser_jail, tinyplay, toybox_dd, test_gpu_firmware, test_rom_boot, version, build_number, out } =>
+            raphael_ramdisk::pack_release(&reference, &sepolicy, &binary, &aera_browser_jail, tinyplay.as_deref(), &toybox_dd, &version, build_number, test_gpu_firmware.as_deref(), test_rom_boot.as_deref(), &out),
         Cmd::RaphaelTest156 { reference, binary, artifacts, version, out } => raphael_ramdisk::pack_ice_release(&reference, &binary, &artifacts, &version, &out),
         Cmd::List { image } => list(&image),
         Cmd::Cat { image, path } => {

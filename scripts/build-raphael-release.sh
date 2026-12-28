@@ -49,6 +49,20 @@ if [[ ! -f "$tinyplay_dir/tinyalsa-2.0.0/src/pcm.c" ]]; then
     tar -xzf "$alsa" -C "$tinyplay_dir"
 fi
 ndk_bin="$(realpath "${ANDROID_NDK_HOME:?Set ANDROID_NDK_HOME to the Linux Android NDK}")/toolchains/llvm/prebuilt/linux-x86_64/bin"
+dd_cache="$CARGO_TARGET_DIR/raphael-dd"
+toybox_version=0.8.13
+toybox="$dd_cache/toybox-$toybox_version"
+toybox_archive="$toybox.tar.gz"
+toybox_sha=fa84ca399c2a88c3d841db943052911355b817f8151cd6bfb9e0b12541e4828c
+mkdir -p -- "$dd_cache"
+if [[ ! -f "$toybox_archive" ]]; then
+    curl -fLSs --retry 2 "https://codeload.github.com/landley/toybox/tar.gz/refs/tags/$toybox_version" -o "$toybox_archive.download"
+    printf '%s  %s\n' "$toybox_sha" "$toybox_archive.download" | sha256sum --strict -c -
+    mv -- "$toybox_archive.download" "$toybox_archive"
+fi
+printf '%s  %s\n' "$toybox_sha" "$toybox_archive" | sha256sum --strict -c -
+tar -xzf "$toybox_archive" -C "$dd_cache"
+(cd -- "$toybox" && CC="$ndk_bin/aarch64-linux-android30-clang" STRIP="$ndk_bin/llvm-strip -s" LDFLAGS=-static bash scripts/single.sh dd)
 alsa_src="$tinyplay_dir/tinyalsa-2.0.0"
 "$ndk_bin/aarch64-linux-android30-clang" -static -Os -s -I"$alsa_src/include" \
     scripts/raphael-media-pcm.c "$alsa_src/src/pcm.c" "$alsa_src/src/pcm_hw.c" \
@@ -75,11 +89,12 @@ if [[ -n ${SKYWARD_RAPHAEL_TEST_ROM_BOOT:-} ]]; then
     local_options+=(--test-rom-boot "$SKYWARD_RAPHAEL_TEST_ROM_BOOT")
 fi
 "$packer" raphael-release --reference "$reference" --sepolicy "$stage/sepolicy" --binary "$binary" \
-    --aera-browser-jail "$jail" --tinyplay "$tinyplay" --version "$SKYWARD_BUILD_VERSION" --build-number "$build_number" --out "$stage/recovery.img" "${local_options[@]}"
+    --aera-browser-jail "$jail" --tinyplay "$tinyplay" --toybox-dd "$toybox" --version "$SKYWARD_BUILD_VERSION" --build-number "$build_number" --out "$stage/recovery.img" "${local_options[@]}"
 python3 scripts/check-raphael-helium-image.py "$stage/recovery.img" --ota-packer "$packer"
 "$packer" cat "$stage/recovery.img" system/bin/recovery | cmp - "$binary"
 "$packer" cat "$stage/recovery.img" system/bin/skyward-aera-browser-jail | cmp - "$jail"
 "$packer" cat "$stage/recovery.img" system/bin/skyward-tinyplay | cmp - "$tinyplay"
+"$packer" cat "$stage/recovery.img" system/bin/dd | cmp - "$toybox/dd"
 "$packer" cat "$stage/recovery.img" sepolicy | cmp - "$stage/sepolicy"
 rm -- "$stage/sepolicy" "$stage/raphael-wlan-sepolicy"
 if [[ -n ${SKYWARD_RAPHAEL_TEST_GPU_FIRMWARE:-} ]]; then

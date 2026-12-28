@@ -18,6 +18,8 @@ const TEST155_UBUNTU_FIX: &str = "17626c4359799883b7b440a1780cf35a3b73895daf43a2
 const ICE_KERNEL: &str = "a2409a4613b8792a6642c8bd153257bbd185e9749f57eec6794c1b214ad6bedc";
 const JAIL: &str = "system/bin/skyward-aera-browser-jail";
 const TINYPLAY: &str = "system/bin/skyward-tinyplay";
+const DD: &str = "system/bin/dd";
+const TOYBOX_LICENSE: &str = "skyward/toybox-dd-LICENSE.txt";
 const RAPHAEL_MIUI11_SQE: &str = "a0e1b583f620fabe32729ce367959d1960638663244d7d0cfc21b9a5215a018b";
 const LEGACY_METADATA: [&str; 8] = [
     "ramdisk-files.txt",
@@ -54,7 +56,7 @@ pub(super) fn pack_base(reference: &Path, artifacts: &Path, out: &Path) -> Resul
     write_image(&reference, &image, out, None)
 }
 
-pub(super) fn pack_release(reference: &Path, sepolicy: &Path, binary: &Path, jail: &Path, tinyplay: Option<&Path>, version: &str, build_number: std::num::NonZeroU64,
+pub(super) fn pack_release(reference: &Path, sepolicy: &Path, binary: &Path, jail: &Path, tinyplay: Option<&Path>, toybox_dd: &Path, version: &str, build_number: std::num::NonZeroU64,
     test_gpu_firmware: Option<&Path>, test_rom_boot: Option<&Path>, out: &Path) -> Result<()> {
     ensure!(!version.is_empty() && version.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'.'),
         "invalid Raphael release version");
@@ -66,6 +68,9 @@ pub(super) fn pack_release(reference: &Path, sepolicy: &Path, binary: &Path, jai
     let binary = recovery_binary(binary, version)?;
     let jail = fs::read(jail).context("read the built AERA browser launcher")?;
     ensure!(is_arm64_elf(&jail), "expected an ARM64 AERA launcher");
+    let dd = fs::read(toybox_dd.join("dd")).context("read standalone Toybox dd")?;
+    ensure!(is_arm64_elf(&dd), "expected standalone ARM64 Toybox dd");
+    let dd_license = fs::read(toybox_dd.join("LICENSE")).context("read the Toybox license")?;
     let tinyplay = match tinyplay {
         Some(path) => {
             let bytes = fs::read(path).context("read the built Raphael PCM player")?;
@@ -98,6 +103,9 @@ pub(super) fn pack_release(reference: &Path, sepolicy: &Path, binary: &Path, jai
     if let Some(tinyplay) = tinyplay {
         rd.replace(TINYPLAY, tinyplay)?;
     }
+    rd.entries.retain(|entry| entry.name != DD);
+    rd.add(DD, 0o755, dd)?;
+    rd.add(TOYBOX_LICENSE, 0o644, dd_license)?;
     // Target for a private installer mount table; ordinary recovery keeps it empty.
     rd.replace("system/etc/fstab", Vec::new())?;
     for path in ["init.recovery.qcom_decrypt.rc", "init.recovery.qcom_decrypt.fbe.rc"] {

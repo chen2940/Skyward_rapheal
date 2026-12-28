@@ -65,10 +65,10 @@ def check_ota_ramdisk(path, packer):
     if "skyward/system-init" in entries:
         raise ValueError("unexpected multi-system init in the OTA ramdisk")
     executable = [f"system/bin/{name}" for name in (
-        "recovery", "sh", "bash", "vold_prepare_subdirs", "skyward-aera-browser-jail", "skyward-wpa_supplicant",
+        "recovery", "sh", "bash", "dd", "vold_prepare_subdirs", "skyward-aera-browser-jail", "skyward-wpa_supplicant",
         "skyward-ffmpeg", "skyward-ffprobe", "skyward-tinyplay",
     )] + ["skyward/raphael-radio/bin/cnss-daemon"]
-    data = ["skyward/device.toml", "skyward/raphael-stock.fstab", "skyward/MiSansVF.ttf"] + [
+    data = ["skyward/device.toml", "skyward/raphael-stock.fstab", "skyward/MiSansVF.ttf", "skyward/toybox-dd-LICENSE.txt"] + [
         f"system/etc/firmware/{name}" for name in
         ["tfa98xx.cnt", "adsp.mdt", *(f"adsp.b{i:02}" for i in range(14))]
     ]
