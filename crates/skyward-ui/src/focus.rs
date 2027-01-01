@@ -23,6 +23,8 @@ pub enum Stop {
 pub enum Group {
     /// The `<` and the bar's round button, held at the top of the screen.
     Fixed,
+    /// On the popup laid over the page.
+    Popup,
     /// On the strip that scrolls with the page until it reaches the bar.
     Strip,
     /// On the page, scrolling with it.
@@ -44,13 +46,12 @@ pub struct Spot {
 /// the bar's round button, the strip's from left to right, the page's own
 /// from the top down and left to right, then the bottom strip's.
 pub fn spots(t: &Theme, frame: &Frame) -> Vec<Spot> {
+    if let Some(popup) = &frame.popup {
+        return popup.hits.iter().map(popup_spot).collect();
+    }
     let mut out = Vec::new();
     if frame.back {
         out.push(Spot { stop: Stop::Back, group: Group::Fixed, rect: widgets::back_rect(t) });
-    }
-    if let Some(popup) = &frame.popup {
-        out.extend(popup.hits.iter().map(|hit| Spot { stop: Stop::Hit(hit.action), group: Group::Fixed, rect: hit.rect }));
-        return out;
     }
     if let Some((_, action)) = frame.button {
         out.push(Spot { stop: Stop::Button(action), group: Group::Fixed, rect: widgets::button_rect(t) });
@@ -89,6 +90,10 @@ pub fn spots(t: &Theme, frame: &Frame) -> Vec<Spot> {
         out.extend(dock);
     }
     out
+}
+
+pub(crate) fn popup_spot(hit: &crate::app::Hit) -> Spot {
+    Spot { stop: Stop::Hit(hit.action), group: Group::Popup, rect: hit.rect }
 }
 
 /// Which of `spots` is the control `at` was on a page drawn before: the

@@ -137,6 +137,7 @@ pub struct State {
     pub choice_menu: Option<ChoiceMenu>,
     pub choice_menu_screen: Option<Screen>,
     pub choice_anchor: Option<Rect>,
+    pub(crate) popup_first: Option<usize>,
     /// Recovery is using its own storage because Android media does not exist yet.
     pub raphael_staging: bool,
     /// Where a backup goes.
@@ -249,6 +250,7 @@ pub struct State {
     /// network, and whether it shows.
     pub password: Line,
     pub show_password: bool,
+    pub skyward_channel: UpdateChannel,
     pub skyward_check: SkywardCheck,
     /// Updating Skyward, or how that last ended.
     pub skyward_job: Option<SkywardJob>,
@@ -325,6 +327,7 @@ impl Default for State {
             choice_menu: None,
             choice_menu_screen: None,
             choice_anchor: None,
+            popup_first: None,
             raphael_staging: false,
             backup_to: Place::Storage,
             compress: false,
@@ -391,6 +394,7 @@ impl Default for State {
             adding: None,
             password: Line::default(),
             show_password: false,
+            skyward_channel: UpdateChannel::default(),
             skyward_check: SkywardCheck::Idle,
             skyward_job: None,
             traffic: Traffic::default(),
@@ -403,6 +407,20 @@ impl State {
         self.choice_menu = None;
         self.choice_menu_screen = None;
         self.choice_anchor = None;
+        self.popup_first = None;
+    }
+
+    pub(crate) fn popup_dismiss(&self, screen: Screen) -> Option<Action> {
+        if self.choice_menu.is_some() && self.choice_menu_screen == Some(screen) {
+            return Some(Action::CloseChoices);
+        }
+        match screen {
+            Screen::Files if self.file_menu && self.picture_target.is_none() && self.file_location.available(self) => {
+                Some(Action::CloseFileMenu)
+            }
+            Screen::Install if self.auto_patch_menu && self.can_select_auto_patch() => Some(Action::CloseAutoPatchMenu),
+            _ => None,
+        }
     }
 }
 
@@ -478,6 +496,21 @@ impl State {
     /// Whether Skyward is being updated.
     pub fn updating_skyward(&self) -> bool {
         self.skyward_job.as_ref().is_some_and(|j| j.outcome.is_none())
+    }
+
+    pub(crate) fn can_change_skyward_channel(&self) -> bool {
+        self.skyward_check != SkywardCheck::Asking
+            && self.skyward_job.as_ref().is_none_or(|job| {
+                job.outcome.as_ref().is_some_and(|end| *end != SkywardEnd::Updated)
+            })
+    }
+
+    pub(crate) fn set_skyward_channel(&mut self, channel: UpdateChannel) {
+        if self.can_change_skyward_channel() && self.skyward_channel != channel {
+            self.skyward_channel = channel;
+            self.skyward_check = SkywardCheck::Idle;
+            self.skyward_job = None;
+        }
     }
 
     /// Whether the phone has the page `screen`: the WLAN page where the

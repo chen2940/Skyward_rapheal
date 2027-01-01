@@ -24,6 +24,10 @@ impl App {
                 }
                 Vec::new()
             }
+            Stop::Hit(action @ Action::OpenChoice(_)) => {
+                self.state.choice_anchor = self.place(&spot, self.top().1);
+                self.act(action, now)
+            }
             Stop::Hit(action) => self.act(action, now),
             Stop::Dot(i) if self.state.pattern.last() == Some(&i) => self.drawn(now),
             Stop::Dot(i) => {
@@ -73,6 +77,9 @@ impl App {
         }
         self.keys = true;
         self.dirty = true;
+        if self.state.popup_dismiss(self.screen()).is_some() {
+            return Vec::new();
+        }
         let scroll = self.resting();
         let shows = self.lit().is_some_and(|spot| self.shows(&spot, scroll));
         if !shows {
@@ -87,6 +94,9 @@ impl App {
     /// staying on its control while that shows; past the last control the
     /// light goes round to the first, and past the first to the last.
     fn step(&mut self, down: bool, now: u64) {
+        if self.step_popup(down) {
+            return;
+        }
         let scroll = self.resting();
         let current = self.lit();
         if self.spots().is_none() {
@@ -167,6 +177,38 @@ impl App {
         self.dirty = true;
     }
 
+    fn step_popup(&mut self, down: bool) -> bool {
+        let Some(popup) = self.frame.as_ref().and_then(|frame| frame.popup.as_ref()) else { return false };
+        let scroll = popup.scroll;
+        let choices: Vec<_> = popup.choices.iter().enumerate().filter_map(|(row, action)| action.map(|action| (row, action))).collect();
+        if choices.is_empty() {
+            return true;
+        }
+        let current = self.popup_focus.or_else(|| Self::initial_popup_hit(popup).map(|hit| hit.action));
+        let current = choices.iter().position(|&(_, action)| Some(action) == current);
+        let last = choices.len() - 1;
+        let next = match current {
+            Some(index) if down => (index + 1) % choices.len(),
+            Some(index) => index.checked_sub(1).unwrap_or(last),
+            None if down => 0,
+            None => last,
+        };
+        let (row, action) = choices[next];
+        let first = self.state.popup_first.unwrap_or(scroll.first).min(scroll.limit());
+        let reveal = first.clamp((row + 1).saturating_sub(scroll.visible), row);
+        if reveal != first {
+            self.state.popup_first = Some(reveal);
+            self.refresh_popup();
+        }
+        self.popup_focus = Some(action);
+        self.redraw();
+        true
+    }
+
+    fn initial_popup_hit(popup: &Popup) -> Option<&Hit> {
+        popup.hits.iter().find(|hit| Some(hit.action) == popup.selected).or_else(|| popup.hits.first())
+    }
+
     /// Scroll the page half a screen down or up for the keys. The light
     /// stays on its control while that shows, and goes to the first in view
     /// the way the page went when it does not.
@@ -202,6 +244,12 @@ impl App {
     /// were on, found again, or the first in view when they have not been
     /// anywhere on the page yet or theirs has gone from it.
     pub(super) fn lit(&mut self) -> Option<Spot> {
+        if let Some(popup) = self.frame.as_ref()?.popup.as_ref() {
+            let hit = popup.hits.iter().find(|hit| Some(hit.action) == self.popup_focus)
+                .or_else(|| (!self.popup_stale || self.popup_focus.is_none()).then(|| Self::initial_popup_hit(popup)).flatten())?;
+            self.popup_focus = Some(hit.action);
+            return Some(focus::popup_spot(hit));
+        }
         let scroll = self.resting();
         self.spots()?;
         let spots = self.spots.as_deref().expect("made above");
@@ -229,7 +277,7 @@ impl App {
     pub(super) fn place(&self, s: &Spot, offset: f32) -> Option<Rect> {
         let fr = self.frame.as_ref().expect("a control is placed on the page drawn");
         let dy = match s.group {
-            Group::Fixed => 0.0,
+            Group::Fixed | Group::Popup => 0.0,
             Group::Strip => pinned_top(&self.theme(), fr.pinned.as_ref().expect("the strip holds its controls"), offset),
             Group::Page => return fr.shown(s.rect, offset),
             Group::Dock => self.h as f32 - fr.dock.as_ref().expect("the dock holds its controls").canvas.h as f32,
@@ -304,6 +352,75 @@ impl App {
 mod tests {
     use super::*;
     use crate::app::testing::*;
+
+    #[test]
+    fn the_language_popup_keeps_key_focus_on_visible_choices_and_restores_the_opener() {
+        let (fonts, device) = (fonts(), info());
+        let mut app = opened(Screen::Settings, &fonts, &device);
+        app.state.lang = Lang::ALL[0];
+        app.refresh();
+        let opener = Stop::Hit(Action::OpenChoice(ChoiceMenu::Language));
+        app.frame(&fonts, &device);
+        light_on(&mut app, &fonts, &device, opener);
+        press(&mut app, Key::Power, 0);
+
+        for (index, &language) in Lang::ALL.iter().take(9).enumerate() {
+            let popup = app.frame(&fonts, &device).popup.as_ref().unwrap();
+            assert_eq!(popup.hits.len(), 8);
+            assert_eq!(popup.scroll.first, index.saturating_sub(7));
+            let action = Action::Language(language);
+            let hit = popup.hits.iter().find(|hit| hit.action == action).unwrap();
+            let expected = focus::popup_spot(hit);
+            assert_eq!(app.lit(), Some(expected));
+            assert_eq!(app.light(app.top().1).map(|(group, ..)| group), Some(Group::Popup));
+            if index < 8 {
+                press(&mut app, Key::VolumeDown, 0);
+            }
+        }
+        press(&mut app, Key::Power, 0);
+        assert_eq!(app.state.lang, Lang::ALL[8]);
+        assert_eq!(lit(&mut app, &fonts, &device), Some(opener));
+        press(&mut app, Key::Power, 0);
+        assert_eq!(lit(&mut app, &fonts, &device), Some(Stop::Hit(Action::Language(Lang::ALL[8]))));
+        press(&mut app, Key::Back, 0);
+        assert_eq!(app.screen(), Screen::Settings);
+        assert_eq!(lit(&mut app, &fonts, &device), Some(opener));
+    }
+
+    #[test]
+    fn dragging_a_popup_reveals_a_ninth_choice_without_taking_it() {
+        let (fonts, device) = (fonts(), info());
+        let mut app = opened(Screen::Settings, &fonts, &device);
+        app.state.lang = Lang::ALL[0];
+        app.refresh();
+        let opener = Action::OpenChoice(ChoiceMenu::Language);
+        tap(&mut app, &fonts, &device, opener);
+        let popup = app.frame(&fonts, &device).popup.as_ref().unwrap();
+        let (x, y) = popup.hits[1].rect.centre();
+        let (pitch, scroll) = (popup.scroll.pitch, app.top().1);
+        app.touch(Touch::Down(x, y), &fonts, 0);
+        app.touch(Touch::Move(x, y - pitch), &fonts, 10);
+        app.touch(Touch::Up, &fonts, 20);
+        assert_eq!(app.state.lang, Lang::ALL[0]);
+        assert_eq!(app.top().1, scroll);
+        let popup = app.frame(&fonts, &device).popup.as_ref().unwrap();
+        assert_eq!(popup.scroll.first, 1);
+        assert_eq!(popup.hits.last().unwrap().action, Action::Language(Lang::ALL[8]));
+        tap(&mut app, &fonts, &device, Action::Language(Lang::ALL[8]));
+        assert_eq!(app.state.lang, Lang::ALL[8]);
+
+        let (_, opener_y) = spot(&mut app, &fonts, &device, opener);
+        let target = (app.top().1 + opener_y - H as f32 / 2.0).clamp(0.0, app.max_scroll());
+        scroll_to(&mut app, &fonts, target, 1000);
+        tap_at(&mut app, &fonts, &device, opener, 2000);
+        assert!(app.frame(&fonts, &device).popup.is_some());
+        app.touch(Touch::Down(1.0, 1.0), &fonts, 2000);
+        app.touch(Touch::Up, &fonts, 2000);
+        assert!(app.frame(&fonts, &device).popup.is_none());
+        assert_eq!(app.lit().map(|spot| spot.stop), Some(Stop::Hit(opener)));
+        press(&mut app, Key::VolumeDown, 2000);
+        assert_eq!(lit(&mut app, &fonts, &device), Some(Stop::Hit(opener)));
+    }
 
     #[test]
     fn the_keys_unfold_the_search_bar_to_light_it() {

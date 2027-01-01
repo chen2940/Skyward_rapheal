@@ -61,6 +61,9 @@ impl App {
         if let Some(effects) = self.aera_browser_touch(ev, &t) { return effects; }
         let m = t.m;
         let (slop, edge) = (m.dp(8.0), m.dp(20.0));
+        if self.state.popup_dismiss(self.screen()).is_some() {
+            return self.popup_touch(ev, slop, now);
+        }
         if self.movie_frame().is_some() {
             return self.movie_touch(ev, &t, now);
         }
@@ -122,10 +125,7 @@ impl App {
                 let on_dock = dock.filter(|&(_, top)| y >= top);
                 let button = self.frame.as_ref().and_then(|fr| fr.button).map(|(_, a)| (a, widgets::button_rect(&t)));
                 let timer = self.can_open_clock().then(|| self.clock_badges(&t).find(|(_, rect)| rect.contains(x, y))).flatten();
-                let hit = if let Some(popup) = self.frame.as_ref().and_then(|frame| frame.popup.as_ref()) {
-                    Some(popup.hits.iter().find(|hit| hit.rect.contains(x, y))
-                        .map_or((popup.dismiss, back), |hit| (hit.action, hit.rect)))
-                } else if let Some((tab, rect)) = timer {
+                let hit = if let Some((tab, rect)) = timer {
                     Some((Action::Clock(ClockAction::Open(tab)), rect))
                 } else if self.frame.as_ref().is_some_and(|fr| fr.back) && back.contains(x, y) {
                     Some((Action::Back, back))
@@ -145,9 +145,6 @@ impl App {
                         .map(|h| (h.action, h.rect))
                 };
                 let action = hit.map(|h| h.0);
-                if let Some((Action::OpenChoice(_), rect)) = hit.as_ref() {
-                    self.state.choice_anchor = Some(Rect { y: rect.y - scroll, ..*rect });
-                }
                 if on_dock.is_none() && on_strip.is_none()
                     && (!self.bar.on || self.state.aera_browser.is_some() || y >= widgets::bar_bottom(&t))
                     && matches!(action, None | Some(Action::TypeInto(_) | Action::Browser(BrowserAction::Address)))
@@ -197,7 +194,7 @@ impl App {
                             self.dirty = true;
                             Drag::Edge { start: x0, from_left, armed: false, x, cy: y0 - m.dp(CUE_LIFT_DP) }
                         }
-                        _ if dy.abs() > slop && (self.state.file_menu || self.state.auto_patch_menu || self.state.choice_menu.is_some()) => Drag::Idle,
+                        _ if dy.abs() > slop && (self.state.file_menu || self.state.auto_patch_menu) => Drag::Idle,
                         _ if dy.abs() > slop => {
                             let history = self.frame.as_ref().and_then(|fr| fr.scrollback).filter(|(r, _)| r.contains(x0, y0 + scroll));
                             if let Some((_, pitch)) = history {
@@ -266,14 +263,28 @@ impl App {
                 Drag::Waking => self.drag = Drag::Waking,
                 Drag::Movie(_) | Drag::AudioSeek => self.drag = Drag::Idle,
                 Drag::Held => self.drag = Drag::Held,
-                Drag::Idle | Drag::CountdownDone => {}
+                Drag::Idle | Drag::CountdownDone | Drag::ChoicePress { .. } | Drag::ChoiceScroll { .. } => {}
             },
             Touch::Up => match std::mem::replace(&mut self.drag, Drag::Idle) {
-                Drag::Press { action: Some(a), .. } => {
+                Drag::Press { action: Some(a), x, y, .. } => {
                     if let Some(p) = &mut self.row_press {
                         p.lift(now);
                     }
-                    fx.extend(self.act(a, now));
+                    let opener = match a {
+                        Action::OpenChoice(_) => self.frame.as_ref().and_then(|frame| frame.hit(x, y + scroll))
+                            .filter(|hit| hit.action == a)
+                            .map(|hit| Spot { stop: Stop::Hit(a), group: Group::Page, rect: hit.rect }),
+                        Action::FileMenu | Action::AutoPatchMenu => {
+                            Some(Spot { stop: Stop::Button(a), group: Group::Fixed, rect: widgets::button_rect(&t) })
+                        }
+                        _ => None,
+                    };
+                    if let Some(opener) = opener {
+                        self.top_mut().2 = Focus::On(opener);
+                        fx.extend(self.work(opener, now));
+                    } else {
+                        fx.extend(self.act(a, now));
+                    }
                 }
                 Drag::Press { x, y, action: None, .. } if self.screen() == Screen::Editor => self.place_caret(f, x, y + scroll),
                 Drag::History { pitch, .. } => {
@@ -337,9 +348,6 @@ impl App {
         // the page, shows held down while the finger rests on it.
         let held = match self.drag {
             Drag::Press { action: Some(a @ (Action::Type(_) | Action::PickSecurity(_))), .. } => Some(a),
-            Drag::Press { action: Some(action), .. }
-                if self.frame.as_ref().and_then(|frame| frame.popup.as_ref())
-                    .is_some_and(|popup| popup.hits.iter().any(|hit| hit.action == action)) => Some(action),
             _ => None,
         };
         if held != self.state.held {
@@ -355,6 +363,57 @@ impl App {
             }
         }
         fx
+    }
+
+    fn popup_touch(&mut self, event: Touch, slop: f32, now: u64) -> Vec<Effect> {
+        let previous = std::mem::replace(&mut self.drag, Drag::Idle);
+        let mut effects = Vec::new();
+        match (event, previous) {
+            (Touch::Down(x, y), _) => {
+                if let Some(popup) = self.frame.as_ref().and_then(|frame| frame.popup.as_ref())
+                {
+                    let scroll = popup.scroll;
+                    let action = if scroll.card.contains(x, y) {
+                        popup.hits.iter().find(|hit| hit.rect.contains(x, y)).map(|hit| hit.action)
+                    } else {
+                        Some(popup.dismiss)
+                    };
+                    let scroll = (scroll.limit() > 0 && scroll.viewport.contains(x, y)).then_some(scroll);
+                    self.drag = Drag::ChoicePress { x, y, action, scroll };
+                }
+            }
+            (Touch::Move(x, y), press @ Drag::ChoicePress { x: start_x, y: start_y, scroll, .. }) => {
+                if (y - start_y).abs() > slop && let Some(scroll) = scroll {
+                    self.drag_choice(start_y, y, scroll);
+                } else if (x - start_x).abs() <= slop && (y - start_y).abs() <= slop {
+                    self.drag = press;
+                }
+            }
+            (Touch::Move(_, y), Drag::ChoiceScroll { start, scroll }) => self.drag_choice(start, y, scroll),
+            (Touch::Up, Drag::ChoicePress { action: Some(action), .. }) => effects = self.act(action, now),
+            _ => {}
+        }
+        let held = match self.drag {
+            Drag::ChoicePress { action: Some(action), .. }
+                if self.state.popup_dismiss(self.screen()) != Some(action) => Some(action),
+            _ => None,
+        };
+        if self.state.held != held {
+            self.state.held = held;
+            self.refresh_popup();
+        }
+        effects
+    }
+
+    fn drag_choice(&mut self, start: f32, y: f32, scroll: PopupScroll) {
+        let rows = ((start - y) / scroll.pitch).round() as isize;
+        let first = scroll.first.saturating_add_signed(rows).min(scroll.limit());
+        if first != self.state.popup_first.unwrap_or(scroll.first) {
+            self.state.popup_first = Some(first);
+            self.popup_focus = None;
+            self.refresh_popup();
+        }
+        self.drag = Drag::ChoiceScroll { start, scroll };
     }
 
     /// The button a finger holds down, which shows held at once: `<`, the
@@ -513,6 +572,9 @@ impl App {
                         self.button = Some((key, Press::Slide { which, track: rect, at }))
                     }
                     Some(spot) => self.button = Some((key, Press::Power { spot, at })),
+                    None if self.keys && self.state.popup_dismiss(self.screen()).is_some() => {
+                        self.button = Some((key, Press::Spent));
+                    }
                     // Turning the screen off, the key ticks the motor.
                     None => {
                         self.button = Some((key, Press::Spent));

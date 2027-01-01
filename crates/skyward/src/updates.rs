@@ -3,7 +3,7 @@
 use anyhow::Result;
 use skyward_install::upgrade::{self, Profile};
 use skyward_net::download::{self, Damaged, Failure, NoRoom, Progress, Refused, Sum};
-use skyward_net::github::{self, Build, Newest, Unanswered};
+use skyward_net::github::{self, Build, Newest, Unanswered, UpdateChannel};
 use skyward_net::http::{self, Servers};
 use skyward_net::reach::{self, Reach};
 use std::num::NonZeroU64;
@@ -29,7 +29,7 @@ pub enum Task {
     /// Ask GitHub for Skyward's newest release and its zip for the phone
     /// `codename` names; where that fails, `probe` says whether the network
     /// is why.
-    CheckSkyward { probe: String, codename: String, profile: Profile, installed_build: Option<NonZeroU64> },
+    CheckSkyward { probe: String, codename: String, profile: Profile, installed_build: Option<NonZeroU64>, channel: UpdateChannel },
     /// Download and validate the Raphael release, then write its recovery image.
     UpdateSkyward { build: Build, codename: String, path: PathBuf, profile: Profile, installed_build: Option<NonZeroU64> },
     UpdateLocal { path: PathBuf, codename: String, profile: Profile, installed_build: Option<NonZeroU64> },
@@ -83,14 +83,14 @@ impl Worker {
                 // A signed address runs out a day after the server gave
                 // it: once one is turned down, the server is asked again
                 // for where the package is.
-                Task::CheckSkyward { probe, codename, profile, installed_build } => {
+                Task::CheckSkyward { probe, codename, profile, installed_build, channel } => {
                     let a = http::agent(servers.clone());
                     *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
                     let answer = (|| {
                         anyhow::ensure!(codename == "raphael" && profile.is_raphael(), "updating requires the unified Raphael recovery profile");
                         let build = installed_build.ok_or_else(|| anyhow::anyhow!("install a numbered Raphael release manually first"))?;
-                        github::ask_raphael(&a, skyward_info::VERSION, build)
-                    })().map_err(|e| unanswered(&e, github::RAPHAEL_LATEST, &probe, &servers));
+                        github::ask_raphael(&a, skyward_info::VERSION, build, channel)
+                    })().map_err(|e| unanswered(&e, channel.endpoint(), &probe, &servers));
                     tell(Event::SkywardChecked(answer));
                 }
                 // GitHub's API hands the zip out at a short-lived address

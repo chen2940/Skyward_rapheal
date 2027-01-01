@@ -50,6 +50,12 @@ impl App {
     /// [`App::frame`], drawing of a page rendered anew only its columns
     /// from the left edge to `wide`.
     fn render(&mut self, f: &Fonts, info: &DeviceInfo, wide: u32) -> &Frame {
+        if std::mem::take(&mut self.popup_stale) && self.frame.is_some() {
+            let theme = self.theme();
+            let cx = Ctx { t: &theme, f, info, state: &self.state, term: self.term.as_ref(), band: None };
+            let popup = pages::popup(self.screen(), &cx);
+            self.frame.as_mut().unwrap().popup = popup;
+        }
         if self.frame.is_some() && !self.stale.is_empty() {
             let t = self.theme();
             let screen = self.screen();
@@ -712,7 +718,7 @@ impl App {
         draw_faded(out, small, 0.0, 0.0, t.pal.text, level, blur);
         if let Some(popup) = &frame.popup {
             out.lay(&popup.canvas, popup.x, popup.y, 1.0);
-            shine(out, Group::Fixed);
+            shine(out, Group::Popup);
         }
     }
 
@@ -1068,7 +1074,6 @@ mod tests {
             Screen::Install,
             Screen::Choose(Place::Storage),
             Screen::Specs,
-            Screen::ScreenOff,
             Screen::Search,
             Screen::Backup,
             Screen::Restore,
@@ -1079,9 +1084,7 @@ mod tests {
             Screen::FilePlaces,
             Screen::Files,
             Screen::Terminal,
-            Screen::Language,
             Screen::TimeZone,
-            Screen::TimeZones(Region::Asia),
             Screen::Logs,
             Screen::SkywardUpdate,
             Screen::License,

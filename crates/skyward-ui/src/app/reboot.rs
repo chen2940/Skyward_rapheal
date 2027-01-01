@@ -115,6 +115,7 @@ mod tests {
         app.set_boot_targets(BootCatalog { profiles: vec![BootProfile { name: "Desktop Linux".into(), with_dtbo: false, revision: None }], ..Default::default() });
         assert!(app.act(Action::BootTarget(1), 0).is_empty());
         assert!(app.confirmed(Confirm::BootSwitch, 0).is_empty());
+        tap(&mut app, &f, &i, Action::OpenChoice(ChoiceMenu::BootTarget));
         assert!(tap(&mut app, &f, &i, Action::BootTarget(0)).is_empty());
         app.set_current_boot(Some("Desktop Linux".into()));
         assert_eq!(app.state.boot_target, Some(0), "background identification keeps the selected profile");
@@ -221,6 +222,7 @@ mod tests {
     fn swiping_the_knob_reboots_to_the_chosen_target() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Reboot, W, H, PPD);
+        tap(&mut app, &f, &i, Action::OpenChoice(ChoiceMenu::Reboot));
         tap(&mut app, &f, &i, Action::RebootTarget(3));
         let track = app.frame(&f, &i).hits.iter().find(|h| h.action == Action::Confirm(Confirm::Reboot)).unwrap().rect;
         let y = track.centre().1;
@@ -248,6 +250,7 @@ mod tests {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Reboot, W, H, PPD);
         let fastboot = TARGETS.iter().position(|t| *t == Target::Fastboot).unwrap();
+        tap(&mut app, &f, &i, Action::OpenChoice(ChoiceMenu::Reboot));
         tap(&mut app, &f, &i, Action::RebootTarget(fastboot));
         assert_eq!(app.state.reboot, fastboot);
         assert_eq!(swipe(&mut app, &f, &i, Confirm::Reboot), vec![Effect::Reboot(Target::Fastboot)]);

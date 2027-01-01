@@ -370,7 +370,7 @@ impl App {
         if self.wake_locked {
             self.redraw();
         }
-        if matches!(self.screen(), Screen::TimeZone | Screen::TimeZones(_)) && self.offsets() != before {
+        if self.screen() == Screen::TimeZone && self.offsets() != before {
             self.refresh();
         }
     }
@@ -562,23 +562,18 @@ mod tests {
     fn the_language_chosen_is_spoken_on_every_page() {
         let (f, i) = (fonts(), info());
         let mut app = opened(Screen::Settings, &f, &i);
-        tap(&mut app, &f, &i, Action::Open(Screen::Language));
-        assert_eq!(app.frame(&f, &i).title, "语言");
+        tap(&mut app, &f, &i, Action::OpenChoice(ChoiceMenu::Language));
         tap(&mut app, &f, &i, Action::Language(Lang::En));
-        assert_eq!((app.state.lang, app.screen()), (Lang::En, Screen::Language), "the page stays");
-        assert_eq!(app.frame(&f, &i).title, "Language");
+        assert_eq!((app.state.lang, app.screen()), (Lang::En, Screen::Settings));
+        assert_eq!(app.frame(&f, &i).title, "Settings");
+        tap(&mut app, &f, &i, Action::OpenChoice(ChoiceMenu::Language));
         tap(&mut app, &f, &i, Action::Language(Lang::Hant));
-        assert_eq!(app.frame(&f, &i).title, "語言");
-        tap_back(&mut app, &f, &i, 0);
-        app.tick(1000);
-        assert_eq!((app.screen(), app.frame(&f, &i).title.as_ref()), (Screen::Settings, "設定"), "and so does the page gone back to");
+        assert_eq!(app.frame(&f, &i).title, "設定");
         app.set_mounts(Ok(vec![MountRow { base: "odm".into(), point: "/odm".into(), mounted: true, holders: vec!["qseecomd".into()] }]));
-        tap(&mut app, &f, &i, Action::Open(Screen::Language));
+        tap(&mut app, &f, &i, Action::OpenChoice(ChoiceMenu::Language));
         tap(&mut app, &f, &i, Action::Language(Lang::En));
         tap_back(&mut app, &f, &i, 0);
         app.tick(2000);
-        tap_back(&mut app, &f, &i, 2000);
-        app.tick(3000);
         tap(&mut app, &f, &i, Action::Open(Screen::Mount));
         tap(&mut app, &f, &i, Action::Unavailable("A partition in use can't be unmounted"));
         assert_eq!(app.toast.as_ref().map(|t| t.0.as_str()), Some("A partition in use can't be unmounted"), "as do its messages");
@@ -590,7 +585,7 @@ mod tests {
         let mut app = opened(Screen::Settings, &f, &i);
         app.take_settings(None, Some(Lang::Hant));
         assert_eq!((app.state.lang, app.settings().language), (Lang::Hant, None), "the system's, until one is chosen");
-        tap(&mut app, &f, &i, Action::Open(Screen::Language));
+        tap(&mut app, &f, &i, Action::OpenChoice(ChoiceMenu::Language));
         tap(&mut app, &f, &i, Action::Language(Lang::En));
         let kept = app.settings();
         assert_eq!(kept.language.as_deref(), Some("en"));
@@ -673,11 +668,10 @@ mod tests {
         tap(&mut app, &f, &i, Action::Open(Screen::TimeZone));
         assert_eq!(app.state.time_zone, zone("Asia/Shanghai"), "China until another is chosen");
         assert!(!offers(&mut app, &f, &i, Action::Toggle(Switch::SystemTimeZone)), "a phone with no system has no zone of its own to follow");
-        tap(&mut app, &f, &i, Action::Open(Screen::TimeZones(Region::EuropeAfrica)));
+        tap(&mut app, &f, &i, Action::OpenChoice(ChoiceMenu::TimeZone(Region::EuropeAfrica)));
         tap(&mut app, &f, &i, Action::TimeZone(zone("Europe/London")));
-        assert_eq!((app.state.time_zone, app.screen()), (zone("Europe/London"), Screen::TimeZones(Region::EuropeAfrica)), "the page stays");
+        assert_eq!((app.state.time_zone, app.screen()), (zone("Europe/London"), Screen::TimeZone), "the page stays");
         assert_eq!(fmt::clock(WINTER, app.state.zone()), "12:00");
-        tap_back(&mut app, &f, &i, 1000);
         tap_at(&mut app, &f, &i, Action::TimeZone(zone(UTC)), 2000);
         assert_eq!(app.state.zone_name(), "协调世界时");
     }
@@ -722,12 +716,13 @@ mod tests {
         let (f, i) = (fonts(), info());
         for now in [WINTER, SUMMER] {
             for region in Region::ALL {
-                let mut app = App::new(Screen::TimeZones(region), W, H, PPD);
+                let mut app = App::new(Screen::TimeZone, W, H, PPD);
                 app.set_now(now);
-                assert!(app.frame(&f, &i).hits.iter().any(|h| h.action == Action::OpenChoice(crate::app::ChoiceMenu::TimeZone(region))));
-                app.act(Action::OpenChoice(crate::app::ChoiceMenu::TimeZone(region)), 0);
-                let zones: Vec<usize> = app.frame(&f, &i).popup.as_ref().unwrap().hits.iter().map(|h| match h.action {
-                    Action::TimeZone(at) => at,
+                tap(&mut app, &f, &i, Action::OpenChoice(ChoiceMenu::TimeZone(region)));
+                let popup = app.frame(&f, &i).popup.as_ref().unwrap();
+                assert!(popup.hits.len() <= 8);
+                let zones: Vec<usize> = popup.choices.iter().map(|action| match action {
+                    Some(Action::TimeZone(at)) => *at,
                     other => panic!("{region:?} lists only zones, not {other:?}"),
                 }).collect();
                 let of_region = TIME_ZONES.iter().filter(|zone| zone.region == Some(region)).count();
@@ -741,7 +736,7 @@ mod tests {
     #[test]
     fn the_time_zone_pages_are_drawn_again_when_a_zone_s_clocks_change() {
         let (f, i) = (fonts(), info());
-        let mut app = App::new(Screen::TimeZones(Region::EuropeAfrica), W, H, PPD);
+        let mut app = App::new(Screen::TimeZone, W, H, PPD);
         // 2026-03-29 00:59 UTC, a minute before Europe's clocks go forward.
         let before = 1_774_745_940;
         app.set_now(before);
@@ -759,17 +754,12 @@ mod tests {
     fn choosing_how_long_the_screen_stays_on() {
         let (f, i) = (fonts(), info());
         let mut app = opened(Screen::Settings, &f, &i);
-        tap(&mut app, &f, &i, Action::Open(Screen::ScreenOff));
-        assert_eq!(app.screen(), Screen::ScreenOff);
-        let frame = app.frame(&f, &i);
-        assert_eq!(frame.title, "息屏时间");
-        assert!(frame.back);
-        // The choices sit in order, top to bottom.
-        assert_eq!(frame.hits.first().map(|h| h.action), Some(Action::OpenChoice(crate::app::ChoiceMenu::ScreenOff)));
-        tap(&mut app, &f, &i, Action::OpenChoice(crate::app::ChoiceMenu::ScreenOff));
+        tap(&mut app, &f, &i, Action::OpenChoice(ChoiceMenu::ScreenOff));
+        assert_eq!(app.screen(), Screen::Settings);
+        assert_eq!(app.frame(&f, &i).popup.as_ref().unwrap().hits.len(), SCREEN_OFF.len());
         tap(&mut app, &f, &i, Action::ScreenOff(0));
         assert_eq!(app.state.screen_off, 0);
-        assert_eq!(app.screen(), Screen::ScreenOff, "the page stays");
+        assert_eq!(app.screen(), Screen::Settings, "the page stays");
         // Fifteen seconds, dim for the last three, once the row tapped has
         // faded back.
         app.tick(1000);

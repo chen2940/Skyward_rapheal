@@ -40,7 +40,8 @@ impl App {
                 if self.screen() == Screen::Install {
                     self.state.auto_patch_menu = action == Action::AutoPatchMenu
                         && !self.state.auto_patch_menu && self.state.can_select_auto_patch();
-                    self.top_mut().2 = Focus::Unset;
+                    self.state.popup_first = None;
+                    self.popup_focus = None;
                     self.refresh();
                 }
             }
@@ -308,9 +309,19 @@ impl App {
                     self.refresh();
                 }
             }
+            Action::OpenSettingChoice(menu) if self.screen() == Screen::Search => {
+                self.open(Screen::Settings);
+                return self.act(Action::OpenChoice(menu), now);
+            }
+            Action::OpenSettingChoice(_) => {}
             Action::OpenChoice(menu) => {
+                if menu == ChoiceMenu::SkywardChannel && !self.state.can_change_skyward_channel() {
+                    return Vec::new();
+                }
                 self.state.choice_menu = Some(menu);
                 self.state.choice_menu_screen = Some(self.screen());
+                self.state.popup_first = None;
+                self.popup_focus = None;
                 self.refresh();
             }
             Action::GptCapacity(choice) => {
@@ -419,7 +430,8 @@ impl App {
             }
             Action::FileMenu | Action::CloseFileMenu if self.screen() == Screen::Files => {
                 self.state.file_menu = action == Action::FileMenu && !self.state.file_menu && self.state.file_location.available(&self.state);
-                self.top_mut().2 = Focus::Unset;
+                self.state.popup_first = None;
+                self.popup_focus = None;
                 self.refresh();
             }
             Action::SortFiles(sort) if self.screen() == Screen::Files && self.state.file_menu => {
@@ -870,21 +882,35 @@ impl App {
             // The package goes to internal storage, which the decrypt page
             // opens, over a network the WLAN page joins.
             // Asking takes a network, which the WLAN page joins.
+            Action::SkywardChannel(channel) => {
+                if self.screen() == Screen::SkywardUpdate && self.state.can_change_skyward_channel() {
+                    self.state.clear_choice_menu();
+                    self.state.set_skyward_channel(channel);
+                    self.refresh();
+                }
+            }
             Action::CheckSkyward => {
+                if !self.state.can_change_skyward_channel() {
+                    return Vec::new();
+                }
                 if !self.state.online() {
                     self.open(Screen::Wlan);
                     return self.arrive_at(Screen::Wlan);
                 }
-                if self.state.skyward_check != SkywardCheck::Asking {
-                    self.state.skyward_check = SkywardCheck::Asking;
-                    self.refresh();
-                    return vec![Effect::CheckSkyward];
-                }
+                self.state.clear_choice_menu();
+                self.state.skyward_check = SkywardCheck::Asking;
+                self.refresh();
+                return vec![Effect::CheckSkyward];
             }
             // The build goes into the recovery partitions an install may
             // write too, so one waits for the other.
             Action::UpdateSkyward => {
-                let build = self.state.skyward_newest().and_then(|n| n.build.clone()).expect("the update is offered for the newest release's build");
+                if !self.state.can_change_skyward_channel() {
+                    return Vec::new();
+                }
+                let Some(build) = self.state.skyward_newest().filter(|release| release.newer).and_then(|release| release.build.clone()) else {
+                    return Vec::new();
+                };
                 if !self.state.online() {
                     self.open(Screen::Wlan);
                     return self.arrive_at(Screen::Wlan);
@@ -893,10 +919,9 @@ impl App {
                     self.say(l.pick(INSTALL_UNFINISHED), now);
                     return Vec::new();
                 }
-                if !self.state.updating_skyward() {
-                    self.skyward_started();
-                    return vec![Effect::UpdateSkyward(build)];
-                }
+                self.state.clear_choice_menu();
+                self.skyward_started();
+                return vec![Effect::UpdateSkyward(build)];
             }
             // Only the download stops: writing, once begun, goes on to its
             // end.
@@ -976,7 +1001,7 @@ impl App {
                 Screen::BackupPassword | Screen::RestorePassword => return self.enter_backup_password(now),
                 Screen::Search => {
                     if let Some(first) = search::find_on(&self.state.search, l, |screen| self.state.offers(screen)).first() {
-                        return self.act(Action::Open(first.screen), now);
+                        return self.act(first.action(), now);
                     }
                 }
                 Screen::Decrypt if self.state.code.is_empty() => self.say(l.pick(texts::toast::ENTER_LOCK), now),
@@ -1359,7 +1384,11 @@ mod tests {
         assert_eq!(app.state.search, "");
         type_text(&mut app, &f, &i, "xpsj");
         tap(&mut app, &f, &i, Action::Type(Cap::Enter));
-        assert_eq!(app.screen(), Screen::ScreenOff, "return opens the first result");
+        assert_eq!(app.screen(), Screen::Settings);
+        assert_eq!(app.state.choice_menu, Some(ChoiceMenu::ScreenOff), "return opens the first result");
+        app.key(Key::Back, 0);
+        assert_eq!(app.screen(), Screen::Settings);
+        assert!(app.state.choice_menu.is_none());
         app.key(Key::Back, 0);
         assert_eq!(app.screen(), Screen::Search);
     }

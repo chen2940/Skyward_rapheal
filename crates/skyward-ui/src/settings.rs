@@ -9,6 +9,7 @@ use crate::app::{Place, State, SystemZone, SCREEN_OFF, TIME_ZONES};
 use crate::Lang;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use skyward_net::github::UpdateChannel;
 
 /// How long settings stand unchanged before they are written, so a slider
 /// dragged across the page is written once, after the hand stops.
@@ -63,6 +64,7 @@ pub struct Settings {
     pub media_volume: f32,
     /// Keep data unlock credentials across Recovery starts.
     pub remember_credential: bool,
+    pub skyward_channel: UpdateChannel,
     pub allow_aera_plugins: bool,
     pub allow_unofficial_aera_plugins: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -147,6 +149,7 @@ impl Settings {
             vibration: state.vibration,
             media_volume: state.media_volume,
             remember_credential: state.remember_credential,
+            skyward_channel: state.skyward_channel,
             allow_aera_plugins: state.allow_aera_plugins,
             allow_unofficial_aera_plugins: state.allow_aera_plugins && state.allow_unofficial_aera_plugins,
             aera_font_selection: state.aera_font_selection.clone(),
@@ -222,6 +225,7 @@ impl Settings {
             state.media_volume = self.media_volume;
         }
         state.remember_credential = self.remember_credential;
+        state.set_skyward_channel(self.skyward_channel);
         state.allow_aera_plugins = self.allow_aera_plugins;
         state.allow_unofficial_aera_plugins = self.allow_aera_plugins && self.allow_unofficial_aera_plugins;
         state.aera_font_selection = self.aera_font_selection.clone();

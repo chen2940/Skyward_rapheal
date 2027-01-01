@@ -1,4 +1,4 @@
-use crate::app::Screen;
+use crate::app::{Action, ChoiceMenu, Screen};
 use crate::lang::{same, Lang, Text};
 use crate::texts::{self, page, search::keys};
 use unicode_script::{Script, UnicodeScript};
@@ -9,6 +9,7 @@ pub struct Entry {
     /// Where it lives, shown under the title.
     pub place: Text,
     pub screen: Screen,
+    choice: Option<ChoiceMenu>,
     /// What it answers to besides its title, in each language: words in
     /// the Latin letters the keyboard types, with a space between them.
     /// Chinese gives pinyin in full and by initials, a language written in
@@ -17,8 +18,18 @@ pub struct Entry {
     pub keys: Text,
 }
 
+impl Entry {
+    pub fn action(&self) -> Action {
+        self.choice.map_or(Action::Open(self.screen), Action::OpenSettingChoice)
+    }
+}
+
 const fn entry(title: Text, place: Text, screen: Screen, keys: Text) -> Entry {
-    Entry { title, place, screen, keys }
+    Entry { title, place, screen, keys, choice: None }
+}
+
+const fn setting_choice(title: Text, choice: ChoiceMenu, keys: Text) -> Entry {
+    Entry { title, place: SETTINGS, screen: Screen::Settings, keys, choice: Some(choice) }
 }
 
 /// A title as the keyboard can type it: in small letters, each Latin
@@ -36,7 +47,7 @@ fn typed(title: &str) -> String {
 
 /// A partition, named the same in every language.
 const fn partition(name: &'static str, place: Text, screen: Screen) -> Entry {
-    Entry { title: same(name), place, screen, keys: same("") }
+    entry(same(name), place, screen, same(""))
 }
 
 const HOME: Text = page::HOME;
@@ -80,11 +91,11 @@ pub const ENTRIES: &[Entry] = &[
     entry(SETTINGS, HOME, Screen::Settings, keys::SETTINGS),
     entry(texts::settings::DARK_MODE, SETTINGS, Screen::Settings, keys::DARK_MODE),
     entry(texts::settings::SCREEN_BRIGHTNESS, SETTINGS, Screen::Settings, keys::BRIGHTNESS),
-    entry(page::SCREEN_TIMEOUT, SETTINGS, Screen::ScreenOff, keys::SCREEN_TIMEOUT),
+    setting_choice(page::SCREEN_TIMEOUT, ChoiceMenu::ScreenOff, keys::SCREEN_TIMEOUT),
     entry(texts::settings::VIBRATION_INTENSITY, SETTINGS, Screen::Settings, keys::VIBRATION_INTENSITY),
     entry(texts::settings::TOUCH_VIBRATION, SETTINGS, Screen::Settings, keys::TOUCH_VIBRATION),
     entry(texts::settings::FILE_TRANSFER, SETTINGS, Screen::Settings, keys::FILE_TRANSFER),
-    entry(page::LANGUAGE, SETTINGS, Screen::Language, keys::LANGUAGE),
+    setting_choice(page::LANGUAGE, ChoiceMenu::Language, keys::LANGUAGE),
     entry(page::TIME_ZONE, SETTINGS, Screen::TimeZone, keys::TIME_ZONE),
     entry(page::REBOOT, HOME, Screen::Reboot, keys::REBOOT),
 

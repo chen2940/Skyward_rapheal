@@ -30,7 +30,7 @@ use skyward_info::DeviceInfo;
 use skyward_install::Place as FlashPlace;
 use skyward_install::{Event, ImageKind, Outcome, Refusal, Stage, Target as FlashTarget};
 use skyward_net::download::{Failure, Progress};
-use skyward_net::github::{Build, Newest, Unanswered};
+use skyward_net::github::{Build, Newest, Unanswered, UpdateChannel};
 use skyward_net::supplicant::Security;
 use skyward_net::wlan::{Joined, Network, Power, Stage as Joining, Traffic, Wlan};
 
@@ -136,8 +136,6 @@ pub enum Screen {
     RecoveryProtect,
     Selinux,
     Specs,
-    /// How long the screen stays on with nothing touched.
-    ScreenOff,
     /// Finding a feature or partition by name, typed on the screen's own
     /// keyboard.
     Search,
@@ -177,12 +175,9 @@ pub enum Screen {
     /// filesystem page's, or what the system asked for before the recovery
     /// started.
     PartWork,
-    Language,
     /// Whether the clock keeps the installed system's time zone, and the
     /// parts of the world to choose one from.
     TimeZone,
-    /// The time zones of one part of the world.
-    TimeZones(Region),
     /// Saving the logs, as a bug report asks for them.
     Logs,
     /// Skyward's newest release, and updating to it: its build for the
@@ -314,6 +309,7 @@ pub enum Action {
     GptCapacity(Option<u16>),
     LayoutSize(usize, u64),
     OpenChoice(ChoiceMenu),
+    OpenSettingChoice(ChoiceMenu),
     /// Choose or leave out what the wipe page erases.
     WipeItem(Wipe),
     PostInstallData,
@@ -458,6 +454,7 @@ pub enum Action {
     CloseChoices,
     /// Ask GitHub for Skyward's newest release.
     CheckSkyward,
+    SkywardChannel(UpdateChannel),
     /// Download the newest release's build for the phone and write it into
     /// the recovery partitions.
     UpdateSkyward,
@@ -477,6 +474,7 @@ pub enum ChoiceMenu {
     GptRestore,
     BootTarget,
     TimeZone(Region),
+    SkywardChannel,
 }
 
 /// One finger, in screen pixels.
@@ -712,6 +710,8 @@ enum Drag {
     /// counts until it lifts.
     Held,
     Scroll { last: f32 },
+    ChoicePress { x: f32, y: f32, action: Option<Action>, scroll: Option<PopupScroll> },
+    ChoiceScroll { start: f32, scroll: PopupScroll },
     PhotoPan { x: f32, y: f32 },
     Movie(movie::Target),
     AudioSeek,
@@ -1307,6 +1307,8 @@ pub struct App {
     /// Bands of rows of the page drawn that show what has changed since,
     /// to draw again.
     stale: Vec<(u32, u32)>,
+    popup_stale: bool,
+    popup_focus: Option<Action>,
     /// How many columns from the left edge of the page's rows drawn are
     /// drawn; a page opened is drawn across as it slides in.
     cols: u32,
@@ -1388,6 +1390,8 @@ impl App {
             layer: None,
             decrypt_paint_at: 0,
             stale: Vec::new(),
+            popup_stale: false,
+            popup_focus: None,
             cols: 0,
             backdrop: None,
             corners: 0.0,
@@ -1735,6 +1739,10 @@ impl App {
         }
         self.frame = None;
         self.stale.clear();
+        self.popup_stale = false;
+        if self.state.popup_dismiss(self.screen()).is_none() {
+            self.popup_focus = None;
+        }
         self.spots = None;
         self.knob = None;
         self.slider = None;
@@ -1752,6 +1760,14 @@ impl App {
             return;
         }
         self.stale.push((first, end));
+        self.spots = None;
+        self.shown = None;
+        self.layer = None;
+        self.dirty = true;
+    }
+
+    fn refresh_popup(&mut self) {
+        self.popup_stale = true;
         self.spots = None;
         self.shown = None;
         self.layer = None;

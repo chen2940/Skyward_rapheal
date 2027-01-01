@@ -71,6 +71,25 @@ pub(crate) struct Popup {
     pub y: i32,
     pub hits: Vec<Hit>,
     pub dismiss: Action,
+    pub scroll: PopupScroll,
+    pub choices: Vec<Option<Action>>,
+    pub selected: Option<Action>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PopupScroll {
+    pub card: Rect,
+    pub viewport: Rect,
+    pub pitch: f32,
+    pub first: usize,
+    pub visible: usize,
+    pub total: usize,
+}
+
+impl PopupScroll {
+    pub fn limit(self) -> usize {
+        self.total.saturating_sub(self.visible)
+    }
 }
 
 /// A strip held at the bottom of the screen over the page, such as the

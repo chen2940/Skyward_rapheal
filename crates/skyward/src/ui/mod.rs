@@ -2314,6 +2314,7 @@ impl Pages<'_> {
             codename: self.cfg.device.codename.clone(),
             profile: skyward_install::upgrade::Profile::for_device(self.cfg),
             installed_build: self.cfg.raphael_ota_build,
+            channel: self.app.state.skyward_channel,
         };
         self.skyward_checker = Some(updates::Worker::start(task, self.servers.clone())?);
         Ok(())

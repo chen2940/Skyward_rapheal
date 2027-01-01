@@ -109,6 +109,26 @@ mod tests {
     }
 
     #[test]
+    fn switching_update_channel_clears_the_old_offer_and_saves_the_choice() {
+        let (fonts, info) = (fonts(), info());
+        let mut app = App::new(Screen::SkywardUpdate, W, H, PPD);
+        app.skyward_checked(Ok(skyward_newest(true)));
+        let open = Action::OpenChoice(ChoiceMenu::SkywardChannel);
+        tap(&mut app, &fonts, &info, open);
+        tap(&mut app, &fonts, &info, Action::SkywardChannel(UpdateChannel::Test));
+        assert_eq!(app.state.skyward_check, SkywardCheck::Idle);
+        assert!(app.act(Action::UpdateSkyward, 0).is_empty());
+        let saved = serde_json::to_string(&app.settings()).unwrap();
+        let settings: crate::settings::Settings = serde_json::from_str(&saved).unwrap();
+        assert_eq!(settings.skyward_channel, UpdateChannel::Test);
+        let old: crate::settings::Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.skyward_channel, UpdateChannel::Stable);
+        app.state.skyward_check = SkywardCheck::Asking;
+        assert!(app.act(Action::SkywardChannel(UpdateChannel::Stable), 0).is_empty());
+        assert_eq!(app.state.skyward_channel, UpdateChannel::Test);
+    }
+
+    #[test]
     fn skyward_updates_from_its_newest_release_and_its_page_stays_until_the_build_is_in() {
         let (f, i) = (fonts(), info());
         let mut app = App::new(Screen::Settings, W, H, PPD);

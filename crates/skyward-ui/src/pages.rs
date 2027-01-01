@@ -5,7 +5,7 @@ use crate::app::{
     ADDABLE, BACKUP_PARTS, DATA_PART, DATA_PARTITION, EFS_PART, FASTBOOT_CHOICES, MEDIA_PART, SCREEN_OFF, SYSTEM_PART, TIME_ZONES, UTC, installs, listed,
 };
 use crate::canvas::Canvas;
-use crate::app::{ArchiveAction, FileSort, GPT_CAPACITIES, LineTarget, MULTI_ANDROID_CAPACITIES, Popup, SystemKernel};
+use crate::app::{ArchiveAction, ChoiceMenu, FileSort, GPT_CAPACITIES, LineTarget, MULTI_ANDROID_CAPACITIES, Popup, PopupScroll, SystemKernel};
 use crate::color::{over, Rgba};
 use crate::editor;
 use crate::files;
@@ -22,6 +22,7 @@ use crate::widgets::{self, Caption, Detail, Fact, Outline, Row, Spec, Tone, Trai
 use skyward_info::{DeviceInfo, VERSION};
 use skyward_install::{Outcome, Refusal, Stage};
 use skyward_net::download::Progress;
+use skyward_net::github::UpdateChannel;
 use skyward_net::supplicant::Security;
 use skyward_net::wlan::{Bands, Network, Power, Stage as Joining};
 use std::path::Path;
@@ -89,7 +90,6 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::PartitionLayout => partition_layout(cx),
         Screen::PartitionSizes => partition_sizes(cx),
         Screen::Specs => specs(cx),
-        Screen::ScreenOff => screen_off(cx),
         Screen::Search => search(cx),
         Screen::Backup => backup(cx),
         Screen::BackupImages => backup_images(cx),
@@ -113,9 +113,7 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::Filesystems => filesystems(cx),
         Screen::Filesystem => filesystem(cx, false),
         Screen::PartWork => part_work(cx),
-        Screen::Language => language(cx),
         Screen::TimeZone => time_zone(cx),
-        Screen::TimeZones(region) => time_zones(cx, region),
         Screen::Logs => logs(cx),
         Screen::SkywardUpdate => skyward_update(cx),
         Screen::License => license(cx),
@@ -137,13 +135,20 @@ pub fn render(screen: Screen, cx: &Ctx) -> Frame {
         Screen::WlanAdd => wlan_add(cx),
         Screen::WlanSaved => wlan_saved(cx),
     };
-    if let Some(menu) = cx.state.choice_menu.filter(|_| cx.state.choice_menu_screen == Some(screen)) {
-        frame.popup = Some(choice_popup(cx, menu));
-    }
+    frame.popup = popup(screen, cx);
     frame
 }
 
-fn choice_popup(cx: &Ctx, menu: crate::app::ChoiceMenu) -> Popup {
+pub(crate) fn popup(screen: Screen, cx: &Ctx) -> Option<Popup> {
+    match cx.state.popup_dismiss(screen)? {
+        Action::CloseChoices => cx.state.choice_menu.map(|menu| choice_popup(cx, menu)),
+        Action::CloseFileMenu => Some(file_menu(cx)),
+        Action::CloseAutoPatchMenu => Some(auto_patch_menu(cx)),
+        _ => None,
+    }
+}
+
+fn choice_popup(cx: &Ctx, menu: ChoiceMenu) -> Popup {
     let (state, lang) = (cx.state, cx.state.lang);
     match menu {
         crate::app::ChoiceMenu::LayoutTarget => {
@@ -168,6 +173,12 @@ fn choice_popup(cx: &Ctx, menu: crate::app::ChoiceMenu) -> Popup {
         crate::app::ChoiceMenu::Language => {
             let rows: Vec<_> = Lang::ALL.iter().map(|&value| (value.name(), Some(Action::Language(value)), value == lang)).collect();
             options_menu(cx, &[&rows], Some(lang.pick(crate::texts::page::LANGUAGE)), Action::CloseChoices)
+        }
+        crate::app::ChoiceMenu::SkywardChannel => {
+            let rows = UpdateChannel::ALL.map(|channel| {
+                (skyward_channel_name(lang, channel), Some(Action::SkywardChannel(channel)), state.skyward_channel == channel)
+            });
+            options_menu(cx, &[&rows], Some(skyward_channel_title(lang)), Action::CloseChoices)
         }
         crate::app::ChoiceMenu::GptRestore => {
             let automatic = lang.among("自动识别", "自動辨識", "Automatic");
@@ -200,9 +211,10 @@ fn choice_popup(cx: &Ctx, menu: crate::app::ChoiceMenu) -> Popup {
         crate::app::ChoiceMenu::TimeZone(region) => {
             let mut zones: Vec<usize> = (0..TIME_ZONES.len()).filter(|&at| TIME_ZONES[at].region == Some(region)).collect();
             zones.sort_by_key(|&at| fmt::utc_offset_seconds(state.now, fmt::rules(at)));
+            let selected = state.zone_listed();
             let rows: Vec<_> = zones.iter().map(|&at| {
                 let label = format!("{} · {}", lang.pick(TIME_ZONES[at].name), lang.pick(TIME_ZONES[at].cities));
-                (label, Some(Action::TimeZone(at)), state.time_zone == at)
+                (label, Some(Action::TimeZone(at)), selected == Some(at))
             }).collect();
             owned_options_menu(cx, &rows, Some(lang.pick(region.name())), Action::CloseChoices)
         }
@@ -1232,11 +1244,13 @@ pub fn settings(cx: &Ctx) -> Frame {
     out.extend(hits(&themes.rows, &[Action::Theme { dark: false }, Action::Theme { dark: true }]));
     let mut y = widgets::section(&mut c, t, f, themes.bottom, l.pick(texts::settings::BRIGHTNESS));
     let off = fmt::screen_off(l, SCREEN_OFF[s.screen_off]);
-    let below = Row::new(l.pick(texts::page::SCREEN_TIMEOUT)).trail(Trail::Value(&off));
+    let below = Row::new(l.pick(texts::page::SCREEN_TIMEOUT))
+        .subtitle(l.pick(if SCREEN_OFF[s.screen_off].is_none() { texts::screen_off::STAYS_ON } else { texts::screen_off::NOTE }))
+        .trail(Trail::Value(&off));
     let slider = widgets::slider_card(&mut c, t, f, y, Caption::Sun, l.pick(texts::settings::SCREEN_BRIGHTNESS), s.brightness, Some(below));
     out.push(Hit { rect: slider.track, action: Action::Slider(Slider::Brightness) });
     if let Some(r) = slider.below {
-        out.push(Hit { rect: r, action: Action::Open(Screen::ScreenOff) });
+        out.push(Hit { rect: r, action: Action::OpenChoice(ChoiceMenu::ScreenOff) });
     }
     y = widgets::section(&mut c, t, f, slider.bottom, l.pick(texts::settings::VIBRATION));
     let below = Row::new(l.pick(texts::settings::TOUCH_VIBRATION)).trail(Trail::Switch(s.vibrate));
@@ -1259,7 +1273,7 @@ pub fn settings(cx: &Ctx) -> Frame {
         Row::new(l.pick(texts::page::LANGUAGE)).icon(BLUE, Icon::Globe).trail(Trail::Value(l.name())),
         Row::new(l.pick(texts::page::TIME_ZONE)).icon(ORANGE, Icon::Clock).trail(Trail::Value(s.zone_name())),
     ]);
-    out.extend(hits(&general.rows, &[Action::Open(Screen::Wallpaper), Action::Open(Screen::Language), Action::Open(Screen::TimeZone)]));
+    out.extend(hits(&general.rows, &[Action::Open(Screen::Wallpaper), Action::OpenChoice(ChoiceMenu::Language), Action::Open(Screen::TimeZone)]));
     y = widgets::section(&mut c, t, f, general.bottom, l.pick(texts::settings::FILE_TRANSFER));
     let can_transfer = s.data.storage_open();
     let mut transfer = Row::new(l.pick(crate::texts::ext::USB_MTP_TRANSFER))
@@ -1460,24 +1474,6 @@ fn skyward_value(cx: &Ctx) -> Option<&'static str> {
         (Some(n), _) if n.newer && n.build.is_some() => Some(l.pick(texts::update::NEW_VERSION)),
         _ => None,
     }
-}
-
-/// How long the screen stays on with nothing touched, opened from the
-/// settings.
-pub fn screen_off(cx: &Ctx) -> Frame {
-    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
-    let mut c = page(cx);
-    let top = t.m.content_top;
-    let selected = fmt::screen_off(l, SCREEN_OFF[s.screen_off]);
-    let current = Row::new(l.pick(texts::page::SCREEN_TIMEOUT))
-        .subtitle(l.pick(texts::screen_off::NOTE)).trail(Trail::Value(&selected));
-    let times = widgets::list(&mut c, t, f, top, &[current]);
-    let mut out = hits(&times.rows, &[Action::OpenChoice(crate::app::ChoiceMenu::ScreenOff)]);
-    out.extend(times.rows.iter().flat_map(|&rect| (0..SCREEN_OFF.len()).map(move |index| Hit { rect: Rect::new(rect.x + index as f32 * 2.0, rect.y, 1.0, 1.0), action: Action::ScreenOff(index) })));
-    if SCREEN_OFF[s.screen_off].is_none() {
-        widgets::footnote(&mut c, t, f, times.bottom, l.pick(texts::screen_off::STAYS_ON));
-    }
-    Frame::new(t, c, out, l.pick(texts::page::SCREEN_TIMEOUT), top)
 }
 
 /// Mount manager: the slot's partitions, each with a switch to mount it
@@ -1973,7 +1969,6 @@ pub fn reboot(cx: &Ctx) -> Frame {
     let rows = [reboot_selection_row(l, s.reboot)];
     let targets = widgets::list(&mut c, t, f, y, &rows);
     out.extend(hits(&targets.rows, &[Action::OpenChoice(crate::app::ChoiceMenu::Reboot)]));
-    out.extend(targets.rows.iter().flat_map(|&rect| (0..REBOOT_TARGETS.len()).map(move |index| Hit { rect: Rect::new(rect.x + index as f32 * 2.0, rect.y, 1.0, 1.0), action: Action::RebootTarget(index) })));
     y = targets.bottom;
     if s.raphael_boot_switch {
         let entry = widgets::list(&mut c, t, f, y + t.m.card_gap, &[Row::new(boot_switch_title(l))]);
@@ -2330,7 +2325,6 @@ fn boot_switch(cx: &Ctx) -> Frame {
     }];
     let choices = widgets::list(&mut c, t, f, y, &rows);
     let mut out = hits(&choices.rows, &[Action::OpenChoice(crate::app::ChoiceMenu::BootTarget)]);
-    out.extend(choices.rows.iter().flat_map(|&rect| (0..catalog.profiles.len()).map(move |index| Hit { rect: Rect::new(rect.x + index as f32 * 2.0, rect.y, 1.0, 1.0), action: Action::BootTarget(index) })));
     let mut y = choices.bottom;
     if !s.data.storage_open() {
         y = widgets::footnote(&mut c, t, f, y, l.pick(crate::texts::ext::STORAGE_LOCKED));
@@ -2710,7 +2704,6 @@ pub fn install(cx: &Ctx) -> Frame {
     let can_patch = cx.state.can_select_auto_patch();
     Frame {
         button: can_patch.then_some((widgets::Glyph::More, Action::AutoPatchMenu)),
-        popup: (can_patch && cx.state.auto_patch_menu).then(|| auto_patch_menu(cx)),
         ..Frame::new(t, fit(c, t, y), out, l.pick(texts::page::INSTALL), top)
     }
 }
@@ -3346,7 +3339,7 @@ pub fn search(cx: &Ctx) -> Frame {
             let list = widgets::list(&mut c, t, f, top, &rows);
             // The keyboard covers what does not fit above it.
             let shown = list.rows.iter().zip(&found).filter(|(r, _)| r.y + r.h <= kb_top);
-            out.extend(shown.map(|(&rect, e)| Hit { rect, action: Action::Open(e.screen) }));
+            out.extend(shown.map(|(&rect, e)| Hit { rect, action: e.action() }));
         }
     }
     let find = l.pick(texts::search::SEARCH);
@@ -4100,9 +4093,6 @@ fn gpt_restore(cx: &Ctx) -> Frame {
             }];
             let list = widgets::list(&mut canvas, t, f, bottom + t.m.card_gap, &rows);
             actions.extend(hits(&list.rows, &[Action::OpenChoice(crate::app::ChoiceMenu::GptRestore)]));
-            actions.extend(list.rows.iter().flat_map(|&rect| std::iter::once(Action::GptCapacity(None))
-                .chain(GPT_CAPACITIES.map(|size| Action::GptCapacity(Some(size))))
-                .enumerate().map(move |(index, action)| Hit { rect: Rect::new(rect.x + index as f32 * 2.0, rect.y, 1.0, 1.0), action })));
             bottom = list.bottom;
             if s.gpt_restore_choice().is_some() {
                 bottom = widgets::paragraph(&mut canvas, t, f, bottom + t.m.card_gap, lang.among(
@@ -4529,7 +4519,14 @@ pub fn skyward_update(cx: &Ctx) -> Frame {
     let y = widgets::section_first(&mut c, t, f, top, l.pick(texts::common::THIS_PHONE));
     let y = widgets::info_card(&mut c, t, f, y, &[(l.pick(texts::update::CURRENT_VERSION), VERSION.to_string())]);
     let y = widgets::section(&mut c, t, f, y, l.pick(texts::update::ONLINE));
-    let y = skyward_online(&mut c, cx, y, &mut out);
+    let channel = skyward_channel_name(l, cx.state.skyward_channel);
+    let changeable = cx.state.can_change_skyward_channel();
+    let row = Row::new(skyward_channel_title(l)).trail(if changeable { Trail::Value(channel) } else { Trail::Text(channel) });
+    let channels = widgets::list(&mut c, t, f, y, &[row]);
+    if changeable {
+        out.extend(hits(&channels.rows, &[Action::OpenChoice(crate::app::ChoiceMenu::SkywardChannel)]));
+    }
+    let y = skyward_online(&mut c, cx, channels.bottom + t.m.card_gap, &mut out);
     let destination = match l {
         Lang::Hans => "更新将写入本机的 Recovery 分区。",
         Lang::Hant => "更新將寫入本機的 Recovery 分割區。",
@@ -4538,6 +4535,17 @@ pub fn skyward_update(cx: &Ctx) -> Frame {
     let points = [l.pick(texts::skyward_update::FROM_GITHUB), destination, l.pick(texts::skyward_update::REBOOT_TO_USE)];
     let y = widgets::notes(&mut c, t, f, y + t.m.card_gap, l.pick(texts::common::NOTES), &points);
     Frame::new(t, fit(c, t, y), out, l.pick(texts::page::SKYWARD_UPDATE), top)
+}
+
+fn skyward_channel_title(lang: Lang) -> &'static str {
+    lang.among("更新通道", "更新管道", "Update channel")
+}
+
+fn skyward_channel_name(lang: Lang, channel: UpdateChannel) -> &'static str {
+    match channel {
+        UpdateChannel::Stable => lang.among("正式版", "正式版", "Stable"),
+        UpdateChannel::Test => lang.among("测试版", "測試版", "Test"),
+    }
 }
 
 /// Asking GitHub for Skyward's newest release, then updating to it: its
@@ -5000,7 +5008,6 @@ pub fn files(cx: &Ctx) -> Frame {
         Dock { canvas, hits: hits(&rects, &[Action::Unpick, Action::Paste]) }
     });
     let button = file_controls.then_some((widgets::Glyph::More, Action::FileMenu));
-    let popup = (file_controls && s.file_menu).then(|| file_menu(cx));
     let root = if s.file_location == FileLocation::Root { l.pick(texts::files::ROOT) } else { file_location_name(l, s.file_location) };
     let path = if s.file_location == FileLocation::Root { s.files.path.as_str() } else {
         s.files.path.strip_prefix(s.file_location.root()).unwrap_or("").trim_start_matches('/')
@@ -5014,7 +5021,7 @@ pub fn files(cx: &Ctx) -> Frame {
         }
         _ => None,
     };
-    Frame { dock, button, popup, ..listing(cx, &s.files, root, path, absent, l.pick(texts::files::NONE), Action::OpenEntry, l.pick(texts::page::FILES)) }
+    Frame { dock, button, ..listing(cx, &s.files, root, path, absent, l.pick(texts::files::NONE), Action::OpenEntry, l.pick(texts::page::FILES)) }
 }
 
 fn file_menu(cx: &Ctx) -> Popup {
@@ -5052,22 +5059,33 @@ fn options_menu(cx: &Ctx, groups: &[&[MenuItem<'_>]], title: Option<&str>, dismi
     let title_height = if title.is_some() { metrics.dp(32.0) } else { 0.0 };
     let row_count = groups.iter().map(|group| group.len()).sum::<usize>();
     let spacing = pad * 2.0 + title_height + gap * (groups.len() - 1) as f32;
-    let anchor = if dismiss == Action::CloseChoices { state.choice_anchor } else { None };
+    let is_choice = dismiss == Action::CloseChoices;
+    let anchor = is_choice.then_some(state.choice_anchor).flatten();
     let bottom = metrics.h as f32 - metrics.margin;
-    let top = if anchor.is_some() { metrics.margin } else { button.y };
-    let row_height = if row_count == 0 {
+    let top = if is_choice { metrics.status_cy + metrics.status_px } else { button.y };
+    let available = (bottom - top - spacing).max(0.0);
+    let rows_that_fit = (available / metrics.dp(40.0)).floor() as usize;
+    let visible = row_count.min(rows_that_fit.clamp(1, 8));
+    let limit = row_count - visible;
+    let items = || groups.iter().flat_map(|group| group.iter());
+    let selected = items().position(|item| item.2 && item.1.is_some());
+    let first = state.popup_first.unwrap_or_else(|| {
+        selected.map_or(0, |index| index.saturating_add(1).saturating_sub(visible))
+    }).min(limit);
+    let row_height = if visible == 0 {
         0.0
     } else {
-        metrics.dp(44.0).min((bottom - top - spacing).max(0.0) / row_count as f32)
+        metrics.dp(44.0).min(available / visible as f32)
     };
-    let height = spacing + row_height * row_count as f32;
+    let height = spacing + row_height * visible as f32;
     let shadow = metrics.dp(30.0).ceil();
     let inset = metrics.dp(20.0);
     let screen_width = metrics.w as f32;
     let card_x = anchor.map_or(right - width, |rect| {
         (rect.x + (rect.w - width) / 2.0).clamp(metrics.margin, screen_width - width - metrics.margin)
     });
-    let card_y = anchor.map_or(button.y, |rect| {
+    let default_y = if is_choice { (metrics.h as f32 - height) / 2.0 } else { button.y };
+    let card_y = anchor.map_or(default_y, |rect| {
         let offset = metrics.dp(8.0);
         let below = rect.y + rect.h + offset;
         if below + height <= bottom { below } else { (rect.y - height - offset).max(top) }
@@ -5077,22 +5095,24 @@ fn options_menu(cx: &Ctx, groups: &[&[MenuItem<'_>]], title: Option<&str>, dismi
     let mut canvas = Canvas::new((width + 2.0 * shadow).ceil() as u32, (height + 2.0 * shadow).ceil() as u32);
     canvas.shadow_round_rect(shadow, shadow, width, height, radius, metrics.dp(8.0), palette.shadow);
 
-    let mut hits = Vec::with_capacity(row_count);
-    let mut labels = Vec::with_capacity(row_count);
+    let mut hits = Vec::with_capacity(visible);
+    let mut labels = Vec::with_capacity(visible);
     let mut separators = Vec::new();
-    let mut top = shadow + pad + title_height;
-    for (index, group) in groups.iter().enumerate() {
-        if index != 0 {
+    let rows_top = shadow + pad + title_height;
+    let mut top = rows_top;
+    let rows = groups.iter().enumerate().flat_map(|(group, rows)| rows.iter().map(move |item| (group, item)));
+    let mut previous_group = None;
+    for (group, &(label, action, selected)) in rows.skip(first).take(visible) {
+        if previous_group.is_some_and(|previous| previous != group) {
             separators.push(top + gap / 2.0);
             top += gap;
         }
-        for &(label, action, selected) in *group {
-            labels.push((label, top + row_height / 2.0, selected, action.is_some()));
-            if let Some(action) = action {
-                hits.push(Hit { rect: Rect::new(shadow + x as f32, top + y as f32, width, row_height), action });
-            }
-            top += row_height;
+        previous_group = Some(group);
+        labels.push((label, top + row_height / 2.0, selected, action.is_some()));
+        if let Some(action) = action {
+            hits.push(Hit { rect: Rect::new(shadow + x as f32, top + y as f32, width, row_height), action });
         }
+        top += row_height;
     }
     let held = hits.iter().find(|hit| state.held == Some(hit.action)).map(|hit| hit.rect);
     canvas.fill_round_rect_graded(shadow, shadow, width, height, radius, &|at| {
@@ -5121,7 +5141,21 @@ fn options_menu(cx: &Ctx, groups: &[&[MenuItem<'_>]], title: Option<&str>, dismi
             widgets::tick(&mut canvas, theme, shadow + width - metrics.dp(30.0), center, palette.accent);
         }
     }
-    Popup { canvas, x, y, hits, dismiss }
+    let span = top - rows_top;
+    if limit > 0 {
+        let thumb = (span * visible as f32 / row_count as f32).max(metrics.dp(12.0)).min(span);
+        let thumb_y = rows_top + (span - thumb) * first as f32 / limit as f32;
+        let thumb_w = metrics.dp(2.0);
+        canvas.fill_round_rect(shadow + width - pad, thumb_y, thumb_w, thumb, thumb_w / 2.0, palette.subtitle.with_alpha(128));
+    }
+    let scroll = PopupScroll {
+        card: Rect::new(shadow + x as f32, shadow + y as f32, width, height),
+        viewport: Rect::new(shadow + x as f32, rows_top + y as f32, width, span),
+        pitch: row_height, first, visible, total: row_count,
+    };
+    let choices: Vec<_> = items().map(|item| item.1).collect();
+    let selected = selected.and_then(|index| choices[index]);
+    Popup { canvas, x, y, hits, dismiss, scroll, choices, selected }
 }
 
 /// A place's folders and the files in them that can be installed, to
@@ -5459,17 +5493,6 @@ pub fn editor(cx: &Ctx) -> Frame {
     Frame { scrollback: Some((l.card, l.pitch)), caret, button, ..Frame::new(t, c, out, title, t.m.content_top) }
 }
 
-/// The languages the pages speak, each named in itself, to speak another.
-pub fn language(cx: &Ctx) -> Frame {
-    let (t, f, l) = (cx.t, cx.f, cx.state.lang);
-    let mut c = long_page(cx);
-    let top = t.m.content_top;
-    let current = widgets::list(&mut c, t, f, top, &[Row::new(l.pick(texts::page::LANGUAGE)).trail(Trail::Value(l.name()))]);
-    let mut out = hits(&current.rows, &[Action::OpenChoice(crate::app::ChoiceMenu::Language)]);
-    out.extend(current.rows.iter().flat_map(|&rect| Lang::ALL.into_iter().enumerate().map(move |(index, value)| Hit { rect: Rect::new(rect.x + index as f32 * 2.0, rect.y, 1.0, 1.0), action: Action::Language(value) })));
-    Frame::new(t, fit(c, t, current.bottom), out, l.pick(texts::page::LANGUAGE), top)
-}
-
 /// The time zone the status bar's clock and the times on the pages keep.
 /// On a phone whose installed system's zone is known, a switch follows it
 /// and tells which it is; a phone with no system, or one that has set no
@@ -5500,7 +5523,7 @@ pub fn time_zone(cx: &Ctx) -> Frame {
         }
     });
     let regions = widgets::list(&mut c, t, f, y, &rows);
-    out.extend(hits(&regions.rows, &Region::ALL.map(|region| Action::Open(Screen::TimeZones(region)))));
+    out.extend(hits(&regions.rows, &Region::ALL.map(|region| Action::OpenChoice(ChoiceMenu::TimeZone(region)))));
     let utc = listed(UTC).expect("UTC is a zone listed");
     let offset = fmt::utc_offset(s.now, fmt::rules(utc));
     let universal = Row::new(l.pick(TIME_ZONES[utc].name)).subtitle(&offset).trail(Trail::Check(kept == Some(utc)));
@@ -5508,28 +5531,6 @@ pub fn time_zone(cx: &Ctx) -> Frame {
     out.extend(hits(&universal.rows, &[Action::TimeZone(utc)]));
     let bottom = widgets::footnote(&mut c, t, f, universal.bottom, l.pick(texts::time_zone::NOTE));
     Frame::new(t, fit(c, t, bottom), out, l.pick(texts::page::TIME_ZONE), top)
-}
-
-/// The time zones of one part of the world, from the one furthest behind
-/// UTC now to the one furthest ahead, each with how far that is and the
-/// cities it is known by.
-pub fn time_zones(cx: &Ctx, region: Region) -> Frame {
-    let (t, f, s, l) = (cx.t, cx.f, cx.state, cx.state.lang);
-    let mut c = long_page(cx);
-    let top = t.m.content_top;
-    let mut zones: Vec<usize> = (0..TIME_ZONES.len()).filter(|&at| TIME_ZONES[at].region == Some(region)).collect();
-    zones.sort_by_key(|&at| fmt::utc_offset_seconds(s.now, fmt::rules(at)));
-    let row = Row::new(l.pick(region.name()));
-    let rows = [match s.zone_listed().filter(|&at| TIME_ZONES[at].region == Some(region)) {
-        Some(at) => row.subtitle(l.pick(TIME_ZONES[at].cities)).trail(Trail::Value(l.pick(TIME_ZONES[at].name))),
-        None => row.subtitle(l.pick(texts::time_zone::CHOOSE)),
-    }];
-    let list = widgets::list(&mut c, t, f, top, &rows);
-    let mut out = hits(&list.rows, &[Action::OpenChoice(crate::app::ChoiceMenu::TimeZone(region))]);
-    out.extend(list.rows.iter().flat_map(|&rect| zones.iter().enumerate().map(move |(index, &at)| Hit {
-        rect: Rect::new(rect.x + index as f32 * 2.0, rect.y, 1.0, 1.0), action: Action::TimeZone(at),
-    })));
-    Frame::new(t, fit(c, t, list.bottom), out, l.pick(region.name()), top)
 }
 
 /// Saving the logs, as a bug report asks for them.

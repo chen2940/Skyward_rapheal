@@ -322,7 +322,6 @@ impl App {
             self.top_mut().1 = 0.0;
             self.settle_page();
         }
-        self.top_mut().2 = Focus::Unset;
         self.refresh();
     }
 
@@ -614,19 +613,29 @@ mod tests {
     #[test]
     fn the_file_menu_fits_beside_the_toolbar_button() {
         let (fonts, device) = (fonts(), info());
-        for height in [H, (440.0 * PPD) as u32] {
+        for height in [H, (320.0 * PPD) as u32] {
             let mut app = App::new(Screen::Files, W, height, PPD);
             let theme = app.theme();
             let button = widgets::button_rect(&theme);
-            app.state.choice_anchor = Some(Rect::new(0.0, theme.m.content_top, W as f32, theme.m.row_h));
             tap_button(&mut app, &fonts, &device, 0);
             let popup = app.frame(&fonts, &device).popup.as_ref().unwrap();
-            assert_eq!(popup.hits.len(), 8);
+            assert_eq!(popup.choices.len(), 8);
+            if height == H {
+                assert_eq!(popup.hits.len(), 8);
+            } else {
+                assert!(popup.hits.len() < 8);
+            }
             let first = popup.hits.first().unwrap().rect;
             let last = popup.hits.last().unwrap().rect;
             assert!((first.y - button.y - theme.m.dp(8.0)).abs() <= 0.5);
             assert!(first.x + first.w <= button.x);
             assert!(last.y + last.h + theme.m.dp(8.0) <= height as f32 - theme.m.margin + 0.5);
+            press(&mut app, Key::VolumeDown, 0);
+            assert_eq!(lit(&mut app, &fonts, &device), Some(Stop::Hit(Action::SortFiles(FileSort::Name))));
+            press(&mut app, Key::VolumeUp, 0);
+            assert_eq!(lit(&mut app, &fonts, &device), Some(Stop::Hit(Action::TerminalHere)));
+            press(&mut app, Key::Back, 0);
+            assert_eq!(lit(&mut app, &fonts, &device), Some(Stop::Button(Action::FileMenu)));
         }
     }
 

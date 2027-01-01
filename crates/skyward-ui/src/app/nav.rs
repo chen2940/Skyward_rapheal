@@ -93,11 +93,8 @@ impl App {
     /// and in a place, until it reaches the place's top.
     pub(super) fn back(&mut self, now: u64) -> Vec<Effect> {
         let (l, mut fx) = (self.state.lang, Vec::new());
-        if self.screen() == Screen::Files && self.state.file_menu {
-            return self.act(Action::CloseFileMenu, now);
-        }
-        if self.screen() == Screen::Install && self.state.auto_patch_menu {
-            return self.act(Action::CloseAutoPatchMenu, now);
+        if let Some(dismiss) = self.state.popup_dismiss(self.screen()) {
+            return self.act(dismiss, now);
         }
         if self.stack.len() <= 1 {
             return fx;
@@ -549,7 +546,7 @@ mod tests {
     #[test]
     fn every_unfinished_entry_now_opens_its_page() {
         let (f, i) = (fonts(), info());
-        let routes: [(Screen, Screen); 13] = [
+        let routes = [
             (Screen::Home, Screen::Search),
             (Screen::Home, Screen::Backup),
             (Screen::Home, Screen::Restore),
@@ -557,7 +554,6 @@ mod tests {
             (Screen::Tools, Screen::FilePlaces),
             (Screen::Advanced, Screen::Terminal),
             (Screen::Advanced, Screen::Logs),
-            (Screen::Settings, Screen::Language),
             (Screen::Settings, Screen::TimeZone),
             (Screen::Settings, Screen::Terminal),
             (Screen::About, Screen::Logs),

@@ -229,7 +229,7 @@ mod tests {
         }]));
         let detail = Screen::MultiAndroidGroup(id);
         let frame = app.frame(&fonts, &device);
-        assert!(frame.hits.iter().any(|hit| hit.action == Action::BootTarget(0)));
+        assert!(frame.hits.iter().any(|hit| hit.action == Action::OpenChoice(crate::app::ChoiceMenu::BootTarget)));
         assert!(frame.hits.iter().any(|hit| hit.action == Action::Open(detail)));
         assert!(tap(&mut app, &fonts, &device, Action::Open(detail)).is_empty());
         assert_eq!(app.screen(), detail);
