@@ -1,10 +1,15 @@
-use abootimg_oxide::{binrw::io::Cursor, Header, HeaderV0, HeaderV0Versioned, HeaderV3};
+use abootimg_oxide::{binrw::io::Cursor, Header, HeaderV0, HeaderV0Versioned, HeaderV3, OsVersionPatch};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use sha1::{Digest, Sha1};
 use std::fs;
 use std::path::Path;
 
 const PAGE: usize = 4096;
+
+/// Future OS version and patch month (`99.87.36`, `2099-12`) for universal
+/// recovery images so Keymaster TA treats any installed ROM's key blob as an
+/// in-memory upgrade rather than rejecting a downgrade.
+pub const UNIVERSAL_RECOVERY_OS_VERSION_PATCH: u32 = 0xc75d263c;
 
 enum Layout {
     Modern(HeaderV3),
@@ -61,6 +66,16 @@ impl BootImage {
         let (Layout::Legacy { header, .. }, Layout::Legacy { header: source, .. }) =
             (&mut self.layout, &reference.layout) else { unreachable!() };
         header.osversionpatch = source.osversionpatch;
+        Ok(())
+    }
+
+    /// Set a v1 recovery header's OS version and patch month to the universal
+    /// future declaration (`99.87.36`, `2099-12`) so TrustZone allows in-memory
+    /// Keymaster key upgrades for any installed ROM without modifying keys on disk.
+    pub fn set_universal_recovery_version(&mut self) -> Result<()> {
+        ensure!(self.header_version() == 1, "expected a v1 recovery image");
+        let Layout::Legacy { header, .. } = &mut self.layout else { unreachable!() };
+        header.osversionpatch = OsVersionPatch(UNIVERSAL_RECOVERY_OS_VERSION_PATCH);
         Ok(())
     }
 
@@ -481,6 +496,9 @@ mod tests {
 
         boot[44..48].fill(0);
         assert!(recovery.copy_recovery_version_from_rom_boot(Cursor::new(&boot)).is_err());
+        recovery.set_universal_recovery_version()?;
+        let updated = recovery.to_bytes()?;
+        assert_eq!(&updated[44..48], &UNIVERSAL_RECOVERY_OS_VERSION_PATCH.to_le_bytes());
         Ok(())
     }
 

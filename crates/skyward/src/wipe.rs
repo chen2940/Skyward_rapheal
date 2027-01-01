@@ -266,6 +266,8 @@ pub fn factory_reset(reformat: Option<String>, layout: ResetLayout) -> Result<Pl
 pub fn reset_plan(reformat: Option<String>, layout: ResetLayout, wipe_cache: bool) -> Result<Plan, Stop> {
     let plan = (|| -> Result<Result<Plan, Refusal>> {
         if layout != ResetLayout::Generic {
+            #[cfg(target_os = "android")]
+            crate::raphael_resize::multi_system::check_main(crate::raphael_resize::multi_system::MainAccess::ResetData)?;
             let candidates = crate::retrofit::physical_entries("data")?;
             let cache = if wipe_cache { cache_for_layout(layout)? } else { None };
             let metadata = raphael_reset_metadata(layout)?;
@@ -403,7 +405,14 @@ pub fn parts(steps: Vec<Step>, logs: &[String], reformat: Option<String>, layout
     );
     let cache = match steps.contains(&Step::Cache) {
         false => None,
-        true => Some(cache_for_layout(layout).map_err(failed(Step::Cache))?.ok_or(Stop::Refused(Refusal::NoCache))?),
+        true => {
+            #[cfg(target_os = "android")]
+            if layout != ResetLayout::Generic {
+                use crate::raphael_resize::multi_system::{MainAccess, check_main};
+                check_main(MainAccess::ReplaceCache).map_err(failed(Step::Cache))?;
+            }
+            Some(cache_for_layout(layout).map_err(failed(Step::Cache))?.ok_or(Stop::Refused(Refusal::NoCache))?)
+        }
     };
     Ok(Parts { steps, cache, logs: logs.iter().map(PathBuf::from).collect(), reformat })
 }

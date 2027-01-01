@@ -76,7 +76,7 @@ impl App {
     }
 
     pub fn set_current_boot(&mut self, current: Option<String>) {
-        if self.screen() == Screen::BootSwitch && self.state.boot_catalog.current != current {
+        if matches!(self.screen(), Screen::BootSwitch | Screen::BootProfiles) && self.state.boot_catalog.current != current {
             self.state.boot_catalog.current = current;
             self.refresh();
         }

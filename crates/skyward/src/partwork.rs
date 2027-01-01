@@ -21,13 +21,15 @@ pub enum Task {
     SwitchLayout { current: Box<skyward_config::DeviceConfig>, change: LayoutChange, wifi: Option<crate::wlan::Interlock> },
     BootSwitch { current: Box<skyward_config::DeviceConfig>, root: PathBuf, target: skyward_ui::app::BootProfile, allow_write: bool },
     BootProfile { root: PathBuf, command: crate::recovery_cli::BootProfileCommand },
-    MultiAndroidPreflight { input: PathBuf, package: skyward_ui::app::MultiAndroidPackage, data_gib: u64 },
+    MultiAndroidPreflight { input: PathBuf, package: skyward_ui::app::MultiAndroidPackage, data_gib: u64, backing: [Option<u64>; 2] },
     InstallMultiAndroid {
         cfg: Box<skyward_config::DeviceConfig>, input: PathBuf, from_data: bool, data_gib: u64,
         options: skyward_ui::app::MultiAndroidOptions,
     },
     ManageMultiAndroid { cfg: Box<skyward_config::DeviceConfig>, id: [u8; 16], delete: bool },
     UpdateMultiAndroid { cfg: Box<skyward_config::DeviceConfig>, id: [u8; 16], input: PathBuf, options: skyward_ui::app::MultiAndroidOptions },
+    /// Write (true) or drop (false) the firmware a ZIP installer changed.
+    MultiAndroidFirmware { apply: bool },
 }
 
 pub enum LayoutChange {
@@ -75,10 +77,13 @@ pub enum Event {
     BootProfile(Result<String, String>),
     MultiAndroidStage(skyward_ui::app::MultiAndroidProgress),
     MultiAndroidOutput(String),
+    MultiAndroidFirmware(Vec<skyward_ui::app::MultiAndroidFirmware>),
+    MultiAndroidFirmwareDone(Result<bool, String>),
     MultiAndroidDone { outcome: Result<(), String>, gpt: bool },
     MultiAndroidPreflight {
         package: skyward_ui::app::MultiAndroidPackage,
         data_gib: u64,
+        backing: [Option<u64>; 2],
         outcome: Result<skyward_ui::app::MultiAndroidCapacity, String>,
     },
     /// Every partition has ended, or the work stopped before them.
@@ -118,31 +123,44 @@ impl Worker {
                     tell(Event::BootProfile(result));
                     return;
                 }
-                Task::MultiAndroidPreflight { input, package, data_gib } => {
-                    let outcome = crate::raphael_resize::multi_android_preflight(&input, data_gib).map_err(|error| {
+                Task::MultiAndroidPreflight { input, package, data_gib, backing } => {
+                    let outcome = crate::raphael_resize::multi_android_preflight(&input, data_gib, backing).map_err(|error| {
                         let error = said(&error);
                         let _ = skyward_sys::kmsg(&format!("multi-Android preflight for {} ({data_gib} GiB):\n{error}", input.display()));
                         error
                     });
-                    tell(Event::MultiAndroidPreflight { package, data_gib, outcome });
+                    tell(Event::MultiAndroidPreflight { package, data_gib, backing, outcome });
                     return;
                 }
                 Task::InstallMultiAndroid { cfg, input, from_data, data_gib, options } => {
-                    multi_android_install(&mut tell, true, |report| {
+                    multi_android_install(&mut tell, false, |report| {
                         crate::raphael_resize::multi_system::install(&cfg, &input, from_data, data_gib, options, report)
                     });
                     return;
                 }
                 Task::ManageMultiAndroid { cfg, id, delete } => {
                     let outcome = crate::raphael_resize::multi_system::manage(&cfg, id, delete, |stage| tell(Event::MultiAndroidStage(stage)));
-                    tell(Event::MultiAndroidDone { outcome: outcome.map_err(|error| said(&error)), gpt: true });
+                    let gpt = outcome.is_err();
+                    tell(Event::MultiAndroidDone { outcome: outcome.map_err(|error| said(&error)), gpt });
                     return;
                 }
                 Task::UpdateMultiAndroid { cfg, id, input, options } => {
-                    let gpt = options.activate;
-                    multi_android_install(&mut tell, gpt, |report| {
+                    multi_android_install(&mut tell, false, |report| {
                         crate::raphael_resize::multi_system::update(&cfg, id, &input, options, report)
                     });
+                    return;
+                }
+                Task::MultiAndroidFirmware { apply } => {
+                    let mut log = std::fs::OpenOptions::new().append(true).create(true).open(skyward_install::SCRIPT_LOG).ok();
+                    let outcome = if apply {
+                        crate::raphael_resize::firmware::apply(&mut |line| {
+                            if let Some(log) = &mut log { let _ = writeln!(log, "{line}"); }
+                            tell(Event::MultiAndroidOutput(line));
+                        }).map(|()| true)
+                    } else {
+                        crate::raphael_resize::firmware::discard().map(|()| false)
+                    };
+                    tell(Event::MultiAndroidFirmwareDone(outcome.map_err(|error| said(&error))));
                     return;
                 }
                 Task::SwitchLayout { current, change, wifi } => {
@@ -215,6 +233,10 @@ fn multi_android_install(
                 stage.output()
             }
             InstallEvent::Output(output) => Some(output),
+            InstallEvent::Firmware(parts) => {
+                tell(Event::MultiAndroidFirmware(parts));
+                None
+            }
         };
         if let Some(output) = output {
             for line in output.lines().map(str::trim).filter(|line| !line.is_empty()) {
@@ -228,8 +250,15 @@ fn multi_android_install(
     let outcome = run(&mut report).map_err(|error| {
         let output = said(&error);
         report(InstallEvent::Output(output.clone()));
+        // Firmware is only offered for an install that went through.
+        if let Err(cleanup) = crate::raphael_resize::firmware::discard() {
+            report(InstallEvent::Output(format!("discard captured firmware: {cleanup:#}")));
+        }
         output
     });
+    // A switch that did not finish leaves a boot request behind; only then
+    // does Recovery need to restart.
+    let gpt = gpt || outcome.is_err();
     tell(Event::MultiAndroidDone { outcome, gpt });
 }
 

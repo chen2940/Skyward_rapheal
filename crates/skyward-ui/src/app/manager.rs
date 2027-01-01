@@ -6,6 +6,15 @@ use super::*;
 /// Where the USB drive plugged in is shown.
 pub const USB_DRIVE: &str = "/mnt/usb";
 
+/// Where the multi-Android groups keep their files on primary Data.
+pub const MULTI_SYSTEMS_FOLDER: &str = "/data/skyward/systems";
+
+/// The folder a multi-Android group's files live in on primary Data, by
+/// its slot (0 for the primary group's saved boot images).
+pub fn multi_android_folder(slot: u8) -> String {
+    format!("{MULTI_SYSTEMS_FOLDER}/{}", char::from(b'a' + slot))
+}
+
 /// What a USB drive plugged in that cannot be read is said to be, and what
 /// is asked for while none is plugged in.
 pub const USB_DRIVE_UNREADABLE: Text = texts::usb_drive::UNREADABLE;
@@ -337,7 +346,7 @@ impl App {
     }
 
     pub(super) fn browse_files(&mut self, location: FileLocation) -> Vec<Effect> {
-        if self.screen() != Screen::FilePlaces {
+        if !matches!(self.screen(), Screen::FilePlaces | Screen::MultiAndroidGroup(_)) {
             return Vec::new();
         }
         if location == FileLocation::Storage && !location.available(&self.state) {
@@ -346,6 +355,26 @@ impl App {
         }
         self.state.file_location = location;
         self.state.files = Folder::new(location.root());
+        self.open(Screen::Files);
+        self.arrive_at(Screen::Files)
+    }
+
+    /// Open the file manager on a multi-Android system's files: the primary
+    /// system's storage, or the files a secondary system keeps on primary
+    /// Data.
+    pub(super) fn browse_group_files(&mut self, primary: bool, slot: u8) -> Vec<Effect> {
+        if !matches!(self.screen(), Screen::MultiAndroidGroup(_)) {
+            return Vec::new();
+        }
+        if primary {
+            return self.browse_files(FileLocation::Storage);
+        }
+        if !self.state.data.storage_open() {
+            self.open(Screen::Decrypt);
+            return self.arrive_at(Screen::Decrypt);
+        }
+        self.state.file_location = FileLocation::Root;
+        self.state.files = Folder::new(&multi_android_folder(slot));
         self.open(Screen::Files);
         self.arrive_at(Screen::Files)
     }

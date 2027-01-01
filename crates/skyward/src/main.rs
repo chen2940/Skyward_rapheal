@@ -135,7 +135,7 @@ enum Cmd {
     },
     /// Tell what a package or image is, the way the installer reads it.
     Identify { file: PathBuf },
-    /// Preview Raphael A-only partition groups without modifying the disk.
+    /// Preview Raphael A-only multi-Android groups without modifying the disk.
     #[cfg(target_os = "android")]
     MultiAndroidPlan {
         /// Capacity of the secondary userdata in GiB.
@@ -144,6 +144,12 @@ enum Cmd {
         /// Check this ROM ZIP along with the device's installation prerequisites.
         #[arg(long)]
         package: Option<PathBuf>,
+        /// Size of the secondary System in GiB. Defaults to the ROM's, or the primary's for installer ZIPs.
+        #[arg(long)]
+        system_gib: Option<u64>,
+        /// Size of the secondary Vendor in GiB.
+        #[arg(long)]
+        vendor_gib: Option<u64>,
     },
     /// Discard all a block device holds and write zeros over its start, as
     /// a factory reset erases the data partition.
@@ -323,18 +329,31 @@ fn run_developer(cli: Cli) -> Result<()> {
         Cmd::Lp { super_dev, slot } => lp(&super_dev, slot),
         Cmd::Identify { file } => identify(&file),
         #[cfg(target_os = "android")]
-        Cmd::MultiAndroidPlan { secondary_data_gib, package } => {
+        Cmd::MultiAndroidPlan { secondary_data_gib, package, system_gib, vendor_gib } => {
             let cfg = DeviceConfig::load(Path::new("/").join(ramdisk::CONFIG))?;
             check_profile(&cfg)?;
             anyhow::ensure!(ramdisk::in_recovery() && cfg.raphael_dual_layout, "Raphael dual-layout Recovery is required");
             anyhow::ensure!(std::env::var_os(ramdisk::INSTALLER_MOUNT_NAMESPACE).is_none(), "run the plan from Recovery, outside an installer");
             let plan = if let Some(package) = package {
-                let capacity = raphael_resize::multi_android_preflight(&package, secondary_data_gib)?;
+                let gib = |value: Option<u64>| value.map(|gib| gib.checked_mul(1 << 30).context("size overflow")).transpose();
+                let capacity = raphael_resize::multi_android_preflight(&package, secondary_data_gib, [gib(system_gib)?, gib(vendor_gib)?])?;
                 serde_json::json!({
                     "read_only": true,
-                    "primary_data_before_bytes": capacity.primary_before,
-                    "primary_data_after_bytes": capacity.primary_after,
-                    "transaction_bytes": capacity.transaction_bytes,
+                    "primary_data_before_bytes": capacity.primary_free_before,
+                    "primary_data_after_bytes": capacity.primary_free_after,
+                    "transaction_bytes": capacity.group_bytes,
+                    "primary_data_free_before_bytes": capacity.primary_free_before,
+                    "primary_data_free_after_bytes": capacity.primary_free_after,
+                    "group_bytes": capacity.group_bytes,
+                    "slot": capacity.slot,
+                    "system_bytes": capacity.system_bytes,
+                    "vendor_bytes": capacity.vendor_bytes,
+                    "script": capacity.script,
+                    "notes": capacity.notes,
+                    "system_bytes": capacity.system_bytes,
+                    "vendor_bytes": capacity.vendor_bytes,
+                    "runs_zip_installer": capacity.script,
+                    "notes": capacity.notes,
                 })
             } else {
                 raphael_resize::multi_android_plan(secondary_data_gib)?
@@ -717,11 +736,19 @@ fn recovery() -> Result<()> {
         #[cfg(target_os = "android")]
         let cfg = standalone::select_raphael_layout(cfg)?;
         #[cfg(target_os = "android")]
-        if raphael_resize::multi_android_supported(&cfg) && raphael_resize::multi_system::layout_present()?
-            && !matches!(request.work, bcb::Work::Menu | bcb::Work::Exit | bcb::Work::Unsupported(_))
-        {
-            request.work = bcb::Work::Unsupported("Use the Multi-Android page to manage physical partition groups".into());
-            bcb::clear(&misc)?;
+        if raphael_resize::multi_android_supported(&cfg) {
+            use bcb::Work;
+            use raphael_resize::multi_system::{MainAccess, check_main};
+            let access = match request.work {
+                Work::Fastboot | Work::Update(_) | Work::Sideload { .. } | Work::Rescue => Some(MainAccess::Boot),
+                Work::WipeData { .. } => Some(MainAccess::ResetData),
+                Work::WipeCache { .. } => Some(MainAccess::ReplaceCache),
+                _ => None,
+            };
+            if let Some(access) = access && let Err(error) = check_main(access) {
+                request.work = Work::Unsupported(format!("{error:#}"));
+                bcb::clear(&misc)?;
+            }
         }
         #[cfg(target_os = "android")]
         if cfg.raphael_dual_layout {

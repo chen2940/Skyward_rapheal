@@ -69,12 +69,17 @@ alsa_src="$tinyplay_dir/tinyalsa-2.0.0"
     "$alsa_src/src/mixer.c" "$alsa_src/src/mixer_hw.c" -o "$tinyplay"
 cargo build --locked --release -p skyward-pack
 cargo ndk -t arm64-v8a --platform 30 build --locked --release -p skyward
+# The static first program secondary systems start from, kept in the
+# recovery partition's padding by the packer.
+RUSTFLAGS="-C target-feature=+crt-static -C linker=$ndk_bin/aarch64-linux-android30-clang" \
+    cargo build --locked --release -p skyward-system-init --target aarch64-linux-android --bin system-init
 
 mkdir -p -- "$(dirname -- "$out")"
 stage=$(mktemp -d "$(dirname -- "$out")/.raphael-release.XXXXXXXX")
 trap 'rm -f -- "$stage/recovery.img" "$stage/VERSION" "$stage/BUILD_NUMBER" "$stage/SHA256SUMS" "$stage/SHA256SUMS.release" "$stage/sepolicy" "$stage/raphael-wlan-sepolicy" "$stage"/skyward-raphael-*.zip; rmdir -- "$stage"' EXIT
 packer="$CARGO_TARGET_DIR/release/skyward-pack"
 binary="$CARGO_TARGET_DIR/aarch64-linux-android/release/skyward"
+system_init="$CARGO_TARGET_DIR/aarch64-linux-android/release/system-init"
 jail="$browser/skyward-aera-browser-jail"
 cc -std=c11 -O2 -Wall -Wextra -Werror scripts/raphael-wlan-sepolicy.c \
     -Wl,-Bstatic -lsepol -Wl,-Bdynamic -o "$stage/raphael-wlan-sepolicy"
@@ -89,8 +94,8 @@ if [[ -n ${SKYWARD_RAPHAEL_TEST_ROM_BOOT:-} ]]; then
     local_options+=(--test-rom-boot "$SKYWARD_RAPHAEL_TEST_ROM_BOOT")
 fi
 "$packer" raphael-release --reference "$reference" --sepolicy "$stage/sepolicy" --binary "$binary" \
-    --aera-browser-jail "$jail" --tinyplay "$tinyplay" --toybox-dd "$toybox" --version "$SKYWARD_BUILD_VERSION" --build-number "$build_number" --out "$stage/recovery.img" "${local_options[@]}"
-python3 scripts/check-raphael-helium-image.py "$stage/recovery.img" --ota-packer "$packer"
+    --aera-browser-jail "$jail" --tinyplay "$tinyplay" --toybox-dd "$toybox" --system-init "$system_init" --version "$SKYWARD_BUILD_VERSION" --build-number "$build_number" --out "$stage/recovery.img" "${local_options[@]}"
+python3 scripts/check-raphael-helium-image.py "$stage/recovery.img" --ota-packer "$packer" --system-init "$system_init"
 "$packer" cat "$stage/recovery.img" system/bin/recovery | cmp - "$binary"
 "$packer" cat "$stage/recovery.img" system/bin/skyward-aera-browser-jail | cmp - "$jail"
 "$packer" cat "$stage/recovery.img" system/bin/skyward-tinyplay | cmp - "$tinyplay"

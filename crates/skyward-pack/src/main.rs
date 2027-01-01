@@ -75,6 +75,10 @@ enum Cmd {
         tinyplay: Option<PathBuf>,
         #[arg(long, help = "Directory containing the standalone Toybox dd and LICENSE")]
         toybox_dd: PathBuf,
+        /// Static ARM64 first program of secondary systems, kept in the
+        /// recovery partition's padding.
+        #[arg(long)]
+        system_init: Option<PathBuf>,
         /// Known Raphael Android 11 SQE firmware, for a local test image only.
         #[arg(long)]
         test_gpu_firmware: Option<PathBuf>,
@@ -204,8 +208,8 @@ fn main() -> Result<()> {
         }
         Cmd::RaphaelTest155 { reference, binary, out } => raphael_ramdisk::pack_test155(&reference, &binary, &out),
         Cmd::RaphaelBase { reference, artifacts, out } => raphael_ramdisk::pack_base(&reference, &artifacts, &out),
-        Cmd::RaphaelRelease { reference, sepolicy, binary, aera_browser_jail, tinyplay, toybox_dd, test_gpu_firmware, test_rom_boot, version, build_number, out } =>
-            raphael_ramdisk::pack_release(&reference, &sepolicy, &binary, &aera_browser_jail, tinyplay.as_deref(), &toybox_dd, &version, build_number, test_gpu_firmware.as_deref(), test_rom_boot.as_deref(), &out),
+        Cmd::RaphaelRelease { reference, sepolicy, binary, aera_browser_jail, tinyplay, toybox_dd, system_init, test_gpu_firmware, test_rom_boot, version, build_number, out } =>
+            raphael_ramdisk::pack_release(&reference, &sepolicy, &binary, &aera_browser_jail, tinyplay.as_deref(), &toybox_dd, system_init.as_deref(), &version, build_number, test_gpu_firmware.as_deref(), test_rom_boot.as_deref(), &out),
         Cmd::RaphaelTest156 { reference, binary, artifacts, version, out } => raphael_ramdisk::pack_ice_release(&reference, &binary, &artifacts, &version, &out),
         Cmd::List { image } => list(&image),
         Cmd::Cat { image, path } => {

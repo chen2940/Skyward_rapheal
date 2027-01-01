@@ -8,6 +8,11 @@ use std::io::Read;
 const GIB: u64 = 1024 * MIB;
 const ALIGNMENT: u64 = 3 * MIB;
 const ROLES: [&str; 5] = ["userdata", "metadata", "system", "vendor", "cust"];
+/// Firmware Android loads by partition name after boot: the modem, audio
+/// DSP and Bluetooth images ROMs mount from `by-name`. Each group keeps its
+/// own copy, switched with the rest of the group. Boot-chain firmware is
+/// found by the boot ROM and bootloaders by type GUID, so it stays shared.
+const FIRMWARE: [&str; 3] = ["modem", "dsp", "bluetooth"];
 const BOOT: [&str; 3] = ["boot", "dtbo", "vbmeta"];
 const OPTIONAL_BOOT: [&str; 4] = ["vbmeta_system", "vbmeta_vendor", "vendor_boot", "init_boot"];
 const FASTBOOT_PARTITION_NAME_BYTES: usize = 32 - "partition-size:".len() - 1;
@@ -49,8 +54,27 @@ impl From<Group> for u8 {
     fn from(group: Group) -> Self { group.0 }
 }
 
-fn group_labels(group: Group) -> impl Iterator<Item = String> {
-    std::iter::once(group.bank()).chain(ROLES.into_iter().map(move |role| group.parked_name(role)))
+/// The roles every group of a deployment has: the fixed ones, then the
+/// firmware the deployment switches. A deployment made before firmware was
+/// switched has none, and keeps sharing it.
+pub(in crate::raphael) fn group_roles(tables: &[Gpt; 2]) -> Result<Vec<&'static str>> {
+    Ok(ROLES.into_iter().chain(group_firmware(tables)?).collect())
+}
+
+/// The firmware roles a deployment switches, from its parked names.
+pub(in crate::raphael) fn group_firmware(tables: &[Gpt; 2]) -> Result<Vec<&'static str>> {
+    let mut found = Vec::new();
+    for role in FIRMWARE {
+        let parked = Group::all().any(|group| tables.iter().any(|table| table.contains(&group.parked_name(role)).unwrap_or(false)));
+        if parked {
+            found.push(role);
+        }
+    }
+    Ok(found)
+}
+
+fn group_labels(group: Group, roles: &[&'static str]) -> impl Iterator<Item = String> {
+    std::iter::once(group.bank()).chain(roles.iter().map(move |role| group.parked_name(role)).collect::<Vec<_>>())
 }
 
 struct Partition {
@@ -97,13 +121,15 @@ pub(in crate::raphael) struct Plan {
     pub primary_data_bytes: u64,
     pub target: Group,
     pub transaction_bytes: u64,
+    /// Firmware the target group gets its own copy of.
+    pub firmware: Vec<&'static str>,
 }
 
 impl Plan {
     pub fn report(&self, before: &[Gpt; 2], after_switch: &[Gpt; 2], lun_paths: [&str; 2]) -> Result<Value> {
         let data_before = before[0].range("userdata")?;
         let mut roles = Vec::new();
-        for role in ROLES {
+        for role in ROLES.into_iter().chain(self.firmware.iter().copied()) {
             let parked_a = Group::A.parked_name(role);
             let parked_target = self.target.parked_name(role);
             let primary = find(&self.provisioned, role)?;
@@ -138,7 +164,7 @@ pub(in crate::raphael) fn activate(primary: &[Gpt; 2], target: Group) -> Result<
         return Ok(next);
     }
     find(primary, &target.bank())?;
-    for role in ROLES {
+    for role in group_roles(primary)? {
         let original = find(primary, role)?;
         let target_part = find(primary, &target.parked_name(role))?;
         let parked = Group::A.parked_name(role);
@@ -193,6 +219,44 @@ fn find(tables: &[Gpt; 2], name: &str) -> Result<Partition> {
     anyhow::bail!("missing physical partition {name}")
 }
 
+/// Checks two `vbmeta` headers that will take turns in the same physical
+/// partition. A locked bootloader enforces signatures and rollback indexes,
+/// so both must be signed, verify normally and share rollback state. An
+/// unlocked bootloader boots either image whatever its flags, signature or
+/// rollback index, and does not advance stored indexes, so those differences
+/// are returned as notes instead of errors.
+pub(in crate::raphael) fn vbmeta_pair(name: &str, secondary: &[u8], primary: &[u8], unlocked: bool) -> Result<Vec<String>> {
+    const HEADER: usize = 256;
+    ensure!(secondary.len() >= HEADER && primary.len() >= HEADER, "truncated {name} header");
+    for (system, image) in [("secondary ROM", secondary), ("primary system", primary)] {
+        ensure!(image.starts_with(b"AVB0"), "unrecognized {system} {name}");
+    }
+    let flags = |image: &[u8]| u32::from_be_bytes(image[120..124].try_into().unwrap());
+    let signed = |image: &[u8]| image[28..32] != [0; 4];
+    let rollback = |image: &[u8]| (u64::from_be_bytes(image[112..120].try_into().unwrap()), u32::from_be_bytes(image[124..128].try_into().unwrap()));
+    let mut notes = Vec::new();
+    for (system, image) in [("secondary ROM", secondary), ("primary system", primary)] {
+        let flags = flags(image);
+        if flags != 0 {
+            ensure!(unlocked, "{system} {name} has AVB flags {flags:#x}, which a locked bootloader rejects");
+            notes.push(format!("{system} {name} AVB flags {flags:#x} (verification relaxed by the ROM)"));
+        }
+        if !signed(image) {
+            ensure!(unlocked, "{system} {name} is unsigned, which a locked bootloader rejects");
+            notes.push(format!("{system} {name} is unsigned"));
+        }
+    }
+    let (secondary_index, secondary_location) = rollback(secondary);
+    let (primary_index, primary_location) = rollback(primary);
+    if (secondary_index, secondary_location) != (primary_index, primary_location) {
+        ensure!(unlocked, "{name} rollback index or location differs between ROMs");
+        notes.push(format!(
+            "{name} rollback index {secondary_index}@{secondary_location} differs from the primary {primary_index}@{primary_location}; an unlocked bootloader does not enforce it"
+        ));
+    }
+    Ok(notes)
+}
+
 pub(in crate::raphael) fn live_roles() -> impl Iterator<Item = &'static str> {
     ROLES.into_iter().chain(BOOT)
 }
@@ -204,7 +268,7 @@ pub(in crate::raphael) fn optional_boot() -> impl Iterator<Item = &'static str> 
 pub(in crate::raphael) fn reserved_name(name: &str) -> bool {
     let Some((role, suffix)) = name.rsplit_once('_') else { return false; };
     suffix.len() == 1 && suffix.as_bytes()[0].is_ascii_alphabetic()
-        && ROLES.into_iter().chain(["bootimg"]).any(|reserved| reserved.eq_ignore_ascii_case(role))
+        && ROLES.into_iter().chain(FIRMWARE).chain(["bootimg"]).any(|reserved| reserved.eq_ignore_ascii_case(role))
 }
 
 pub(in crate::raphael) fn groups(
@@ -214,11 +278,12 @@ pub(in crate::raphael) fn groups(
 ) -> Result<Vec<skyward_ui::app::MultiAndroidGroup>> {
     use skyward_ui::app::MultiAndroidGroup;
 
+    let roles = group_roles(tables)?;
     let mut present = BTreeSet::new();
     for table in tables {
         for entry in (1..=table.entries).filter_map(|number| table.entry(number)) {
             let name = entry.name()?;
-            if reserved_name(&name) || ROLES.iter().any(|role| role.eq_ignore_ascii_case(&name)) {
+            if reserved_name(&name) || roles.iter().any(|role| role.eq_ignore_ascii_case(&name)) {
                 ensure!(name == name.to_ascii_lowercase() && present.insert(name.clone()), "ambiguous GPT name {name}");
             }
         }
@@ -237,7 +302,7 @@ pub(in crate::raphael) fn groups(
         ensure!(part.lun == 0 && part.entry.0[..16] == LINUX_FILESYSTEM_TYPE, "invalid boot snapshot partition {bank}");
         ensure!(ids.insert(<Guid>::try_from(&part.entry.0[16..32]).unwrap()), "duplicate GPT GUID for {bank}");
         verify(part.lun, &bank)?;
-        for role in ROLES {
+        for &role in &roles {
             let name = if group == active { role.to_owned() } else { group.parked_name(role) };
             ensure!(present.remove(&name), "missing GPT partition {name}");
             let part = find(tables, &name)?;
@@ -258,12 +323,42 @@ pub(in crate::raphael) fn groups(
     Ok(result)
 }
 
-pub(in crate::raphael) fn plan(before: &[Gpt; 2], secondary_gib: u64, rom_bytes: Option<[u64; 2]>) -> Result<Plan> {
+/// System and Vendor sizes for a new group. `required` is what the ROM's
+/// images need, when the package says. `chosen` is what the user picked;
+/// without a choice the group takes the ROM's size, or the primary
+/// system's when the package runs its own installer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::raphael) struct Backing {
+    pub required: Option<[u64; 2]>,
+    pub chosen: [Option<u64>; 2],
+}
+
+impl Backing {
+    pub fn rom(required: Option<[u64; 2]>) -> Self {
+        Self { required, chosen: [None; 2] }
+    }
+
+    fn bytes(&self, index: usize, primary: u64, sector: u64) -> Result<u64> {
+        let required = self.required.map(|sizes| sizes[index]);
+        let bytes = match (self.chosen[index], required) {
+            (Some(chosen), Some(required)) => {
+                ensure!(chosen >= required, "{} needs {required} bytes, more than the chosen {chosen}", ["system", "vendor"][index]);
+                chosen
+            }
+            (Some(chosen), None) => chosen,
+            (None, Some(required)) => required,
+            (None, None) => primary,
+        };
+        bytes.checked_next_multiple_of(sector).context("backing size alignment overflow")
+    }
+}
+
+pub(in crate::raphael) fn plan(before: &[Gpt; 2], secondary_gib: u64, backing: Backing) -> Result<Plan> {
     let installed = groups(before, Group::A, |_, _| Ok(()))?;
     let target = Group::all().skip(1).find(|group| !installed.iter().any(|entry| entry.slot == u8::from(*group)))
         .context("all GPT group suffixes are in use")?;
     let mut random = File::open("/dev/urandom")?;
-    plan_with_ids(before, target, secondary_gib, rom_bytes, installed.is_empty(), || {
+    plan_with_ids(before, target, secondary_gib, backing, installed.is_empty(), || {
         let mut id = [0; 16];
         random.read_exact(&mut id)?;
         id[7] = (id[7] & 0x0f) | 0x40;
@@ -276,14 +371,28 @@ fn plan_with_ids(
     before: &[Gpt; 2],
     target: Group,
     secondary_gib: u64,
-    rom_bytes: Option<[u64; 2]>,
+    backing: Backing,
     first: bool,
     mut next_id: impl FnMut() -> Result<Guid>,
 ) -> Result<Plan> {
     ensure!(before[0].sector == before[1].sector && before[0].header[56..72] != before[1].header[56..72],
         "unexpected Raphael UFS pair");
-    let mut names = live_roles().chain(optional_boot()).map(str::to_owned).collect::<BTreeSet<_>>();
-    for name in group_labels(Group::A).chain(group_labels(target)) {
+    // The first group decides which firmware the deployment switches.
+    // Later groups follow it, so every group has the same roles.
+    let firmware = if first {
+        let mut found = Vec::new();
+        for role in FIRMWARE {
+            if before[0].contains(role)? || before[1].contains(role)? {
+                found.push(role);
+            }
+        }
+        found
+    } else {
+        group_firmware(before)?
+    };
+    let roles = ROLES.into_iter().chain(firmware.iter().copied()).collect::<Vec<_>>();
+    let mut names = live_roles().chain(optional_boot()).chain(firmware.iter().copied()).map(str::to_owned).collect::<BTreeSet<_>>();
+    for name in group_labels(Group::A, &roles).chain(group_labels(target, &roles)) {
         ensure!(name.is_ascii() && name.len() <= FASTBOOT_PARTITION_NAME_BYTES, "partition label {name} is too long for Raphael Fastboot");
         names.insert(name);
     }
@@ -303,7 +412,7 @@ fn plan_with_ids(
     let min_end = data_start.checked_add(MIN_DATA).context("primary capacity overflow")?;
 
     let mut provisioned = before.clone();
-    provisioned[0].reserve_slots(ROLES.len() + 1 + usize::from(first))?;
+    provisioned[0].reserve_slots(roles.len() + 1 + usize::from(first))?;
     let mut cursor = data_end;
     let mut allocate = |entry: Entry, name: &str, bytes: u64| -> Result<()> {
         let start = cursor.checked_sub(bytes).context("insufficient space in userdata tail")?;
@@ -320,13 +429,13 @@ fn plan_with_ids(
         Ok(())
     };
 
-    for role in ROLES {
+    for &role in &roles {
         let source = find(before, role)?;
         let (start, end) = before[source.lun].location(&source.entry);
-        let bytes = match (role, rom_bytes) {
-            ("userdata", _) => secondary_bytes,
-            ("system", Some([system, _])) => system.checked_next_multiple_of(before[0].sector).context("system size alignment overflow")?,
-            ("vendor", Some([_, vendor])) => vendor.checked_next_multiple_of(before[0].sector).context("vendor size alignment overflow")?,
+        let bytes = match role {
+            "userdata" => secondary_bytes,
+            "system" => backing.bytes(0, end - start, before[0].sector)?,
+            "vendor" => backing.bytes(1, end - start, before[0].sector)?,
             _ => end - start,
         };
         allocate(source.entry, &target.parked_name(role), bytes)?;
@@ -353,7 +462,10 @@ fn plan_with_ids(
     data.set(primary_data.number, Some(entry));
     data.validate()?;
     validate_names(&provisioned, &names)?;
-    Ok(Plan { provisioned, primary_data_bytes: cursor - data_start, target, transaction_bytes: bank_bytes * if first { 2 } else { 1 } })
+    Ok(Plan {
+        provisioned, primary_data_bytes: cursor - data_start, target,
+        transaction_bytes: bank_bytes * if first { 2 } else { 1 }, firmware,
+    })
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -366,8 +478,9 @@ pub(in crate::raphael) fn delete_group(
     let (data_slot, data) = primary[0].named("userdata")?.context("missing primary userdata")?;
     let (_, current_end) = primary[0].location(&data);
     let last = groups(primary, Group::A, |_, _| Ok(()))?.len() == 2;
+    let roles = group_roles(primary)?;
     let mut removed = Vec::new();
-    for name in group_labels(target).chain(last.then(|| Group::A.bank())) {
+    for name in group_labels(target, &roles).chain(last.then(|| Group::A.bank())) {
         let (number, entry) = primary[0].named(&name)?.with_context(|| format!("missing GPT partition {name}"))?;
         let range = primary[0].location(&entry);
         ensure!(range.0 >= current_end && range.1 <= original_end, "partition {name} is outside the former userdata tail");

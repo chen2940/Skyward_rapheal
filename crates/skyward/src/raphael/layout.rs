@@ -194,6 +194,8 @@ pub fn switch(current: &skyward_config::DeviceConfig, dynamic: bool, mut stage: 
 pub(crate) fn release(current: &skyward_config::DeviceConfig) -> Result<bool> {
     use crate::standalone::select_raphael_layout;
     ensure!(current.raphael_dual_layout, "Raphael dual layout required");
+    use crate::raphael_resize::multi_system::{MainAccess, check_main};
+    check_main(MainAccess::ChangeLayout)?;
     ensure!(battery_ready()?, "at least 40% battery is required to switch partition layout");
     let actual = select_raphael_layout(current.clone())?;
     ensure!(actual.raphael_retrofit == current.raphael_retrofit, "the Raphael layout changed since Recovery started");

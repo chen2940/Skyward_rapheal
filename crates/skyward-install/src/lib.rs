@@ -16,6 +16,10 @@ pub mod wipe;
 mod ffs;
 #[cfg(target_os = "android")]
 mod run;
+#[cfg(target_os = "android")]
+pub mod isolated;
+#[cfg(any(target_os = "android", test))]
+mod isolated_mounts;
 #[cfg(any(target_os = "android", all(test, target_os = "linux")))]
 mod script_stage;
 
@@ -131,6 +135,7 @@ pub struct Options {
     pub release_raphael_static_script_mounts: Option<fn(Option<&std::path::Path>) -> anyhow::Result<()>>,
     pub prepare_external_raphael_script: Option<fn() -> anyhow::Result<()>>,
     pub prepare_raphael_gpt: Option<fn(bool) -> anyhow::Result<CheckGpt>>,
+    pub check_raphael_script: Option<fn(bool) -> anyhow::Result<()>>,
     pub prepare_raphael_physical: Option<fn(&str, (u32, u32), Option<&std::path::Path>) -> anyhow::Result<()>>,
     pub before_raphael_write: Option<std::sync::Arc<dyn Fn() -> anyhow::Result<Box<dyn Send>> + Send + Sync>>,
 }

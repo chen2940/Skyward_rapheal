@@ -218,6 +218,15 @@ impl Ramdisk {
         }
     }
 
+    /// Take an entry out of the ramdisk, wherever it is; says whether it
+    /// was there. Folders it alone held stay behind, as the kernel keeps
+    /// them when archives are unpacked over one another.
+    pub fn remove(&mut self, name: &str) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|entry| entry.name != name);
+        self.entries.len() != before
+    }
+
     /// Add a root-owned regular file, creating missing parent directories.
     pub fn add(&mut self, name: &str, mode: u32, data: Vec<u8>) -> Result<()> {
         self.insert(name, S_IFREG | mode, data)

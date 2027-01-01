@@ -1,0 +1,31 @@
+[package]
+name = "skyward-system-init"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+# The first program of a secondary system: it runs as the ramdisk's init,
+# before any of the system's libraries are there to load, so it is built
+# static for the phone. Its library half holds the layout it is told.
+[lib]
+name = "skyward_system_init"
+path = "src/lib.rs"
+
+[[bin]]
+name = "system-init"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+skyward-block = { path = "../skyward-block" }
+toml = { workspace = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+skyward-lp = { path = "../skyward-lp" }
+skyward-sys = { path = "../skyward-sys" }

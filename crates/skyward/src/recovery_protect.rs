@@ -354,7 +354,7 @@ mod android {
 }
 
 #[cfg(target_os = "android")]
-pub use android::{apply, inspect_status};
+pub use android::{apply, bootloader_unlocked, inspect_status};
 
 #[cfg(test)]
 mod tests {

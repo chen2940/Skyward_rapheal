@@ -5,7 +5,9 @@
 mod image;
 mod kernel;
 mod ramdisk;
+mod secondary;
 
 pub use image::BootImage;
 pub use kernel::{compress_large_uncompressed_kernel, kernel_reader, kernel_release, patch_dt_fstab, patch_skip_initramfs};
 pub use ramdisk::{lz4_legacy, Entry, Ramdisk};
+pub use secondary::{dt_fstab, first_stage_fstab, secondary_boot, secondary_vbmeta};

@@ -111,6 +111,9 @@ pub enum Screen {
     WifiTransfer,
     Reboot,
     BootSwitch,
+    /// The boot image profiles (other systems booted from image files),
+    /// kept off the multi-Android system list.
+    BootProfiles,
     Wipe,
     OtherWipe,
     WipePartition,
@@ -237,6 +240,8 @@ pub enum Confirm {
     MultiAndroidInstall,
     MultiAndroidManage(bool),
     MultiAndroidUpdate,
+    /// Write the firmware a secondary system's installer changed.
+    MultiAndroidFirmware,
     SwitchLayout,
     RestoreGpt,
     DisableAvb,
@@ -303,6 +308,9 @@ pub enum Action {
     Calculator(CalcKey),
     Clock(ClockAction),
     BrowseFiles(FileLocation),
+    /// Open the file manager on a multi-Android system's files: the primary
+    /// system's storage, or a secondary's files on primary Data.
+    BrowseGroupFiles([u8; 16]),
     RebootTarget(usize),
     BootTarget(usize),
     LayoutTarget(bool),
@@ -315,7 +323,11 @@ pub enum Action {
     PostInstallData,
     PostInstallCache,
     MultiAndroidCapacity(u64),
+    /// Pick the new group's System (0) or Vendor (1) size in GiB.
+    MultiAndroidBacking(usize, Option<u64>),
     RestartMultiAndroid,
+    /// Drop the firmware a secondary system's installer changed.
+    DropMultiAndroidFirmware,
     ChooseMultiAndroidUpdate([u8; 16]),
     EditMultiAndroidLabel(Option<[u8; 16]>),
     ToggleMultiAndroidActivate,
@@ -475,6 +487,7 @@ pub enum ChoiceMenu {
     BootTarget,
     TimeZone(Region),
     SkywardChannel,
+    MultiAndroidBacking(usize),
 }
 
 /// One finger, in screen pixels.
@@ -522,11 +535,12 @@ pub enum Effect {
     ChangeRootModule { id: String, action: ModuleAction },
     SyncRoot(RootProvider),
     BootSwitch(String),
-    PlanMultiAndroid { package: MultiAndroidPackage, data_gib: u64 },
+    PlanMultiAndroid { package: MultiAndroidPackage, data_gib: u64, backing: [Option<u64>; 2] },
     InstallMultiAndroid { package: MultiAndroidPackage, data_gib: u64, options: MultiAndroidOptions },
     ManageMultiAndroid { id: [u8; 16], delete: bool },
     UpdateMultiAndroid { id: [u8; 16], package: MultiAndroidPackage, options: MultiAndroidOptions },
     RenameMultiAndroid { id: [u8; 16], label: String },
+    MultiAndroidFirmware { apply: bool },
     RootBoot { restore: bool },
     SwitchLayout(bool),
     ReadGptRestore,

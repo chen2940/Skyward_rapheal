@@ -16,6 +16,7 @@ impl App {
                     {
                         return Vec::new();
                     }
+                    Screen::BootProfiles if self.screen() != Screen::BootSwitch || !self.state.multi_android.supported => return Vec::new(),
                     _ => {}
                 }
                 if (matches!(s, Screen::RootProvider(_)) && (self.screen() != Screen::Root || !self.state.root.android()))
@@ -67,8 +68,10 @@ impl App {
                 }
             }
             Action::MultiAndroidCapacity(data_gib) => return self.plan_multi_android(data_gib),
+            Action::MultiAndroidBacking(index, gib) => return self.choose_multi_android_backing(index, gib),
+            Action::DropMultiAndroidFirmware => return self.decide_multi_android_firmware(false),
             Action::RestartMultiAndroid => {
-                if self.screen() == Screen::MultiAndroidWork && self.state.multi_android.restart {
+                if self.screen() == Screen::MultiAndroidWork && self.state.multi_android.restart && !self.multi_android_firmware_pending() {
                     return vec![Effect::Reboot(Target::Recovery)];
                 }
             }
@@ -151,6 +154,14 @@ impl App {
             Action::Browser(action) => return self.aera_browser_action(action),
             Action::ScanAera | Action::SelectAera(_) | Action::AeraButton(_) | Action::ResetAeraFont => (),
             Action::BrowseFiles(location) => return self.browse_files(location),
+            Action::BrowseGroupFiles(id) => {
+                if let Screen::MultiAndroidGroup(current) = self.screen() && current == id
+                    && let Some(group) = self.state.multi_android.groups.as_ref().and_then(|groups| groups.as_ref().ok())
+                        .and_then(|groups| groups.iter().find(|group| group.id == id))
+                {
+                    return self.browse_group_files(group.primary, group.slot);
+                }
+            }
             Action::AudioToggle => return self.audio_toggle(),
             Action::AudioSkip(next) => return self.audio_skip(next),
             Action::MediaZoom(action) => {
@@ -292,7 +303,7 @@ impl App {
                 self.refresh();
             }
             Action::BootTarget(target) => {
-                if self.screen() == Screen::BootSwitch && self.state.raphael_boot_switch
+                if matches!(self.screen(), Screen::BootSwitch | Screen::BootProfiles) && self.state.raphael_boot_switch
                     && self.state.boot_catalog.profiles.get(target).is_some()
                 {
                     self.state.boot_target = Some(target);
@@ -1156,7 +1167,7 @@ impl App {
                 }
             }
             Confirm::BootSwitch => {
-                if self.screen() == Screen::BootSwitch && self.state.raphael_boot_switch
+                if matches!(self.screen(), Screen::BootSwitch | Screen::BootProfiles) && self.state.raphael_boot_switch
                     && let Some(target) = self.state.boot_target.take()
                     && let Some(profile) = self.state.boot_catalog.profiles.get(target)
                 {
@@ -1178,11 +1189,12 @@ impl App {
                 let multi = &self.state.multi_android;
                 if let Screen::MultiAndroidGroup(id) = self.screen() && multi.managed
                     && matches!(&multi.groups, Some(Ok(groups)) if groups.iter().any(|group| group.id == id && !group.active
-                        && if delete { !group.primary && groups.iter().all(|other| !other.active || other.primary) } else { group.ready }))
+                        && if delete { !group.primary } else { group.ready }))
                 {
                     fx.push(Effect::ManageMultiAndroid { id, delete });
                 }
             }
+            Confirm::MultiAndroidFirmware => fx.extend(self.decide_multi_android_firmware(true)),
             Confirm::MultiAndroidUpdate => {
                 let multi = &self.state.multi_android;
                 if self.screen() == Screen::MultiAndroidPlan && multi.managed

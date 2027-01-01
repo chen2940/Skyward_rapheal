@@ -5,6 +5,10 @@
 #[cfg(any(target_os = "android", test))]
 pub(crate) mod boot;
 #[cfg(any(target_os = "android", test))]
+pub(crate) mod firmware_policy;
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod file_groups;
+#[cfg(any(target_os = "android", test))]
 pub(crate) mod gpt;
 #[cfg(any(test, target_os = "android"))]
 pub(crate) mod key_profile;

@@ -1903,6 +1903,14 @@ impl Pages<'_> {
         }
     }
 
+    /// Whether a finished multi-Android run left the phone set to start
+    /// another system, with no pending firmware choice to make first: then
+    /// the phone restarts into it on its own, as boot profile switching does.
+    fn multi_android_should_restart_system(&self) -> bool {
+        let multi = &self.app.state.multi_android;
+        multi.switch_after && !multi.restart && !self.app.multi_android_firmware_pending()
+    }
+
     /// What the work on whole partitions told.
     fn parts_told(&mut self, now: u64) -> Result<()> {
         let told = self.part_worker.as_ref().map(partwork::Worker::events).unwrap_or_default();
@@ -1930,6 +1938,19 @@ impl Pages<'_> {
                     self.app.refresh();
                 }
                 partwork::Event::MultiAndroidOutput(line) => self.app.multi_android_output(line),
+                partwork::Event::MultiAndroidFirmware(parts) => self.app.multi_android_firmware(parts),
+                partwork::Event::MultiAndroidFirmwareDone(outcome) => {
+                    self.part_worker = None;
+                    if let Err(error) = &outcome {
+                        let _ = skyward_sys::kmsg(&format!("multi-Android firmware: {error}"));
+                    }
+                    let done_ok = outcome.is_ok();
+                    self.app.multi_android_firmware_done(outcome);
+                    if done_ok && self.multi_android_should_restart_system() {
+                        self.leave = Target::System;
+                        self.leave_at = Some(now + LEAVE_AFTER_MS);
+                    }
+                }
                 partwork::Event::MultiAndroidDone { outcome, gpt } => {
                     self.part_worker = None;
                     let restart = gpt && (outcome.is_ok() || bcb::read(&self.misc).map_or(true, |message| crate::raphael_resize::multi_system::pending(&message)));
@@ -1945,10 +1966,16 @@ impl Pages<'_> {
                         self.read_multi_android_groups();
                     }
                     self.app.multi_android_finished(outcome, restart);
+                    if matches!(self.app.state.multi_android.work, Some(Ok(()))) && self.multi_android_should_restart_system() {
+                        // A switch is complete once the boot images are written:
+                        // start the system chosen, as the boot profile page does.
+                        self.leave = Target::System;
+                        self.leave_at = Some(now + LEAVE_AFTER_MS);
+                    }
                 }
-                partwork::Event::MultiAndroidPreflight { package, data_gib, outcome } => {
+                partwork::Event::MultiAndroidPreflight { package, data_gib, backing, outcome } => {
                     self.part_worker = None;
-                    self.app.set_multi_android_capacity(&package, data_gib, outcome);
+                    self.app.set_multi_android_capacity(&package, data_gib, backing, outcome);
                 }
                 partwork::Event::BootProfile(result) => {
                     self.part_worker = None;
@@ -2950,7 +2977,10 @@ impl Pages<'_> {
                     self.read_multi_android_groups();
                 }
                 self.app.find_boot_targets();
-                let ready = self.app.state.raphael_boot_switch && self.app.state.data.storage_open();
+                // With multi-Android the boot image profiles live on their own
+                // page; the system list needs no scan of them.
+                let profiles = !self.app.state.multi_android.supported || self.app.screen() == Screen::BootProfiles;
+                let ready = self.app.state.raphael_boot_switch && self.app.state.data.storage_open() && profiles;
                 if ready {
                     let root = in_place(Place::Storage, skyward_ui::app::BOOT_TARGET_FOLDER);
                     match crate::raphael_boot::Scanner::start(root) {
@@ -2983,6 +3013,14 @@ impl Pages<'_> {
                 };
                 self.start_multi_android(task, now)?;
             }
+            Effect::MultiAndroidFirmware { apply } => {
+                ensure!(self.app.screen() == Screen::MultiAndroidWork && self.part_worker.is_none(),
+                    "the firmware choice is no longer available");
+                match partwork::Worker::start(partwork::Task::MultiAndroidFirmware { apply }) {
+                    Ok(worker) => self.part_worker = Some(worker),
+                    Err(error) => self.app.multi_android_firmware_done(Err(format!("{error:#}"))),
+                }
+            }
             Effect::RenameMultiAndroid { id, label } => {
                 ensure!(self.app.screen() == Screen::MultiAndroidLabel(Some(id)) && self.app.state.multi_android.managed
                     && !self.settings_busy(), "the group label cannot be changed while the device is busy");
@@ -2990,20 +3028,20 @@ impl Pages<'_> {
                 self.read_multi_android_groups();
                 self.app.multi_android_label_saved(now);
             }
-            Effect::PlanMultiAndroid { package, data_gib } => {
+            Effect::PlanMultiAndroid { package, data_gib, backing } => {
                 let lang = self.app.state.lang;
                 let can_read = self.app.screen() == Screen::MultiAndroidPlan && self.app.state.multi_android.supported
                     && self.app.state.place_open(package.place) && !self.settings_busy() && self.decryptor.is_none()
                     && self.leave_at.is_none() && !self.layout_restart_required && !self.root_boot_active && !self.root_module_write_active;
                 if can_read {
-                    let task = partwork::Task::MultiAndroidPreflight { input: in_place(package.place, &package.path), package: package.clone(), data_gib };
+                    let task = partwork::Task::MultiAndroidPreflight { input: in_place(package.place, &package.path), package: package.clone(), data_gib, backing };
                     match partwork::Worker::start(task) {
                         Ok(worker) => self.part_worker = Some(worker),
-                        Err(error) => self.app.set_multi_android_capacity(&package, data_gib, Err(format!("{error:#}"))),
+                        Err(error) => self.app.set_multi_android_capacity(&package, data_gib, backing, Err(format!("{error:#}"))),
                     }
                 } else {
                     let message = lang.among("存储不可用或设备正忙，请重试。", "儲存空間無法使用或裝置正忙，請重試。", "Storage unavailable or device busy. Try again.");
-                    self.app.set_multi_android_capacity(&package, data_gib, Err(message.into()));
+                    self.app.set_multi_android_capacity(&package, data_gib, backing, Err(message.into()));
                 }
             }
             Effect::ReadRoot => {
@@ -3485,11 +3523,21 @@ impl Pages<'_> {
 
     fn installer_options(&self) -> (Detach, Options) {
         let mut options = install_options(&self.app, self.cfg.device.codename == "raphael");
+        use crate::raphael_resize::multi_system::{MainAccess, check_main};
         if self.cfg.raphael_dual_layout && self.cfg.device.codename == "raphael" {
             options.prepare_raphael_gpt = Some(crate::raphael_resize::prepare_gpt_zip);
         }
         if self.cfg.raphael_image() {
             options.prepare_raphael_physical = Some(crate::raphael_unmount::check_physical_write);
+        }
+        if self.app.state.multi_android.supported {
+            options.check_raphael_script = Some(|gpt| check_main(if gpt { MainAccess::ChangeLayout } else { MainAccess::Boot }));
+            options.prepare_raphael_physical = Some(|partition, number, source| {
+                if let Some(access) = MainAccess::partition(partition) {
+                    check_main(access)?;
+                }
+                crate::raphael_unmount::check_physical_write(partition, number, source)
+            });
         }
         if let Some(wifi) = self.wifi_interlock() {
             options.before_raphael_write = Some(std::sync::Arc::new(move || Ok(Box::new(wlan::pause_for(Some(&wifi), "install")?))));
@@ -3746,6 +3794,17 @@ impl Pages<'_> {
     /// cross, and file transfer lets internal storage go first.
     fn filesystem(&mut self, name: &str, action: FsAction, now: u64) -> Result<()> {
         let raphael = self.cfg.raphael_image();
+        use crate::raphael_resize::multi_system::MainAccess;
+        let access = match (name, &action) {
+            (DATA_PARTITION, FsAction::Remake(_)) => Some(MainAccess::ResetData),
+            ("metadata", FsAction::Remake(_)) => Some(MainAccess::ReplaceMetadata),
+            ("cache", _) => Some(MainAccess::ReplaceCache),
+            _ => None,
+        };
+        if let Some(access) = access && let Some(reason) = self.main_system_blocker(access) {
+            self.app.report(&reason, now);
+            return Ok(());
+        }
         if let Some(reason) = self.preflight_op(OpSpec {
             name: "filesystem",
             release_storage: name != "cache",

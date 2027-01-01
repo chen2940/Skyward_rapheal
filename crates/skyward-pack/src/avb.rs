@@ -19,6 +19,8 @@ const TAG_PROPERTY: u64 = 0;
 const MAX_VBMETA_LEN: usize = 64 * 1024;
 const BOOT_VERSION: &[u8] = b"com.android.build.boot.os_version";
 const BOOT_PATCH: &[u8] = b"com.android.build.boot.security_patch";
+const UNIVERSAL_BOOT_VERSION: &[u8] = b"99.87.36";
+const UNIVERSAL_BOOT_PATCH: &[u8] = b"2099-12-31";
 const RELEASE: &[u8] = b"skyward-pack";
 
 /// `image` grown to fill a `partition_size`-byte partition named
@@ -87,6 +89,29 @@ pub fn stock_boot_properties(stock: impl Read + Seek, partition_size: usize) -> 
 /// the AVB descriptor absent in that case, just as in the ROM's boot image.
 pub fn rom_boot_properties(stock: impl Read + Seek, partition_size: usize) -> Result<Vec<u8>> {
     boot_properties(stock, partition_size, false)
+}
+
+/// Universal future boot version and security patch descriptors (`99.87.36` /
+/// `2099-12-31`) matching `UNIVERSAL_RECOVERY_OS_VERSION_PATCH`.
+pub fn universal_recovery_boot_properties() -> Vec<u8> {
+    [
+        property_descriptor(BOOT_VERSION, UNIVERSAL_BOOT_VERSION),
+        property_descriptor(BOOT_PATCH, UNIVERSAL_BOOT_PATCH),
+    ]
+    .concat()
+}
+
+fn property_descriptor(key: &[u8], value: &[u8]) -> Vec<u8> {
+    let length = (16 + key.len() + value.len() + 2).next_multiple_of(8);
+    let mut bytes = Vec::with_capacity(16 + length);
+    for field in [TAG_PROPERTY, length as u64, key.len() as u64, value.len() as u64] {
+        bytes.extend_from_slice(&field.to_be_bytes());
+    }
+    bytes.extend_from_slice(key);
+    bytes.push(0);
+    bytes.extend_from_slice(value);
+    bytes.resize(16 + length, 0);
+    bytes
 }
 
 fn boot_properties(stock: impl Read + Seek, partition_size: usize, require_patch: bool) -> Result<Vec<u8>> {
@@ -224,30 +249,21 @@ mod tests {
     // copy of each boot property and drop unrelated stock descriptors.
     #[test]
     fn the_legacy_repack_keeps_the_complete_stock_boot_patch_date() {
-        let property = |key: &[u8], value: &[u8]| {
-            let length = (16 + key.len() + value.len() + 2).next_multiple_of(8);
-            let mut bytes = Vec::new();
-            for field in [TAG_PROPERTY, length as u64, key.len() as u64, value.len() as u64] {
-                bytes.extend_from_slice(&field.to_be_bytes());
-            }
-            bytes.extend_from_slice(key);
-            bytes.push(0);
-            bytes.extend_from_slice(value);
-            bytes.resize(16 + length, 0);
-            bytes
-        };
-        let expected = [property(BOOT_VERSION, b"11"), property(BOOT_PATCH, b"2021-10-01")].concat();
-        let original = [expected.clone(), property(b"com.android.build.recovery.fingerprint", b"stock"), property(BOOT_PATCH, b"2021-10-01")].concat();
+        let expected = [property_descriptor(BOOT_VERSION, b"11"), property_descriptor(BOOT_PATCH, b"2021-10-01")].concat();
+        let original = [expected.clone(), property_descriptor(b"com.android.build.recovery.fingerprint", b"stock"), property_descriptor(BOOT_PATCH, b"2021-10-01")].concat();
         let size = 16384;
         let stock = footed(b"stock", "recovery", size, &SALT, &original, 7).unwrap();
         assert_eq!(stock_rollback_index(std::io::Cursor::new(&stock), size).unwrap(), 7);
         assert_eq!(stock_boot_properties(std::io::Cursor::new(&stock), size).unwrap(), expected);
         assert!(stock_boot_properties(std::io::Cursor::new(&stock[..size - 1]), size).is_err());
-        let version_only = property(BOOT_VERSION, b"17");
+        let universal = universal_recovery_boot_properties();
+        let universal_img = footed(b"universal", "recovery", size, &SALT, &universal, 0).unwrap();
+        assert_eq!(stock_boot_properties(std::io::Cursor::new(&universal_img), size).unwrap(), universal);
+        let version_only = property_descriptor(BOOT_VERSION, b"17");
         let rom = footed(b"boot", "boot", size, &SALT, &version_only, 0).unwrap();
         assert_eq!(rom_boot_properties(std::io::Cursor::new(&rom), size).unwrap(), version_only);
         assert!(stock_boot_properties(std::io::Cursor::new(&rom), size).is_err());
-        let conflicting = [expected, property(BOOT_PATCH, b"2021-10-02")].concat();
+        let conflicting = [expected, property_descriptor(BOOT_PATCH, b"2021-10-02")].concat();
         let stock = footed(b"stock", "recovery", size, &SALT, &conflicting, 0).unwrap();
         assert!(stock_boot_properties(std::io::Cursor::new(stock), size).is_err());
     }

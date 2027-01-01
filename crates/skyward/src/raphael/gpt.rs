@@ -286,7 +286,6 @@ impl Gpt {
     }
 
     pub fn write_from(&self, file: &File, previous: &Self) -> Result<()> {
-        self.validate()?;
         let bytes = (self.end + 1) * self.sector;
         let copies = Self::copies(file, self.sector, bytes)?;
         for actual in copies.iter().filter_map(|copy| copy.as_ref().ok()) {
@@ -294,12 +293,23 @@ impl Gpt {
                 && ((actual.usable() == self.usable() && actual.entries == self.entries) || actual.same(previous)),
                 "GPT disk identity or table geometry changed");
         }
-        for index in Self::rewrite_order(&copies)? {
+        self.write_checked(file, &copies)
+    }
+
+    pub(super) fn write_transaction(&self, file: &File, previous: &Self) -> Result<()> {
+        let copies = Self::copies(file, self.sector, (self.end + 1) * self.sector)?;
+        check_transaction_copies(&copies, previous, self)?;
+        self.write_checked(file, &copies)
+    }
+
+    fn write_checked(&self, file: &File, copies: &[Result<Self>; 2]) -> Result<()> {
+        self.validate()?;
+        for index in Self::rewrite_order(copies)? {
             if !copies[index].as_ref().is_ok_and(|actual| actual.same(self)) {
                 self.write_copy(file, index == 1)?;
             }
         }
-        ensure!(Self::read(file, self.sector, bytes)?.same(self), "GPT readback differs from the requested table");
+        ensure!(Self::read(file, self.sector, (self.end + 1) * self.sector)?.same(self), "GPT readback differs from the requested table");
         Ok(())
     }
 
@@ -379,17 +389,21 @@ pub(crate) enum TransactionState {
     Interrupted,
 }
 
+fn check_transaction_copies(copies: &[Result<Gpt>; 2], original: &Gpt, next: &Gpt) -> Result<()> {
+    ensure!(copies.iter().any(Result::is_ok) && copies.iter().filter_map(|copy| copy.as_ref().ok())
+        .all(|copy| copy.same(original) || copy.same(next)), "on-disk GPT is not a known state of this transaction");
+    Ok(())
+}
+
 pub(crate) fn transaction_state(files: [&File; 2], original: &[Gpt; 2], next: &[Gpt; 2]) -> Result<TransactionState> {
     let mut target = true;
     let mut unchanged = true;
     for index in 0..2 {
         let saved = &original[index];
         let copies = Gpt::copies(files[index], saved.sector, (saved.end + 1) * saved.sector)?;
-        let valid = copies.iter().filter_map(|copy| copy.as_ref().ok()).collect::<Vec<_>>();
-        ensure!(!valid.is_empty() && valid.iter().all(|copy| copy.same(&next[index]) || copy.same(saved)),
-            "on-disk GPT is not a known state of this transaction");
-        target &= valid.len() == 2 && valid.iter().all(|copy| copy.same(&next[index]));
-        unchanged &= valid.len() == 2 && valid.iter().all(|copy| copy.same(saved));
+        check_transaction_copies(&copies, saved, &next[index])?;
+        target &= copies.iter().all(|copy| copy.as_ref().is_ok_and(|copy| copy.same(&next[index])));
+        unchanged &= copies.iter().all(|copy| copy.as_ref().is_ok_and(|copy| copy.same(saved)));
     }
     Ok(if target { TransactionState::Target } else if unchanged { TransactionState::Original } else { TransactionState::Interrupted })
 }
@@ -640,6 +654,30 @@ mod tests {
     }
 
     #[test]
+    fn multi_android_transaction_only_rewrites_known_gpt_copies() -> Result<()> {
+        for sector in [512, 4096] {
+            let ([file, other], original) = multi_android_fixture(sector, 32);
+            let plan = multi_android::plan(&original, 8, multi_android::Backing::default())?;
+            let next = &plan.provisioned;
+            let mut unknown = original[0].clone();
+            let (slot, entry) = unknown.named("cache")?.unwrap();
+            unknown.set(slot, Some(entry.renamed("other_cache")?));
+            unknown.write_copy(&file, true)?;
+            assert!(transaction_state([&file, &other], &original, next).is_err());
+            assert!(next[0].write_transaction(&file, &original[0]).is_err());
+            let copies = Gpt::copies(&file, sector, 64 << 30)?;
+            assert!(copies[0].as_ref().unwrap().same(&original[0]));
+            assert!(copies[1].as_ref().unwrap().same(&unknown));
+
+            next[0].write_copy(&file, true)?;
+            assert_eq!(transaction_state([&file, &other], &original, next)?, TransactionState::Interrupted);
+            original[0].write_transaction(&file, &next[0])?;
+            assert_eq!(transaction_state([&file, &other], &original, next)?, TransactionState::Original);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn capacities_plan_from_stock_and_from_both_backings_on_data() -> Result<()> {
         const GIB: u64 = 1 << 30;
         for sector in [512, 4096] {
@@ -721,7 +759,7 @@ mod tests {
 
         for sector in [512, 4096] {
             let (files, before) = multi_android_fixture(sector, 64);
-            let plan = plan(&before, 16, None)?;
+            let plan = plan(&before, 16, multi_android::Backing::default())?;
             let provisioned = &plan.provisioned;
             let old_data = before[0].range("userdata")?;
             let new_data = provisioned[0].range("userdata")?;
@@ -776,7 +814,7 @@ mod tests {
             }
         }
         stock[0].write(&files[0])?;
-        let plan = plan(&stock, 16, None)?;
+        let plan = plan(&stock, 16, multi_android::Backing::default())?;
         let grown = &plan.provisioned;
         assert_eq!(grown[0].entries, 64);
         assert_eq!(grown[0].usable(), stock[0].usable());
@@ -804,9 +842,9 @@ mod tests {
         use multi_android::{Group, active_group, plan};
 
         let (_, mut before) = multi_android_fixture(4096, 64);
-        assert!(plan(&before, 7, None).is_err());
-        assert!(plan(&before, 60, None).is_err());
-        assert!(plan(&before, u64::MAX, None).is_err());
+        assert!(plan(&before, 7, multi_android::Backing::default()).is_err());
+        assert!(plan(&before, 60, multi_android::Backing::default()).is_err());
+        assert!(plan(&before, u64::MAX, multi_android::Backing::default()).is_err());
         let (_, mut full) = multi_android_fixture(4096, 32);
         put64(&mut full[0].header, 40, 3);
         for number in 1..=32 {
@@ -815,16 +853,16 @@ mod tests {
                 add(&mut full[0], number, &format!("extra_{number}"), start, start + MIB);
             }
         }
-        assert!(plan(&full, 16, None).is_err());
-        let planned = plan(&before, 16, None)?;
-        assert!(plan(&planned.provisioned, 60, None).is_err());
+        assert!(plan(&full, 16, multi_android::Backing::default()).is_err());
+        let planned = plan(&before, 16, multi_android::Backing::default())?;
+        assert!(plan(&planned.provisioned, 60, multi_android::Backing::default()).is_err());
         let mut changed = planned.provisioned.clone();
         let (number, mut entry) = changed[0].named("userdata_b")?.unwrap();
         entry.0[25] ^= 1;
         changed[0].set(number, Some(entry));
         assert!(active_group(&planned.provisioned, &changed, [Group::A, planned.target]).is_err());
         add(&mut before[1], 57, "METADATA", 512 * MIB, 528 * MIB);
-        assert!(plan(&before, 16, None).is_err());
+        assert!(plan(&before, 16, multi_android::Backing::default()).is_err());
         Ok(())
     }
 
@@ -834,9 +872,9 @@ mod tests {
 
         let (_, before) = multi_android_fixture(4096, 64);
         assert!(groups(&before, Group::A, |_, _| Ok(()))?.is_empty());
-        let first = plan(&before, 16, None)?;
-        let second = plan(&first.provisioned, 8, None)?;
-        let third = plan(&second.provisioned, 8, None)?;
+        let first = plan(&before, 16, multi_android::Backing::default())?;
+        let second = plan(&first.provisioned, 8, multi_android::Backing::default())?;
+        let third = plan(&second.provisioned, 8, multi_android::Backing::default())?;
         let primary = third.provisioned;
         let provisioned = groups(&primary, Group::A, |_, _| Ok(()))?;
         assert_eq!(provisioned.iter().map(|group| group.slot).collect::<Vec<_>>(), [0, 1, 2, 3]);
@@ -873,12 +911,12 @@ mod tests {
         use multi_android::{Group, activate, active_group, plan};
 
         let (_, before) = multi_android_fixture(4096, 64);
-        let baseline = plan(&before, 16, None)?;
+        let baseline = plan(&before, 16, multi_android::Backing::default())?;
         let sizes = [5120 * MIB, 2048 * MIB];
-        let expanded = plan(&before, 16, Some(sizes))?;
+        let expanded = plan(&before, 16, multi_android::Backing::rom(Some(sizes)))?;
         assert!(before[1].same(&expanded.provisioned[1]));
         assert!(baseline.primary_data_bytes - expanded.primary_data_bytes >= sizes.iter().sum::<u64>() - STOCK_SYSTEM - STOCK_VENDOR);
-        assert!(plan(&before, 49, Some(sizes)).is_err());
+        assert!(plan(&before, 49, multi_android::Backing::rom(Some(sizes))).is_err());
         let active = activate(&expanded.provisioned, expanded.target)?;
         for (name, bytes) in ["system", "vendor"].into_iter().zip(sizes) {
             let (start, end) = active[0].range(name)?;
@@ -891,11 +929,107 @@ mod tests {
     }
 
     #[test]
+    fn multi_android_chosen_backings_cover_the_rom_and_default_to_the_primary() -> Result<()> {
+        use multi_android::{Backing, plan};
+        const GIB: u64 = 1024 * MIB;
+        let (_, before) = multi_android_fixture(4096, 64);
+        let size = |planned: &multi_android::Plan, name: &str| -> Result<u64> {
+            let (start, end) = planned.provisioned[0].range(name)?;
+            Ok(end - start)
+        };
+        // An installer ZIP gives no sizes: the group copies the primary's.
+        let copied = plan(&before, 8, Backing::default())?;
+        assert_eq!(size(&copied, "system_b")?, STOCK_SYSTEM);
+        assert_eq!(size(&copied, "vendor_b")?, STOCK_VENDOR);
+        let chosen = plan(&before, 8, Backing { required: None, chosen: [Some(5 * GIB), Some(7 * GIB)] })?;
+        assert_eq!((size(&chosen, "system_b")?, size(&chosen, "vendor_b")?), (5 * GIB, 7 * GIB));
+        // Primary Data gives up the extra space, rounded to the 3 MiB alignment.
+        let given = copied.primary_data_bytes - chosen.primary_data_bytes;
+        let extra = (5 * GIB - STOCK_SYSTEM) + (7 * GIB - STOCK_VENDOR);
+        assert!(given >= extra && given < extra + 3 * MIB, "{given} for {extra}");
+        let rom = [4 * GIB, GIB];
+        assert_eq!(size(&plan(&before, 8, Backing::rom(Some(rom)))?, "system_b")?, 4 * GIB);
+        assert_eq!(size(&plan(&before, 8, Backing { required: Some(rom), chosen: [Some(6 * GIB), None] })?, "system_b")?, 6 * GIB);
+        assert!(plan(&before, 8, Backing { required: Some(rom), chosen: [Some(3 * GIB), None] }).is_err(), "too small for the ROM");
+        Ok(())
+    }
+
+    #[test]
+    fn multi_android_groups_get_their_own_firmware_and_switch_it() -> Result<()> {
+        use multi_android::{Backing, Group, activate, active_group, delete_group, group_firmware, groups, plan};
+        let (_, mut before) = multi_android_fixture(4096, 64);
+        add(&mut before[1], 52, "modem", 640 * MIB, 960 * MIB);
+        add(&mut before[1], 53 + 4, "dsp", 6000 * MIB, 6064 * MIB);
+        let first = plan(&before, 8, Backing::default())?;
+        assert_eq!(first.firmware, ["modem", "dsp"], "only firmware the device has");
+        for (name, bytes) in [("modem_b", 320 * MIB), ("dsp_b", 64 * MIB)] {
+            let (start, end) = first.provisioned[0].range(name)?;
+            assert_eq!(end - start, bytes);
+            assert!(start >= first.provisioned[0].range("userdata")?.1, "carved from the Data tail");
+        }
+        assert!(!first.provisioned[0].contains("bluetooth_b")?);
+        let switched = activate(&first.provisioned, first.target)?;
+        assert_eq!(switched[0].range("modem")?, first.provisioned[0].range("modem_b")?);
+        assert_eq!(switched[1].range("modem_a")?, before[1].range("modem")?);
+        assert_eq!(switched[0].range("dsp")?, first.provisioned[0].range("dsp_b")?);
+        assert_eq!(active_group(&first.provisioned, &switched, [Group::A, first.target])?, first.target);
+        assert_eq!(groups(&switched, first.target, |_, _| Ok(()))?.len(), 2);
+
+        // Later groups follow the deployment, and deletion frees their copies.
+        let second = plan(&first.provisioned, 8, Backing::default())?;
+        assert_eq!(second.firmware, ["modem", "dsp"]);
+        assert!(second.provisioned[0].contains("modem_c")? && second.provisioned[0].contains("dsp_c")?);
+        let (after, removed) = delete_group(&before, &second.provisioned, second.target)?;
+        assert!(!after[0].contains("modem_c")? && removed.len() == 8);
+        assert_eq!(group_firmware(&after)?, ["modem", "dsp"]);
+
+        // A deployment made before firmware was switched keeps sharing it.
+        let (_, legacy) = multi_android_fixture(4096, 64);
+        let old = plan(&legacy, 8, Backing::default())?;
+        let mut upgraded = old.provisioned.clone();
+        add(&mut upgraded[1], 52, "modem", 640 * MIB, 960 * MIB);
+        let next = plan(&upgraded, 8, Backing::default())?;
+        assert!(next.firmware.is_empty() && !next.provisioned[0].contains("modem_c")?);
+        Ok(())
+    }
+
+    #[test]
+    fn vbmeta_pairs_are_strict_when_locked_and_noted_when_unlocked() -> Result<()> {
+        let header = |flags: u32, signed: bool, rollback: u64| {
+            let mut bytes = vec![0; 256];
+            bytes[..4].copy_from_slice(b"AVB0");
+            if signed {
+                bytes[28..32].copy_from_slice(&256u32.to_be_bytes());
+            }
+            bytes[112..120].copy_from_slice(&rollback.to_be_bytes());
+            bytes[120..124].copy_from_slice(&flags.to_be_bytes());
+            bytes
+        };
+        let clean = header(0, true, 0);
+        assert!(multi_android::vbmeta_pair("vbmeta", &clean, &clean, false)?.is_empty());
+        // MIUI 12.5 as the primary system: flags 0x3. Flyme/HyperOS: 0x2.
+        let miui = header(3, true, 0);
+        let flyme = header(2, true, 0);
+        assert!(multi_android::vbmeta_pair("vbmeta", &flyme, &miui, false).is_err());
+        let notes = multi_android::vbmeta_pair("vbmeta", &flyme, &miui, true)?;
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(multi_android::vbmeta_pair("vbmeta", &header(0, false, 0), &clean, false).is_err());
+        assert_eq!(multi_android::vbmeta_pair("vbmeta", &header(0, false, 0), &clean, true)?.len(), 1);
+        assert!(multi_android::vbmeta_pair("vbmeta", &header(0, true, 7), &clean, false).is_err());
+        assert_eq!(multi_android::vbmeta_pair("vbmeta", &header(0, true, 7), &clean, true)?.len(), 1);
+        let mut garbage = clean.clone();
+        garbage[0] = b'X';
+        assert!(multi_android::vbmeta_pair("vbmeta", &garbage, &clean, true).is_err(), "unlocking does not accept a non-vbmeta image");
+        assert!(multi_android::vbmeta_pair("vbmeta", &clean[..100], &clean, true).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn multi_android_keeps_fastboot_names_short_in_both_groups() -> Result<()> {
         use multi_android::{Group, activate, plan};
 
         let (_, before) = multi_android_fixture(4096, 64);
-        let planned = plan(&before, 8, None)?;
+        let planned = plan(&before, 8, multi_android::Backing::default())?;
         let switched = activate(&planned.provisioned, planned.target)?;
         for (group, tables) in [(planned.target, &planned.provisioned), (Group::A, &switched)] {
             for role in ["userdata", "metadata", "system", "vendor", "cust"] {

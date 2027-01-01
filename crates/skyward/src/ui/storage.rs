@@ -96,6 +96,9 @@ pub(super) fn export_logs(recovery: bool, kernel: bool, into: &Path, zone: &Time
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e).with_context(|| format!("read {path}")),
             }
+            if let Some(log) = system_init_log() {
+                save("system-init.log", &log)?;
+            }
         }
         if kernel {
             save("kernel.log", skyward_sys::kernel_log()?.as_bytes())?;
@@ -114,6 +117,27 @@ pub(super) fn export_logs(recovery: bool, kernel: bool, into: &Path, zone: &Time
         };
     }
     Ok(folder)
+}
+
+/// What the first program of a secondary system logged on its last start,
+/// kept on the cache partition, mounted read-only for the moment if needed.
+fn system_init_log() -> Option<Vec<u8>> {
+    let path = Path::new("/cache/skyward/system-init.log");
+    if let Ok(bytes) = fs::read(path) {
+        return Some(bytes);
+    }
+    let cache = Path::new("/cache");
+    let mounted = mount::is_mount_point(cache).ok()?;
+    if !mounted {
+        let device = Path::new(skyward_block::BY_NAME).join("cache");
+        fs::create_dir_all(cache).ok()?;
+        mount::mount_ro(&device, cache).ok()?;
+    }
+    let bytes = fs::read(path).ok();
+    if !mounted {
+        let _ = mount::umount(cache);
+    }
+    bytes
 }
 
 fn previous_kernel_logs(save: &impl Fn(&str, &[u8]) -> Result<()>) -> Result<usize> {

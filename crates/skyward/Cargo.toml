@@ -25,6 +25,7 @@ crc32fast = "1.5.0"
 
 [target.'cfg(any(target_os = "android", target_os = "linux"))'.dependencies]
 skyward-bootimg = { path = "../skyward-bootimg" }
+skyward-system-init = { path = "../skyward-system-init" }
 flate2 = "1.1.10"
 cpio = "0.4.1"
 liblzma = { version = "0.4.9", default-features = false, features = ["static"] }

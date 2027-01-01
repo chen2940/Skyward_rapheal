@@ -71,8 +71,8 @@ const USERS: &str = "user_de";
 /// restore leaves as it is: the keys the partition opens with, and what
 /// the lock screen and the key service bind to the secure world, which an
 /// older copy would not open; what the system makes again, its caches,
-/// compiled code and the updates it downloaded; and the second system,
-/// which lies where /metadata keeps it. Internal storage is left out
+/// compiled code and the updates it downloaded; and Skyward's system
+/// files on Data. Internal storage is left out
 /// besides, but for the apps' folders in it.
 const DATA_SKIPPED: [&str; 22] = [
     "lost+found",
@@ -94,7 +94,7 @@ const DATA_SKIPPED: [&str; 22] = [
     "cache",
     "ota",
     "ota_package",
-    "skyward/systems",
+    "skyward",
     ".skyward-wlan",
     ".skyward-staging",
 ];
@@ -646,6 +646,21 @@ fn restore(t: RestoreTask, tell: &dyn Fn(Event), cancel: &AtomicBool, guard: &Mu
     let mut items: Vec<&Item> = manifest.items.iter().filter(|i| i.part != Part::Image && t.parts[index(i.part)]).collect();
     items.extend(custom.iter().map(|&(item, _)| item));
     ensure!(!items.is_empty(), "nothing chosen to restore is in the backup");
+    if t.layout.raphael_internal() {
+        use crate::raphael_resize::multi_system::{MainAccess, check_main};
+        for item in &items {
+            let access = if item.part == Part::Boot {
+                Some(MainAccess::Boot)
+            } else if item.part == Part::Image {
+                MainAccess::partition(image_partition(item))
+            } else {
+                None
+            };
+            if let Some(access) = access {
+                check_main(access)?;
+            }
+        }
+    }
     let mut files = BTreeSet::new();
     let mut names = BTreeSet::new();
     for item in &items {

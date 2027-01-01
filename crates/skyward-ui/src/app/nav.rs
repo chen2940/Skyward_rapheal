@@ -107,7 +107,9 @@ impl App {
         if left == Screen::MultiAndroidSource {
             self.state.multi_android.update_target = None;
         }
-        if left == Screen::MultiAndroidWork && (self.state.multi_android.work.is_none() || self.state.multi_android.restart) {
+        if left == Screen::MultiAndroidWork && (self.state.multi_android.work.is_none() || self.state.multi_android.restart
+            || self.multi_android_firmware_pending())
+        {
             return fx;
         }
         if left == Screen::MultiAndroidPlan {
@@ -357,7 +359,7 @@ impl App {
                     Vec::new()
                 }
             }
-            Screen::BootSwitch => vec![Effect::ReadBootTargets],
+            Screen::BootSwitch | Screen::BootProfiles => vec![Effect::ReadBootTargets],
             Screen::Root => vec![Effect::ReadRoot],
             Screen::RootModules => vec![Effect::ReadRootModules],
             Screen::Mount => vec![Effect::ReadMounts],

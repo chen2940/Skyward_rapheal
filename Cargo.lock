@@ -3066,6 +3066,7 @@ dependencies = [
  "skyward-mtp",
  "skyward-net",
  "skyward-sys",
+ "skyward-system-init",
  "skyward-ui",
  "tempfile",
  "toml 0.9.12+spec-1.1.0",
@@ -3198,6 +3199,7 @@ dependencies = [
  "brotli-decompressor",
  "cms",
  "cpio",
+ "crc32fast",
  "flate2",
  "libc",
  "liblzma",
@@ -3294,6 +3296,19 @@ dependencies = [
  "anyhow",
  "libc",
  "skyward-block",
+]
+
+[[package]]
+name = "skyward-system-init"
+version = "0.6.1"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "skyward-block",
+ "skyward-lp",
+ "skyward-sys",
+ "toml 0.9.12+spec-1.1.0",
 ]
 
 [[package]]

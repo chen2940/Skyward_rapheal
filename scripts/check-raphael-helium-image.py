@@ -18,6 +18,15 @@ RELEASE_BASE = "dc281e42b23bf159d511755040a8127f39a38b38f3abb73679907f3f3d0903b1
 KERNEL_AND_DTB = "824b7ac06e09fbe7350aadb56a745297bd12d354c99a49afca3923a1ce86830a"
 RECOVERY_DTBO = "8332027395f97ea37647544d9e4d3c2ccccd3e89474daf95621d946e63b21c98"
 MIUI_CERT_DER = "d45f076fe23a1a5b7f486e3ff41547a2023dbfe1fe73353b1e48ebdfed72cc6f"
+SYSTEM_INIT_OFFSET = 0x03400000
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as source:
+        for chunk in iter(lambda: source.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def check(path, require_release_kernel=False):
@@ -54,6 +63,23 @@ def check(path, require_release_kernel=False):
     if runtime_size > budget:
         raise ValueError(f"ARM64 runtime would overlap DTB: {runtime_size} bytes > {budget} bytes")
     print(f"ARM64 runtime fits before DTB: {runtime_size} bytes <= {budget} bytes")
+
+
+def check_system_init(path, system_init):
+    shim = system_init.read_bytes()
+    if not (shim[:7] == b"\x7fELF\x02\x01\x01" and shim[18:20] == b"\xb7\x00"):
+        raise ValueError("expected a static ARM64 multi-system init")
+    with open(path, "rb") as image:
+        image.seek(SYSTEM_INIT_OFFSET)
+        head = image.read(56)
+        if head[:16] != b"SKYWARD-SHIM-V1\x00":
+            raise ValueError("the recovery image carries no multi-system init")
+        length = struct.unpack_from("<Q", head, 16)[0]
+        if length != len(shim) or head[24:56] != hashlib.sha256(shim).digest():
+            raise ValueError("the embedded multi-system init does not match the built one")
+        if image.read(length) != shim:
+            raise ValueError("the embedded multi-system init did not read back")
+    print("Embedded multi-system init verified")
 
 
 def check_ota_ramdisk(path, packer):
@@ -98,14 +124,16 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--release-base", action="store_true")
     mode.add_argument("--ota-packer", type=Path)
+    parser.add_argument("--system-init", type=Path)
     args = parser.parse_args()
     try:
         if args.release_base:
-            with args.image.open("rb") as reference:
-                if hashlib.file_digest(reference, "sha256").hexdigest() != RELEASE_BASE:
-                    raise ValueError("expected the pinned skyward_raphael_bases.img")
+            if file_sha256(args.image) != RELEASE_BASE:
+                raise ValueError("expected the pinned skyward_raphael_bases.img")
         check(args.image, bool(args.release_base or args.ota_packer))
         if args.ota_packer:
             check_ota_ramdisk(args.image, args.ota_packer)
+        if args.system_init:
+            check_system_init(args.image, args.system_init)
     except (OSError, ValueError, EOFError, subprocess.CalledProcessError) as error:
         sys.exit(str(error))

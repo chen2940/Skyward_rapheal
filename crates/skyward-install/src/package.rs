@@ -126,10 +126,134 @@ pub(crate) fn open_zip<R: Read + Seek>(file: R) -> Result<ZipArchive<InstallerZi
     Ok(zip)
 }
 
+/// How a partition image is packed inside a ROM ZIP, beyond the ZIP's own
+/// compression.
+#[cfg(any(target_os = "android", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Codec {
+    Raw,
+    Gzip,
+    Brotli,
+    Zstd,
+    Xz,
+    Lz4,
+}
+
+#[cfg(any(target_os = "android", test))]
+const CODECS: [(&str, Codec); 6] =
+    [("", Codec::Raw), (".gz", Codec::Gzip), (".br", Codec::Brotli), (".zst", Codec::Zstd), (".xz", Codec::Xz), (".lz4", Codec::Lz4)];
+
+/// Directories ROM builders put whole-partition images in. MIUI static OTAs
+/// also keep boot images in `firmware-update/`, next to firmware that is
+/// never installed into a secondary group.
+#[cfg(any(target_os = "android", test))]
+const IMAGE_DIRECTORIES: [&str; 3] = ["", "images/", "IMAGES/"];
+
+/// One partition image: a single member, or members `NAME.00`, `NAME.01`,
+/// ... whose contents concatenate into one stream before decoding.
+#[cfg(any(target_os = "android", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ImageSource {
+    members: Vec<(usize, String)>,
+    codec: Codec,
+    split: bool,
+}
+
+#[cfg(any(target_os = "android", test))]
+fn find_image<R: Read + Seek>(zip: &ZipArchive<R>, static_ota: bool, name: &str) -> Option<ImageSource> {
+    let directories = IMAGE_DIRECTORIES.iter().copied().chain(static_ota.then_some("firmware-update/"));
+    for directory in directories {
+        for (suffix, codec) in CODECS {
+            let base = format!("{directory}{name}{suffix}");
+            if let Some(index) = zip.index_for_name(&base) {
+                return Some(ImageSource { members: vec![(index, base)], codec, split: false });
+            }
+            if codec == Codec::Raw {
+                continue;
+            }
+            for width in [2, 3] {
+                let mut members = Vec::new();
+                while let Some(index) = zip.index_for_name(&format!("{base}.{:0width$}", members.len())) {
+                    members.push((index, format!("{base}.{:0width$}", members.len())));
+                }
+                if !members.is_empty() {
+                    return Some(ImageSource { members, codec, split: true });
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Reads members stored without ZIP compression one after another. Each read
+/// reopens the member at its offset, so no entry borrow outlives a call.
+#[cfg(any(target_os = "android", test))]
+struct StoredMembers<'a, R> {
+    zip: &'a mut ZipArchive<InstallerZipReader<R>>,
+    members: Vec<(usize, u64)>,
+    at: usize,
+    offset: u64,
+}
+
+#[cfg(any(target_os = "android", test))]
+impl<R: Read + Seek> Read for StoredMembers<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        while let Some(&(index, size)) = self.members.get(self.at) {
+            if self.offset == size {
+                self.at += 1;
+                self.offset = 0;
+                continue;
+            }
+            if buffer.is_empty() {
+                return Ok(0);
+            }
+            let mut member = self.zip.by_index_seek(index).map_err(io::Error::other)?;
+            member.seek(SeekFrom::Start(self.offset))?;
+            let count = (&mut member).take(size - self.offset).read(buffer)?;
+            if count == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            self.offset += count as u64;
+            return Ok(count);
+        }
+        Ok(0)
+    }
+}
+
+#[cfg(any(target_os = "android", test))]
+fn decoder<'a>(codec: Codec, input: Box<dyn Read + 'a>) -> Result<Box<dyn Read + 'a>> {
+    const BUFFER: usize = 1 << 20;
+    Ok(match codec {
+        Codec::Raw => input,
+        Codec::Gzip => Box::new(flate2::bufread::MultiGzDecoder::new(io::BufReader::with_capacity(BUFFER, input))),
+        Codec::Brotli => Box::new(brotli_decompressor::Decompressor::new(input, 1 << 16)),
+        Codec::Zstd => Box::new(zstd::stream::read::Decoder::with_buffer(io::BufReader::with_capacity(BUFFER, input))?),
+        Codec::Xz => Box::new(liblzma::read::XzDecoder::new_multi_decoder(input)),
+        Codec::Lz4 => Box::new(lz4_flex::frame::FrameDecoder::new(input)),
+    })
+}
+
+/// True when the ZIP can be installed by running its own installer inside
+/// a block-device view of one secondary group: it has an update-binary, does
+/// not carry an A/B payload or a dynamic partition operation list, and does
+/// not edit or restore partition tables.
+#[cfg(any(target_os = "android", test))]
+pub fn check_multi_android_script<R: Read + Seek>(file: R) -> Result<()> {
+    let mut zip = open_zip(file).context("open the ROM ZIP")?;
+    ensure!(matches!(identify_zip(&mut zip)?, Package::Script), "the ZIP has no installer and no complete partition images");
+    ensure!(zip.index_for_name("payload.bin").is_none(), "A/B OTA payloads have no isolated partition target");
+    ensure!(!raphael::has_dynamic_ops(&zip), "dynamic partition installers cannot run inside a secondary group");
+    let requirements = raphael::script_requirements(&mut zip)?;
+    ensure!(!requirements.edits_gpt && !requirements.raw_disk_restore,
+        "the installer rewrites partition tables, which a secondary group cannot isolate");
+    Ok(())
+}
+
 #[cfg(any(target_os = "android", test))]
 pub struct MultiAndroidImages<R> {
     zip: ZipArchive<InstallerZipReader<R>>,
     transfers: Option<[raphael::Transfer; 2]>,
+    decoded: BTreeMap<String, u64>,
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -137,11 +261,15 @@ impl<R: Read + Seek> MultiAndroidImages<R> {
     pub fn open(file: R) -> Result<Self> {
         let mut zip = open_zip(file).context("open the ROM image ZIP")?;
         ensure!(zip.index_for_name("payload.bin").is_none(), "A/B OTA payloads have no isolated partition target");
-        ensure!(!raphael::has_dynamic_ops(&zip), "dynamic OTA ZIPs need complete raw physical backing images for multi-Android");
+        ensure!(!raphael::has_dynamic_ops(&zip), "dynamic OTA ZIPs need complete physical backing images for multi-Android");
         let transfers = raphael::has_static_transfers(&zip).then(|| raphael::isolated_static_transfers(&mut zip)).transpose()?;
-        ensure!(transfers.is_some() || zip.index_for_name(UPDATE_BINARY).is_none(),
-            "use a full static Raphael OTA or a ZIP with complete raw partition images");
-        Ok(Self { zip, transfers })
+        // A ZIP with its own installer still qualifies when it ships whole
+        // System and Vendor images: those are written directly, its script
+        // is not run.
+        let images = ["system.img", "vendor.img"].iter().all(|name| find_image(&zip, false, name).is_some());
+        ensure!(transfers.is_some() || images || zip.index_for_name(UPDATE_BINARY).is_none(),
+            "use a full static Raphael OTA or a ZIP with complete partition images");
+        Ok(Self { zip, transfers, decoded: BTreeMap::new() })
     }
 
     pub fn is_static_ota(&self) -> bool {
@@ -152,21 +280,76 @@ impl<R: Read + Seek> MultiAndroidImages<R> {
         self.transfers.as_ref().map(|transfers| transfers.each_ref().map(|transfer| transfer.bytes))
     }
 
-    fn image_member(&self, name: &str) -> Option<String> {
-        if self.zip.index_for_name(name).is_some() {
-            return Some(name.to_owned());
-        }
-        if self.is_static_ota() {
-            let member = format!("firmware-update/{name}");
-            if self.zip.index_for_name(&member).is_some() {
-                return Some(member);
-            }
-        }
-        None
+    fn source(&self, name: &str) -> Option<ImageSource> {
+        find_image(&self.zip, self.is_static_ota(), name)
     }
 
     pub fn has_cust_image(&self) -> bool {
-        self.image_member("cust.img").is_some()
+        self.source("cust.img").is_some()
+    }
+
+    /// The members holding an image, for logs and error messages.
+    pub fn image_members(&self, name: &str) -> Option<Vec<String>> {
+        self.source(name).map(|source| source.members.into_iter().map(|(_, member)| member).collect())
+    }
+
+    fn encoded(&mut self, source: &ImageSource) -> Result<Box<dyn Read + '_>> {
+        if let ([(index, _)], false) = (source.members.as_slice(), source.split) {
+            return Ok(Box::new(self.zip.by_index(*index)?));
+        }
+        let mut members = Vec::new();
+        for (index, member) in &source.members {
+            let entry = self.zip.by_index(*index)?;
+            ensure!(entry.compression() == zip::CompressionMethod::Stored, "split image part {member} must be stored without ZIP compression");
+            ensure!(entry.is_file() && !entry.is_symlink(), "invalid split image part {member}");
+            members.push((*index, entry.size()));
+        }
+        Ok(Box::new(StoredMembers { zip: &mut self.zip, members, at: 0, offset: 0 }))
+    }
+
+    /// The decoded length of a packed image. Gzip members stored without
+    /// ZIP compression carry it in their trailers. Other codecs are decoded
+    /// once to count it. Installation still checks the exact length.
+    fn decoded_size(&mut self, source: &ImageSource) -> Result<u64> {
+        let key = source.members[0].1.clone();
+        if let Some(&bytes) = self.decoded.get(&key) {
+            return Ok(bytes);
+        }
+        let mut trailers = Some(0u64);
+        if source.codec == Codec::Gzip {
+            for (index, _) in &source.members {
+                let Ok(mut member) = self.zip.by_index_seek(*index) else { trailers = None; break };
+                let size = member.size();
+                if size < 18 {
+                    trailers = None;
+                    break;
+                }
+                // A trailer only describes its own part when the part is a
+                // complete gzip member rather than a byte range of one.
+                let mut magic = [0; 3];
+                member.read_exact(&mut magic)?;
+                if magic != [0x1f, 0x8b, 0x08] {
+                    trailers = None;
+                    break;
+                }
+                member.seek(SeekFrom::End(-4))?;
+                let mut isize = [0; 4];
+                member.read_exact(&mut isize)?;
+                trailers = trailers.map(|total| total + u64::from(u32::from_le_bytes(isize)));
+            }
+        } else {
+            trailers = None;
+        }
+        let bytes = match trailers {
+            Some(bytes) => bytes,
+            None => {
+                let codec = source.codec;
+                let mut decoded = decoder(codec, self.encoded(source)?)?;
+                io::copy(&mut decoded, &mut io::sink()).with_context(|| format!("decode {key} to measure it"))?
+            }
+        };
+        self.decoded.insert(key, bytes);
+        Ok(bytes)
     }
 
     /// Reads a full static OTA's new data in transfer-list order. Ranges
@@ -199,17 +382,57 @@ impl<R: Read + Seek> MultiAndroidImages<R> {
     }
 
     pub fn with_image<T>(&mut self, name: &str, limit: u64, action: impl FnOnce(&mut dyn Read, u64) -> Result<T>) -> Result<T> {
-        let member = self.image_member(name).with_context(|| format!("missing ROM image {name}"))?;
-        let mut image = self.zip.by_name(&member)?;
-        let bytes = image.size();
-        ensure!(image.is_file() && !image.is_symlink() && bytes >= 4, "invalid image size or type for {name}");
-        ensure!(bytes <= limit, "{name} needs {bytes} bytes, partition has {limit} bytes");
+        let source = self.source(name).with_context(|| format!("missing ROM image {name}"))?;
+        for (index, member) in &source.members {
+            let entry = self.zip.by_index(*index)?;
+            ensure!(entry.is_file() && !entry.is_symlink(), "invalid image type for {member}");
+        }
+        let bytes = if source.codec == Codec::Raw {
+            self.zip.by_index(source.members[0].0)?.size()
+        } else {
+            let bytes = self.decoded_size(&source)?;
+            if source.codec == Codec::Gzip {
+                // Gzip trailers keep the length modulo 4 GiB. A filesystem
+                // that claims more than that is measured by decoding it.
+                let mut head = [0; 4096];
+                let complete = decoder(source.codec, self.encoded(&source)?)?.read_exact(&mut head).is_ok();
+                let claimed = if complete {
+                    skyward_block::probe::android_filesystem(head[1024..].try_into()?)?.map(|(_, bytes)| bytes)
+                } else {
+                    None
+                };
+                if claimed.is_some_and(|claimed| claimed > bytes) {
+                    self.decoded.remove(&source.members[0].1);
+                    let codec = source.codec;
+                    let measured = io::copy(&mut decoder(codec, self.encoded(&source)?)?, &mut io::sink())
+                        .with_context(|| format!("decode {name} to measure it"))?;
+                    self.decoded.insert(source.members[0].1.clone(), measured);
+                    measured
+                } else {
+                    bytes
+                }
+            } else {
+                bytes
+            }
+        };
+        ensure!(bytes >= 4, "invalid image size for {name}");
+        let codec = source.codec;
+        let mut image = decoder(codec, self.encoded(&source)?)?;
         let mut prefix = [0; 4];
         image.read_exact(&mut prefix)?;
-        ensure!(prefix != android_sparse_image::HEADER_MAGIC.to_le_bytes(),
-            "{name} must be expanded to a raw image before installation");
         let mut checked = prefix.as_slice().chain(image);
-        action(&mut checked, bytes).with_context(|| format!("read {name}"))
+        let read = || {
+            if prefix == android_sparse_image::HEADER_MAGIC.to_le_bytes() {
+                ensure!(matches!(name, "system.img" | "vendor.img" | "cust.img"), "{name} must be a raw boot image");
+                let mut sparse = crate::image::sparse_stream::SparseStream::open(checked, bytes)?;
+                let expanded = sparse.size();
+                ensure!(expanded <= limit, "{name} expands to {expanded} bytes, partition has {limit} bytes");
+                return action(&mut sparse, expanded);
+            }
+            ensure!(bytes <= limit, "{name} needs {bytes} bytes, partition has {limit} bytes");
+            action(&mut checked, bytes)
+        };
+        read().with_context(|| format!("read {name}"))
     }
 }
 
@@ -328,7 +551,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_android_streams_only_bounded_raw_images() -> Result<()> {
+    fn multi_android_streams_bounded_raw_images() -> Result<()> {
         let member = ("system.img", b"physical raw backing image".as_slice(), CompressionMethod::Deflated);
         let mut rom = MultiAndroidImages::open(Cursor::new(zip_with(&[member])))?;
         assert!(rom.with_image("system.img", 8, |_, _| Ok(())).is_err());
@@ -344,6 +567,134 @@ mod tests {
         assert!(rom.with_image("system.img", 128, |_, _| Ok(())).is_err());
         assert!(MultiAndroidImages::open(Cursor::new(zip_with(&[member, (UPDATE_BINARY, b"updater", member.2)]))).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn multi_android_streams_sparse_zip_members_and_checks_the_expanded_size() -> Result<()> {
+        use android_sparse_image::{ChunkHeader, ChunkType, DEFAULT_BLOCKSIZE, FileHeader};
+
+        let raw = [0xa5; 4096];
+        let pattern = [1, 2, 3, 4];
+        let mut expected = raw.to_vec();
+        expected.extend(pattern.repeat(1024));
+        expected.extend([0; 4096]);
+        let checksum = crc32fast::hash(&expected);
+        let header = FileHeader { block_size: DEFAULT_BLOCKSIZE, blocks: 3, chunks: 4, checksum };
+        let crc_chunk = ChunkHeader { chunk_type: ChunkType::Crc32, chunk_size: 0, total_size: 16 };
+        let sparse = [
+            header.to_bytes().as_slice(),
+            &ChunkHeader::new_raw(1, DEFAULT_BLOCKSIZE)?.to_bytes(), &raw,
+            &ChunkHeader::new_fill(1).to_bytes(), &pattern,
+            &ChunkHeader::new_dontcare(1).to_bytes(),
+            &crc_chunk.to_bytes(), &checksum.to_le_bytes(),
+        ].concat();
+        let zip = |name, bytes| MultiAndroidImages::open(Cursor::new(zip_with(&[(name, bytes, CompressionMethod::Deflated)])));
+        let name = "system.img";
+        let size = expected.len() as u64;
+        let mut rom = zip(name, &sparse)?;
+        assert!(rom.with_image::<()>(name, size - 1, |_, _| panic!("oversized image reached the reader")).is_err());
+        rom.with_image(name, size, |input, expanded| {
+            assert_eq!(expanded, size);
+            let mut actual = Vec::new();
+            let mut buffer = [0; 137];
+            loop {
+                let count = input.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                actual.extend_from_slice(&buffer[..count]);
+            }
+            assert_eq!(actual, expected);
+            Ok(())
+        })?;
+        assert!(zip("boot.img", &sparse)?.with_image("boot.img", size, |_, _| Ok(())).is_err());
+
+        let mut bad_crc = sparse.clone();
+        *bad_crc.last_mut().unwrap() ^= 1;
+        let mut trailing = sparse.clone();
+        trailing.push(0);
+        let mut bad_chunk = sparse.clone();
+        let first_chunk = header.to_bytes().len();
+        bad_chunk[first_chunk..first_chunk + 12].copy_from_slice(&ChunkHeader::new_dontcare(4).to_bytes());
+        for malformed in [bad_crc.as_slice(), trailing.as_slice(), bad_chunk.as_slice(), &sparse[..sparse.len() - 1]] {
+            let mut rom = zip(name, malformed)?;
+            assert!(rom.with_image(name, size, |input, _| Ok(std::io::copy(input, &mut std::io::sink())?)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn multi_android_reads_split_gzip_and_nested_compressed_images() -> Result<()> {
+        use std::io::Write as _;
+        let stored = CompressionMethod::Stored;
+        let system: Vec<u8> = (0..(3 << 16)).map(|at| (at % 251) as u8).collect();
+        let vendor: Vec<u8> = (0..(1 << 16)).map(|at| (at % 13) as u8).collect();
+        let gzip = |bytes: &[u8]| {
+            let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(bytes).unwrap();
+            encoder.finish().unwrap()
+        };
+        let parts = [gzip(&system[..1 << 16]), gzip(&system[1 << 16..])];
+        let vendor_zstd = zstd::encode_all(vendor.as_slice(), 3)?;
+        let entries = [
+            (UPDATE_BINARY, b"#!/sbin/sh\n".as_slice(), stored),
+            ("system.img.gz.00", parts[0].as_slice(), stored),
+            ("system.img.gz.01", parts[1].as_slice(), stored),
+            ("images/vendor.img.zst", vendor_zstd.as_slice(), CompressionMethod::Deflated),
+            ("boot.img", b"ANDROID!boot".as_slice(), CompressionMethod::Deflated),
+        ];
+        let mut rom = MultiAndroidImages::open(Cursor::new(zip_with(&entries)))?;
+        assert_eq!(rom.image_members("system.img").unwrap(), ["system.img.gz.00", "system.img.gz.01"]);
+        let read = |rom: &mut MultiAndroidImages<_>, name, limit| rom.with_image(name, limit, |input, bytes| {
+            let mut all = Vec::new();
+            input.read_to_end(&mut all)?;
+            assert_eq!(all.len() as u64, bytes);
+            Ok(all)
+        });
+        assert_eq!(read(&mut rom, "system.img", system.len() as u64)?, system);
+        assert!(read(&mut rom, "system.img", system.len() as u64 - 1).is_err());
+        assert_eq!(read(&mut rom, "vendor.img", vendor.len() as u64)?, vendor);
+        assert_eq!(read(&mut rom, "boot.img", 64)?, b"ANDROID!boot");
+
+        // Script-only packages still need their installer to run.
+        let script = [entries[0], entries[4]];
+        assert!(MultiAndroidImages::open(Cursor::new(zip_with(&script))).is_err());
+        check_multi_android_script(Cursor::new(zip_with(&script)))?;
+        let gpt = (UPDATE_BINARY, b"#!/sbin/sh\nsgdisk --delete=5 /dev/block/sda\n".as_slice(), stored);
+        assert!(check_multi_android_script(Cursor::new(zip_with(&[gpt]))).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a locally available split-gzip ROM ZIP such as the OriginOS 7 Raphael package"]
+    fn local_split_gzip_rom_reports_its_images() -> Result<()> {
+        let path = std::env::var_os("SKYWARD_SPLIT_GZIP_ROM").context("set SKYWARD_SPLIT_GZIP_ROM")?;
+        let mut rom = MultiAndroidImages::open(std::io::BufReader::new(std::fs::File::open(path)?))?;
+        for name in ["system.img", "vendor.img", "boot.img", "dtbo.img", "vbmeta.img"] {
+            let members = rom.image_members(name).with_context(|| format!("missing {name}"))?;
+            let (bytes, head) = rom.with_image(name, u64::MAX, |input, bytes| {
+                let mut head = vec![0; 8192];
+                input.read_exact(&mut head)?;
+                Ok((bytes, head))
+            })?;
+            if name == "system.img" {
+                // A retrofit ROM's first backing starts with LP geometry, a
+                // static one with its filesystem.
+                let filesystem = skyward_block::probe::android_filesystem(head[1024..4096].try_into()?)?;
+                assert!(filesystem.is_some_and(|(_, size)| size <= bytes) || skyward_lp::is_geometry(&head[4096..]),
+                    "{name}: {filesystem:?} in {bytes}");
+            }
+            eprintln!("{name}: {bytes} bytes from {members:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn multi_android_rejects_split_parts_that_the_zip_compressed() {
+        let deflated = CompressionMethod::Deflated;
+        let entries = [("system.img.gz.00", b"\x1f\x8b".as_slice(), deflated), ("vendor.img", b"vendor-image".as_slice(), deflated)];
+        let mut rom = MultiAndroidImages::open(Cursor::new(zip_with(&entries))).unwrap();
+        assert!(rom.with_image("system.img", 1 << 20, |_, _| Ok(())).is_err());
     }
 
     #[test]

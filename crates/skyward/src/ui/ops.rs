@@ -33,6 +33,13 @@ pub(super) struct OpSpec {
 }
 
 impl Pages<'_> {
+    pub(super) fn main_system_blocker(&self, access: crate::raphael_resize::multi_system::MainAccess) -> Option<String> {
+        if !self.app.state.multi_android.supported {
+            return None;
+        }
+        crate::raphael_resize::multi_system::check_main(access).err().map(|error| format!("{error:#}"))
+    }
+
     /// Return the WLAN partition interlock when Raphael standalone radio is active.
     pub(super) fn wifi_interlock(&self) -> Option<wlan::Interlock> {
         self.wlan.as_ref().and_then(wlan::Worker::interlock)
@@ -83,15 +90,9 @@ impl Pages<'_> {
         let started = Instant::now();
         let l = self.app.state.lang;
         if self.app.state.multi_android.supported
-            && matches!(spec.name, "boot-switch" | "root-boot-restore" | "root-boot-patch" | "layout-switch"
-                | "install" | "factory-reset" | "wipe" | "filesystem" | "restore")
-            && crate::raphael_resize::multi_system::layout_present()?
+            && let Err(error) = crate::raphael_resize::multi_system::check_pending()
         {
-            return Ok(Some(l.among(
-                "已启用物理分区组，请从多安卓系统页管理。",
-                "已啟用實體分割區群組，請從多 Android 系統頁管理。",
-                "Physical partition groups are enabled. Manage them from Multi-Android.",
-            ).into()));
+            return Ok(Some(format!("{error:#}")));
         }
 
         // 1. Automatically suspend benign background readers so they never

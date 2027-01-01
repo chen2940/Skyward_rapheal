@@ -10,6 +10,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 pub(crate) mod multi_system;
+pub(crate) mod firmware;
 mod ice_ext4;
 
 const ARGUMENT: &str = "--skyward-raphael-gpt-pending-v1";
@@ -122,17 +123,16 @@ pub(crate) fn multi_android_supported(cfg: &skyward_config::DeviceConfig) -> boo
 }
 
 fn a_only() -> bool {
-    ["ro.boot.slot_suffix", "ro.boot.slot"].into_iter().all(|key| {
-        skyward_sys::prop(key).is_none_or(|value| value.trim().is_empty())
-    })
+    matches!(skyward_block::slot_suffix(), Ok(None))
+        && matches!(skyward_block::boot_param("androidboot.slot"), Ok(None))
+        && ["ro.boot.slot_suffix", "ro.boot.slot"].into_iter().all(|key| {
+            skyward_sys::prop(key).is_none_or(|value| value.trim().is_empty())
+        })
 }
 
 pub(crate) fn multi_android_groups() -> Result<(Vec<skyward_ui::app::MultiAndroidGroup>, bool)> {
     ensure!(a_only(), "multi-Android partition groups require A-only Raphael");
-    let disks = disks()?;
-    let before = tables(&disks)?;
-    let groups = multi_system::installed_groups(&disks, &before)?;
-    verify_unchanged(&disks, &before)?;
+    let groups = multi_system::installed_groups()?;
     let managed = !groups.is_empty();
     Ok((groups, managed))
 }
@@ -142,71 +142,12 @@ fn verify_unchanged(disks: &[Disk; 2], before: &[Gpt; 2]) -> Result<()> {
     Ok(())
 }
 
-fn multi_android_layout(secondary_data_gib: u64, rom_bytes: Option<[u64; 2]>) -> Result<([Disk; 2], [Gpt; 2], raphael_gpt::multi_android::Plan, u64)> {
-    use crate::raphael_gpt::multi_android;
-    use std::collections::BTreeSet;
-
-    ensure!(a_only(), "the multi-Android planner requires A-only Raphael");
-    let disks = disks()?;
-    let before = tables(&disks)?;
-    let mut live = BTreeSet::new();
-    let required: BTreeSet<_> = multi_android::live_roles().collect();
-    let expected = required.iter().copied().chain(multi_android::optional_boot()).collect::<BTreeSet<_>>();
-    for device in fs::read_dir("/sys/class/block")? {
-        let device = device?;
-        if !device.path().join("partition").is_file() {
-            continue;
-        }
-        let uevent = fs::read_to_string(device.path().join("uevent"))?;
-        let Some(label) = uevent.lines().find_map(|line| line.strip_prefix("PARTNAME=")) else { continue };
-        let name = label.to_ascii_lowercase();
-        if multi_android::reserved_name(&name) {
-            ensure!(label == name && live.insert(name.clone()) && (before[0].contains(&name)? != before[1].contains(&name)?),
-                "unexpected or duplicate multi-Android partition {label}");
-        }
-        ensure!(name != "super", "the Raphael planner expects a system/vendor layout");
-        if expected.contains(name.as_str()) {
-            ensure!(label == name && live.insert(name), "ambiguous kernel partition label {label}");
-        }
-    }
-    multi_system::ensure_primary(&disks, &before)?;
-    for name in expected {
-        let on_data = before[0].contains(name)?;
-        let on_os = before[1].contains(name)?;
-        if !required.contains(name) && !live.contains(name) && !on_data && !on_os {
-            continue;
-        }
-        ensure!(live.contains(name) && on_data != on_os, "missing or duplicate GPT partition {name}");
-        let index = usize::from(!on_data);
-        disks[index].verify(&before[index], name)?;
-    }
-
-    let data = standalone::device("userdata")?;
-    let ext4_bytes = skyward_block::probe::ext4_size(&data, 0)?
-        .context("userdata has no directly readable ext4 superblock; this layout has no supported shrink plan")?;
-    ensure!(ext4_bytes <= size_bytes(&data)?, "ext4 extends beyond userdata");
-    let plan = multi_android::plan(&before, secondary_data_gib, rom_bytes)?;
-    Ok((disks, before, plan, ext4_bytes))
-}
-
-pub(crate) fn multi_android_preflight(path: &Path, secondary_data_gib: u64) -> Result<skyward_ui::app::MultiAndroidCapacity> {
-    multi_system::preflight(path, secondary_data_gib)
+pub(crate) fn multi_android_preflight(path: &Path, secondary_data_gib: u64, backing: [Option<u64>; 2]) -> Result<skyward_ui::app::MultiAndroidCapacity> {
+    multi_system::preflight(path, secondary_data_gib, backing)
 }
 
 pub(crate) fn multi_android_plan(secondary_data_gib: u64) -> Result<serde_json::Value> {
-    use crate::raphael_gpt::multi_android;
-
-    let (disks, before, plan, ext4_bytes) = multi_android_layout(secondary_data_gib, None)?;
-    let switched = multi_android::activate(&plan.provisioned, plan.target)?;
-    let restored = multi_android::activate(&plan.provisioned, multi_android::Group::A)?;
-    ensure!(restored.iter().zip(&plan.provisioned).all(|(left, right)| left.same(right)), "GPT rename preview does not round-trip");
-    let [data_disk, os_disk] = disks.each_ref().map(|disk| disk.path.to_str().context("UFS disk path is not UTF-8"));
-    let mut report = plan.report(&before, &switched, [data_disk?, os_disk?])?;
-    report["primary_ext4_bytes"] = ext4_bytes.into();
-    report["ext4_shrink_required"] = (ext4_bytes > plan.primary_data_bytes).into();
-    report["shrink_eligibility"] = "requires offline preflight".into();
-    verify_unchanged(&disks, &before)?;
-    Ok(report)
+    multi_system::plan(secondary_data_gib)
 }
 
 fn verify_static_kernel(disks: &[Disk; 2], tables: &[Gpt; 2]) -> Result<()> {
@@ -241,8 +182,7 @@ pub(crate) fn legacy_profile() -> Result<Profile> {
 }
 
 fn capacity_tables() -> Result<([Disk; 2], [Gpt; 2])> {
-    ensure!(a_only() && !standalone::present("super")? && !multi_system::layout_present()?,
-        "capacity changes require Raphael without physical super or Multi-Android groups");
+    ensure!(a_only() && !standalone::present("super")?, "capacity changes require A-only Raphael without physical super");
     let disks = disks()?;
     let tables = tables(&disks)?;
     verify_static_kernel(&disks, &tables)?;
@@ -401,7 +341,8 @@ pub(crate) fn pending(message: &bcb::Bcb) -> bool {
 }
 
 pub(crate) fn prepare_gpt_zip(dynamic: bool) -> Result<skyward_install::CheckGpt> {
-    ensure!(a_only() && !multi_system::layout_present()?, "GPT ZIPs require Raphael without physical super or Multi-Android groups");
+    ensure!(a_only() && !standalone::present("super")?, "GPT ZIPs require A-only Raphael without physical super");
+    multi_system::check_main(multi_system::MainAccess::ChangeLayout)?;
     let disks = disks()?;
     let original = tables(&disks)?;
     if !dynamic {
@@ -478,6 +419,7 @@ pub(crate) fn restore_stock(current: &skyward_config::DeviceConfig, bytes: u64, 
         verify_static_kernel(&disks, &original)?;
         return Ok(false);
     };
+    multi_system::check_main(multi_system::MainAccess::ChangeLayout)?;
     ensure!(raphael_layout::battery_ready()?, "at least 40% battery is required to restore the partition table");
     for (name, index) in [("misc", 0), ("cache", 0), ("metadata", 0), ("boot", 1), ("vbmeta", 1)] {
         disks[index].verify(&original[index], name)?;

@@ -94,7 +94,8 @@ impl Pages<'_> {
         if !prevent && !avb {
             return;
         }
-        let report = crate::recovery_protect::apply(prevent, avb);
+        let boot_blocker = if avb { self.main_system_blocker(crate::raphael_resize::multi_system::MainAccess::Boot) } else { None };
+        let report = crate::recovery_protect::apply(prevent, avb && boot_blocker.is_none());
         let lang = self.app.state.lang;
         let mut parts = Vec::new();
         if !report.recovery_patched.is_empty() {
@@ -128,6 +129,9 @@ impl Pages<'_> {
         if !report.errors.is_empty() {
             parts.push(report.errors.join("; "));
         }
+        if let Some(reason) = boot_blocker {
+            parts.push(reason);
+        }
         if parts.is_empty() {
             parts.push(lang.among(
                 "检测完成，无需修改。",
@@ -141,7 +145,8 @@ impl Pages<'_> {
 
     pub(super) fn auto_recovery_protect(&mut self) {
         let prevent = self.app.state.prevent_stock_recovery;
-        let avb = self.app.state.auto_disable_avb;
+        let avb = self.app.state.auto_disable_avb
+            && self.main_system_blocker(crate::raphael_resize::multi_system::MainAccess::Boot).is_none();
         if prevent || avb {
             let _ = crate::recovery_protect::apply(prevent, avb);
         }

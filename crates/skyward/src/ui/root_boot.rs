@@ -6,6 +6,7 @@ use super::ops::{MtpRelease, OpSpec};
 use super::storage::in_place;
 use super::{AutoPatchBaseline, Pages};
 use crate::partwork;
+use crate::raphael_resize::multi_system::{self, MainAccess};
 use anyhow::{ensure, Context, Result};
 use skyward_ui::app::{Effect, PartKind, Place, Screen, Target};
 
@@ -17,10 +18,14 @@ impl Pages<'_> {
     }
 
     pub(super) fn start_multi_android(&mut self, task: partwork::Task, now: u64) -> Result<()> {
+        use skyward_ui::app::MultiAndroidAction;
         let release_storage = !matches!(task, partwork::Task::UpdateMultiAndroid { .. });
-        let switch_after = match &task {
-            partwork::Task::InstallMultiAndroid { options, .. } | partwork::Task::UpdateMultiAndroid { options, .. } => options.activate,
-            _ => false,
+        let (action, switch_after) = match &task {
+            partwork::Task::InstallMultiAndroid { options, .. } => (MultiAndroidAction::Install, options.activate),
+            partwork::Task::UpdateMultiAndroid { options, .. } => (MultiAndroidAction::Update, options.activate),
+            partwork::Task::ManageMultiAndroid { delete, .. } =>
+                (if *delete { MultiAndroidAction::Delete } else { MultiAndroidAction::Switch }, !*delete),
+            _ => (MultiAndroidAction::Install, false),
         };
         if let Some(reason) = self.preflight_op(OpSpec {
             name: "multi-android",
@@ -35,7 +40,7 @@ impl Pages<'_> {
         }
         self.part_worker = Some(partwork::Worker::start(task)?);
         self.layout_restart_required = true;
-        self.app.multi_android_started(switch_after);
+        self.app.multi_android_started(action, switch_after);
         Ok(())
     }
     pub(super) fn start_post_install_patch(
@@ -208,6 +213,9 @@ impl Pages<'_> {
     }
 
     pub(super) fn launch_root_boot(&mut self, restore: bool, before_install: Option<[u8; 32]>, now: u64) -> Result<()> {
+        if let Some(reason) = self.main_system_blocker(MainAccess::Boot) {
+            anyhow::bail!("{reason}");
+        }
         if let Some(reason) = self.preflight_op(OpSpec {
             name: if restore { "root-boot-restore" } else { "root-boot-patch" },
             release_storage: false,
@@ -234,7 +242,7 @@ impl Pages<'_> {
 
     pub(super) fn boot_targets_told(&mut self, now: u64) {
         use crate::raphael_boot::Discovery;
-        if self.app.screen() != Screen::BootSwitch || !self.app.state.data.storage_open() {
+        if !matches!(self.app.screen(), Screen::BootSwitch | Screen::BootProfiles) || !self.app.state.data.storage_open() {
             self.boot_scanner = None;
             return;
         }
@@ -264,10 +272,13 @@ impl Pages<'_> {
 
     pub(super) fn switch_raphael_boot(&mut self, target: String, now: u64) -> Result<()> {
         let lang = self.app.state.lang;
-        ensure!(self.app.screen() == Screen::BootSwitch && crate::raphael_boot::supported(self.cfg),
+        ensure!(matches!(self.app.screen(), Screen::BootSwitch | Screen::BootProfiles) && crate::raphael_boot::supported(self.cfg),
             "{}", lang.among("当前无法切换目标系统。", "目前無法切換目標系統。", "Boot switching is not available now."));
         if !self.can_leave_for(Target::System, now)? {
             return Ok(());
+        }
+        if let Some(reason) = self.main_system_blocker(MainAccess::Boot) {
+            anyhow::bail!("{reason}");
         }
         if let Some(reason) = self.preflight_op(OpSpec {
             name: "boot-switch",
@@ -328,6 +339,16 @@ impl Pages<'_> {
     }
 
     pub(super) fn can_leave_for(&mut self, target: Target, now: u64) -> Result<bool> {
+        if self.app.state.multi_android.supported && target != Target::Recovery
+            && let Err(error) = multi_system::check_pending()
+        {
+            self.app.report(&format!("{error:#}"), now);
+            return Ok(false);
+        }
+        if target == Target::Fastboot && let Some(reason) = self.main_system_blocker(MainAccess::Boot) {
+            self.app.report(&reason, now);
+            return Ok(false);
+        }
         if self.cli_boot_profile.is_some() {
             self.app.report(self.raphael_partition_notice(), now);
             return Ok(false);

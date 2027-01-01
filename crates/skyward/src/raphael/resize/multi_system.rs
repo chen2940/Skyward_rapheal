@@ -1,217 +1,291 @@
-use super::{Disk, Gpt, a_only, disks, multi_android_layout, tables, verify_unchanged, wait_for_kernel, with_cache};
-use crate::raphael_gpt::{TransactionState, multi_android, transaction_state};
-use multi_android::Group;
+//! Multi-Android systems that live as files on the primary Data partition.
+//!
+//! The primary group keeps the phone's own partitions and partition table.
+//! Every other group is a set of areas, each a pinned file under
+//! `/data/skyward/systems/<letter>` whose blocks the first program maps as
+//! the group's partitions, plus the gzip-compressed boot images that start
+//! it through that program. Switching writes only boot, dtbo and vbmeta.
+
+use super::{multi_android_supported, with_cache};
+use crate::raphael::file_groups::{
+    BOOT_ROLES, BootFiles, BootImage, DATA_RESERVE, Deployment, FIRMWARE_ROLES, GIB, Hash, Layout, ROM_ROLES, System,
+    VERSION, boot_layout, check_live_boot, partition_hash, plan_layout, prepare_boot,
+};
+pub(crate) use crate::raphael::file_groups::MainAccess;
+use crate::raphael_gpt::multi_android::Group;
 use crate::{raphael_layout, standalone};
 use anyhow::{Context, Result, ensure};
+use flate2::Compression;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
-use skyward_block::{devnum, dm, erase, fstab, mount, probe, tools};
+use skyward_block::area::{self, Area, HEADER, MappedArea};
+use skyward_block::{dm, erase, fstab, mount, probe, tools};
 use skyward_install::package::MultiAndroidImages;
-use skyward_sys::{Power, bcb};
+use skyward_sys::bcb;
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
-use std::os::unix::{fs::{FileExt, OpenOptionsExt}, io::AsRawFd};
-use std::path::Path;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
 
-const ARGUMENT: &str = "--skyward-multi-android-pending-v2";
-const DEPLOYMENT: &str = ".skyward-multi-android-layout-v2";
-const JOURNAL: &str = ".skyward-multi-android-pending-v2";
+const ARGUMENT: &str = "--skyward-multi-android-pending-v3";
+const METADATA: &str = "/metadata";
+const DEPLOYMENT_DIR: &str = "/metadata/skyward";
+const DEPLOYMENT: &str = "multi-android.json";
+const MIRROR: &str = ".skyward-multi-android-v3";
+const JOURNAL: &str = ".skyward-multi-android-pending-v3";
+const PRIMARY_BOOT: &str = ".skyward-multi-android-primary-boot";
+const FOLDER: &str = "/data/skyward/systems";
 const CHUNK: usize = 1 << 20;
 const RECORD_LIMIT: u64 = 1 << 20;
-const BOOT_ROLES: [&str; 3] = ["boot", "dtbo", "vbmeta"];
-const ROM_ROLES: [&str; 3] = ["system", "vendor", "cust"];
 const ROM_PREFIX: usize = 8192 + 4;
-const ICE_TAIL: u64 = 16 << 10;
-const DATA_SNAPSHOT: &str = "skyward-multi-data";
-const DATA_COW: &str = ".skyward-multi-data-cow";
-const DATA_COW_DEFAULT: u64 = 128 << 20;
-const DATA_COW_MIN: u64 = 64 << 20;
-const DATA_COW_MAX: u64 = 192 << 20;
-const DATA_COW_RESERVE: u64 = 32 << 20;
-const DATA_SHRINK_HEADROOM: u64 = 512 << 20;
+/// Where the release packer keeps the first program in the recovery
+/// partition's free padding, past the boot image and its AVB metadata.
+const SHIM_OFFSET: u64 = 0x0340_0000;
+const SHIM_MAGIC: &[u8; 16] = b"SKYWARD-SHIM-V1\0";
+const SHIM_HEAD: u64 = 16 + 8 + 32;
+const SHIM_LIMIT: u64 = 32 << 20;
+const SCRIPT_NOTE: &str = "The ZIP's own installer will run against the new group. Its boot images are checked after it finishes.";
 
 pub(crate) enum InstallEvent {
     Progress(skyward_ui::app::MultiAndroidProgress),
     Output(String),
+    /// Shared firmware the ZIP installer changed, staged for review.
+    Firmware(Vec<skyward_ui::app::MultiAndroidFirmware>),
 }
 
-type Hash = [u8; 32];
-type SavedGpt = [Vec<u8>; 2];
-
-#[derive(Serialize, Deserialize)]
-struct Deployment {
-    stock: SavedGpt,
-    primary: SavedGpt,
-    systems: BTreeMap<Group, System>,
-    data_tail: u64,
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct System {
-    label: String,
-    hashes: Option<Vec<Hash>>,
+fn report_firmware(manifest: Option<super::firmware::Manifest>, report: &mut dyn FnMut(InstallEvent)) {
+    let Some(manifest) = manifest else { return };
+    report(InstallEvent::Firmware(manifest.entries.into_iter().map(|entry| skyward_ui::app::MultiAndroidFirmware {
+        name: entry.name, bytes: entry.bytes, boot_chain: entry.boot_chain,
+    }).collect()));
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 enum Change {
-    Install { target: Group, activate: bool },
     Activate { from: Group, to: Group },
-    Delete { target: Group },
 }
 
+/// What a switch left in cache before it touched the boot partitions.
 #[derive(Serialize, Deserialize)]
 struct Journal {
     change: Change,
-    from: SavedGpt,
-    to: SavedGpt,
+    /// The hash of each boot partition's whole content after the switch.
+    to_boot: Vec<Hash>,
+    /// The manifest as it stands once the switch is done.
     deployment: Deployment,
-    reclaimed: bool,
-    data_merge: Option<u64>,
-    #[serde(default)]
-    data_cow_bytes: Option<u64>,
 }
 
 struct BootPartition {
     name: &'static str,
-    lun: usize,
     bytes: u64,
-    relative: u64,
 }
 
-struct Layout {
-    stock: [Gpt; 2],
-    primary: [Gpt; 2],
-    boot: Vec<BootPartition>,
+fn gib(bytes: u64) -> f64 {
+    bytes as f64 / GIB as f64
 }
 
-fn same(left: &[Gpt; 2], right: &[Gpt; 2]) -> bool {
-    left.iter().zip(right).all(|(left, right)| left.same(right))
+fn random_id() -> [u8; 16] {
+    let mut id = [0u8; 16];
+    if let Ok(mut file) = File::open("/dev/urandom") {
+        let _ = file.read_exact(&mut id);
+    }
+    if id == [0; 16] {
+        let digest = Sha256::digest(format!("skyward-multi-android-{}", std::process::id()));
+        id.copy_from_slice(&digest[..16]);
+    }
+    id
 }
 
-impl Deployment {
-    fn layout(&self, disks: &[Disk; 2]) -> Result<Layout> {
-        let stock = read_saved(disks, &self.stock)?;
-        let primary = read_saved(disks, &self.primary)?;
-        let boot = boot_partitions(&stock)?;
-        let groups = multi_android::groups(&primary, Group::A, |_, _| Ok(()))?;
-        ensure!(groups.len() == self.systems.len(), "installed groups disagree with saved GPT");
-        for group in groups {
-            let slot = Group::try_from(group.slot).map_err(anyhow::Error::msg)?;
-            let system = self.systems.get(&slot).context("missing system record")?;
-            let (start, end) = primary[0].range(&slot.bank())?;
-            let bytes: u64 = boot.iter().map(|role| role.bytes).sum();
-            ensure!(bytes <= end - start, "boot images exceed snapshot partition");
-            ensure!(system.hashes.as_ref().is_none_or(|hashes| hashes.len() == boot.len()), "boot snapshot count disagrees with GPT");
+// ---- records -------------------------------------------------------------
+
+fn write_framed(path: &Path, bytes: &[u8]) -> Result<()> {
+    let directory = path.parent().context("a record needs a folder")?;
+    let mut file = tempfile::Builder::new().prefix(".skyward-multi-android-").tempfile_in(directory)?;
+    file.write_all(&Sha256::digest(bytes))?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
+fn replace_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    let directory = path.parent().context("a record needs a folder")?;
+    let mut file = tempfile::Builder::new().prefix(".skyward-multi-android-").tempfile_in(directory)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    File::open(directory)?.sync_all()?;
+    Ok(())
+}
+
+fn read_framed<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("open {}", path.display())),
+    };
+    ensure!(file.metadata()?.is_file(), "invalid multi-Android record {}", path.display());
+    let mut bytes = Vec::new();
+    file.take(RECORD_LIMIT + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() >= 32 && bytes.len() as u64 <= RECORD_LIMIT, "invalid multi-Android record size in {}", path.display());
+    let (hash, contents) = bytes.split_at(32);
+    ensure!(hash == &Sha256::digest(contents)[..], "multi-Android record checksum mismatch in {}", path.display());
+    Ok(Some(serde_json::from_slice(contents)?))
+}
+
+/// Do `work` on /metadata, mounted read-only where it is not mounted yet,
+/// and writable for the time of the work when asked.
+fn with_metadata<T>(write: bool, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    let at = Path::new(METADATA);
+    let mounted_here = !mount::is_mount_point(at)?;
+    if mounted_here {
+        mount::mount_ro(&standalone::device("metadata")?, at)?;
+    }
+    let restore_ro = write && mount::visible(at)?.is_some_and(|visible| visible.read_only);
+    if restore_ro && let Err(error) = mount::remount_writable(at, true) {
+        if mounted_here {
+            let _ = mount::umount(at);
         }
-        Ok(Layout { stock, primary, boot })
+        return Err(error);
     }
-
-    fn active(&self, layout: &Layout, live: &[Gpt; 2]) -> Result<Group> {
-        multi_android::active_group(&layout.primary, live, self.systems.keys().copied())
+    let result = work();
+    let mut cleanup = Ok(());
+    if restore_ro && let Err(error) = mount::remount_writable(at, false) {
+        cleanup = Err(error);
     }
-
-    fn hashes(&self, group: Group) -> Result<&[Hash]> {
-        self.systems.get(&group).and_then(|system| system.hashes.as_deref()).context("system boot images are incomplete")
-    }
-}
-
-fn read_saved(disks: &[Disk; 2], saved: &SavedGpt) -> Result<[Gpt; 2]> {
-    let get = |index: usize| Gpt::from_backup(&saved[index], disks[index].sector, disks[index].bytes);
-    Ok([get(0)?, get(1)?])
-}
-
-fn saved(tables: &[Gpt; 2]) -> SavedGpt {
-    tables.each_ref().map(|table| table.copy_bytes(false))
-}
-
-fn boot_partitions(stock: &[Gpt; 2]) -> Result<Vec<BootPartition>> {
-    let mut offset = 0u64;
-    let mut boot = Vec::new();
-    for name in BOOT_ROLES.into_iter().chain(multi_android::optional_boot()) {
-        let on_data = stock[0].contains(name)?;
-        let on_os = stock[1].contains(name)?;
-        ensure!(!(on_data && on_os), "duplicate boot partition {name}");
-        if !on_data && !on_os && !BOOT_ROLES.contains(&name) {
-            continue;
+    if mounted_here && let Err(error) = mount::umount(at) {
+        if cleanup.is_ok() {
+            cleanup = Err(error);
         }
-        let lun = usize::from(!on_data);
-        let (first, last) = stock[lun].range(name)?;
-        let bytes = last - first;
-        boot.push(BootPartition { name, lun, bytes, relative: offset });
-        offset = offset.checked_add(bytes).context("boot snapshot overflow")?;
     }
-    Ok(boot)
+    match result {
+        Ok(value) => {
+            cleanup?;
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = cleanup;
+            Err(error)
+        }
+    }
 }
 
-fn save(name: &str, value: &impl Serialize) -> Result<()> {
-    let bytes = serde_json::to_vec(value)?;
-    let hash = Sha256::digest(&bytes);
-    ensure!(bytes.len() as u64 + 32 <= RECORD_LIMIT, "multi-Android journal is too large");
-    with_cache(|directory| {
-        let mut file = tempfile::Builder::new().prefix(".skyward-multi-android-").tempfile_in(directory)?;
-        file.write_all(&hash)?;
-        file.write_all(&bytes)?;
-        file.as_file().sync_all()?;
-        file.persist(directory.join(name))?;
-        File::open(directory)?.sync_all()?;
-        Ok(())
-    })
+fn metadata_path() -> PathBuf {
+    Path::new(DEPLOYMENT_DIR).join(DEPLOYMENT)
 }
 
-fn load<T: DeserializeOwned>(name: &str) -> Result<Option<T>> {
-    with_cache(|directory| {
-        let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(directory.join(name)) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+fn check_manifest(deployment: &Deployment) -> Result<()> {
+    ensure!(deployment.version == VERSION, "unsupported multi-Android manifest version {}", deployment.version);
+    ensure!(deployment.systems.contains_key(&Group::A), "multi-Android manifest has no primary system");
+    ensure!(deployment.systems.contains_key(&deployment.active), "multi-Android manifest's active system is missing");
+    for (group, system) in &deployment.systems {
+        system.config(*group).with_context(|| format!("multi-Android group {}", group.letter()))?;
+        // The primary group has no areas to prepare and is always usable.
+        ensure!(system.ready || *group != deployment.active || *group == Group::A, "the active multi-Android group is not completely installed");
+        if *group != Group::A {
+            ensure!(system.boot.is_some(), "multi-Android group {} has no boot images", group.letter());
+        }
+    }
+    if let Some(hashes) = &deployment.boot_hashes {
+        ensure!(hashes.len() == BOOT_ROLES.len(), "multi-Android manifest has an invalid boot image record");
+    }
+    Ok(())
+}
+
+fn save_manifest(deployment: &Deployment) -> Result<()> {
+    check_manifest(deployment)?;
+    let bytes = serde_json::to_vec(deployment)?;
+    ensure!(bytes.len() as u64 + 32 <= RECORD_LIMIT, "multi-Android manifest is too large");
+    with_metadata(true, || {
+        fs::create_dir_all(DEPLOYMENT_DIR)?;
+        write_framed(&metadata_path(), &bytes)
+    }).context("save the multi-Android manifest on metadata")?;
+    if let Err(error) = with_cache(|directory| write_framed(&directory.join(MIRROR), &bytes)) {
+        let _ = skyward_sys::kmsg(&format!("multi-Android: could not mirror the manifest in cache: {error:#}"));
+    }
+    Ok(())
+}
+
+fn load_manifest() -> Result<Option<Deployment>> {
+    let metadata = if standalone::present("metadata")? {
+        with_metadata(false, || read_framed(&metadata_path()))
+    } else {
+        Ok(None)
+    };
+    match metadata {
+        Ok(Some(deployment)) => {
+            check_manifest(&deployment).context("multi-Android manifest")?;
+            Ok(Some(deployment))
+        }
+        // Metadata is readable and holds no manifest: no groups are set up.
+        Ok(None) => Ok(None),
+        Err(error) => match with_cache(|directory| read_framed(&directory.join(MIRROR))) {
+            Ok(Some(deployment)) => {
+                check_manifest(&deployment).context("multi-Android manifest in cache")?;
+                let _ = skyward_sys::kmsg(&format!("multi-Android: using the manifest kept in cache after: {error:#}"));
+                Ok(Some(deployment))
+            }
+            Ok(None) => Err(error).context("read the multi-Android manifest"),
+            Err(mirror) => Err(error).context(format!("read the multi-Android manifest (cache copy: {mirror:#})")),
+        },
+    }
+}
+
+fn remove_manifest() -> Result<()> {
+    with_metadata(true, || {
+        match fs::remove_file(metadata_path()) {
+            Ok(()) => File::open(DEPLOYMENT_DIR)?.sync_all()?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
-        };
-        ensure!(file.metadata()?.is_file(), "invalid multi-Android journal file");
-        let mut bytes = Vec::new();
-        file.take(RECORD_LIMIT + 1).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() >= 32 && bytes.len() as u64 <= RECORD_LIMIT, "invalid multi-Android journal size");
-        let (hash, contents) = bytes.split_at(32);
-        ensure!(hash == &Sha256::digest(contents)[..], "multi-Android journal checksum mismatch");
-        Ok(Some(serde_json::from_slice(contents)?))
-    })
-}
-
-fn remove(name: &str) -> Result<()> {
+        }
+        Ok(())
+    })?;
     with_cache(|directory| {
-        match fs::remove_file(directory.join(name)) {
+        remove_folder(&directory.join(PRIMARY_BOOT))?;
+        match fs::remove_file(directory.join(MIRROR)) {
             Ok(()) => File::open(directory)?.sync_all()?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
         Ok(())
     })
 }
 
-pub(crate) fn pending(message: &bcb::Bcb) -> bool {
-    message.args.iter().any(|arg| arg == ARGUMENT)
+fn journal_image(index: usize) -> String {
+    format!("{JOURNAL}.boot{index}")
 }
 
-pub(crate) fn layout_present() -> Result<bool> {
-    Ok(standalone::present(&Group::A.bank())? || standalone::present("skyward_txn")?)
+fn load_journal() -> Result<Option<Journal>> {
+    with_cache(|directory| read_framed(&directory.join(JOURNAL)))
 }
 
-pub(crate) fn verified_layout() -> Result<bool> {
-    if !standalone::present(&Group::A.bank())? { return Ok(false); }
-    let Some(deployment) = load::<Deployment>(DEPLOYMENT)? else { return Ok(false); };
-    let disks = disks()?;
-    let live = tables(&disks)?;
-    let layout = deployment.layout(&disks)?;
-    let active = deployment.active(&layout, &live)?;
-    verified_groups(&disks, &live, active)?;
-    verify_unchanged(&disks, &live)?;
-    Ok(true)
+fn clear_journal() -> Result<()> {
+    with_cache(|directory| {
+        let mut removed = false;
+        let names = std::iter::once(JOURNAL.to_string()).chain((0..BOOT_ROLES.len()).map(journal_image));
+        for name in names {
+            match fs::remove_file(directory.join(&name)) {
+                Ok(()) => removed = true,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        if removed {
+            File::open(directory)?.sync_all()?;
+        }
+        Ok(())
+    })
 }
 
-fn arm(journal: &Journal) -> Result<()> {
+fn arm() -> Result<()> {
     let misc = bcb::misc();
     let previous = bcb::read(&misc)?;
     ensure!(previous.command.is_empty() && previous.args.is_empty(), "another boot request is pending");
-    save(JOURNAL, journal)?;
     let request = bcb::Bcb { command: "boot-recovery".into(), args: vec![ARGUMENT.into()] };
     bcb::write(&misc, &request)?;
     ensure!(bcb::read(&misc)? == request, "could not verify the recovery boot request");
@@ -220,253 +294,113 @@ fn arm(journal: &Journal) -> Result<()> {
 
 fn disarm() -> Result<()> {
     bcb::clear(&bcb::misc())?;
-    remove(JOURNAL)
+    clear_journal()
 }
 
-fn run_fsck(device: &Path) -> Result<()> {
-    let check = tools::find("e2fsck")?;
-    let result = check.run(&["-fn".into(), "-E".into(), "no_optimize_extents".into(), tools::path(device)?])?;
-    ensure!(result.status == 0, "userdata check failed (exit {}): {}", result.status, result.said.trim());
-    Ok(())
+pub(crate) fn pending(message: &bcb::Bcb) -> bool {
+    message.args.iter().any(|arg| arg == ARGUMENT)
 }
 
-fn prepare_resize(device: &Path) -> Result<()> {
-    let e2fsck = tools::find("e2fsck")?;
-    let path = tools::path(device)?;
-    let preen = e2fsck.run(&["-fp".into(), "-E".into(), "no_optimize_extents".into(), path.clone()])?;
-    if matches!(preen.status, 0 | 1) {
-        return Ok(());
-    }
-    ensure!(preen.status == 4, "userdata preen failed (exit {}): {}", preen.status, preen.said.trim());
-    let repair = e2fsck.run(&["-fy".into(), "-E".into(), "no_optimize_extents".into(), path])?;
-    ensure!(matches!(repair.status, 0 | 1), "userdata repair failed (exit {}): {}", repair.status, repair.said.trim());
-    Ok(())
-}
-
-fn shrink(device: &Path, bytes: u64, report: &mut dyn FnMut(InstallEvent)) -> Result<()> {
-    let actual = probe::ext4_size(device, 0)?.context("userdata is not directly readable ext4")?;
-    if actual > bytes {
-        prepare_resize(device)?;
-        let result = tools::find("resize2fs")?.run(&[tools::path(device)?, format!("{}K", bytes / 1024)])?;
-        ensure!(result.status == 0, "resize2fs failed (exit {}): {}", result.status, result.said.trim());
-        report(InstallEvent::Output(result.said));
-        run_fsck(device)?;
-    }
-    ensure!(probe::ext4_size(device, 0)?.is_some_and(|size| size <= bytes), "userdata extends past its planned GPT boundary");
-    Ok(())
-}
-
-fn check_data(device: &Path) -> Result<u64> {
-    let actual = probe::ext4_size(device, 0)?.context("userdata has no directly readable ext4 filesystem")?;
-    let capacity = skyward_block::size_bytes(device)?;
-    let tail = capacity.checked_sub(actual).context("ext4 extends beyond the userdata partition")?;
-    let entries = skyward_block::fstab::read("/data")?;
-    ensure!(entries.iter().any(|entry| entry.filesystem == "ext4" && Path::new(&entry.device).file_name() == Some("userdata".as_ref())),
-        "userdata has no compatible installed ext4 fstab entry");
-    let flags: Vec<_> = entries.iter().filter(|entry| entry.filesystem == "ext4").flat_map(|entry| &entry.extras).filter(|extra| {
-        ["encryptable", "forceencrypt", "forcefdeorfbe", "fileencryption", "metadata_encryption", "keydirectory", "length"]
-            .iter().any(|key| extra.split('=').next() == Some(*key))
-    }).map(String::as_str).collect();
-    let encrypted = probe::ext4_has_file_encryption(device)?;
-    let ice = flags.iter().any(|flag| matches!(*flag, "fileencryption=ice" | "fileencryption=ice,wrappedkey"))
-        && flags.iter().all(|flag| matches!(*flag, "fileencryption=ice" | "fileencryption=ice,wrappedkey" | "length=-16384"));
-    if ice && encrypted && tail == ICE_TAIL {
-        super::ice_ext4::Filesystem::open(device)?;
-        ensure!(dm::target_version("snapshot")?.is_some() && dm::target_version("snapshot-merge")?.is_some(),
-            "legacy ICE resize requires persistent snapshot support in recovery");
-    } else if !flags.is_empty() || encrypted || tail != 0 {
-        let mut reasons = Vec::new();
-        if !flags.is_empty() {
-            reasons.push(format!("fstab declares {}", flags.join(", ")));
-        }
-        if encrypted {
-            reasons.push("ext4 has the fscrypt encryption feature".into());
-        }
-        if tail != 0 {
-            reasons.push(format!("{tail} bytes remain outside ext4"));
-        }
-        anyhow::bail!("offline shrink is unsupported ({})", reasons.join(", "));
-    }
-    for tool in ["resize2fs", "e2fsck", "mke2fs"] {
-        ensure!(tools::find(tool)?.libraries.is_empty(), "{tool} must be available in the recovery ramdisk");
-    }
-    Ok(tail)
-}
-
-fn with_data_snapshot<T>(data: &Path, cow: &Path, cow_bytes: u64, merge: bool, action: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
-    ensure!(dm::status(DATA_SNAPSHOT)?.is_none(), "a primary Data snapshot is already active");
-    ensure!(mount::points_of(devnum(data)?)?.is_empty(), "unmount primary Data before resizing");
-    let base = devnum(data)?;
-    let sectors = skyward_block::size_bytes(data)? / 512;
-    let loop_device = skyward_block::loopdev::attach_rw(cow, 0, cow_bytes)?;
-    let result = (|| {
-        let target = dm::Target::Snapshot { sectors, base, cow: devnum(&loop_device)?, merge, overflow: false };
-        let path = dm::create(DATA_SNAPSHOT, &[target], false)?;
-        let result = action(&path);
-        let removed = dm::remove(DATA_SNAPSHOT);
-        match result {
-            Ok(value) => { removed?; Ok(value) }
-            Err(error) => { removed?; Err(error) }
-        }
-    })();
-    let detached = skyward_block::loopdev::detach(&loop_device);
-    match result {
-        Ok(value) => { detached?; Ok(value) }
-        Err(error) => { detached?; Err(error) }
-    }
-}
-
-fn snapshot_usage() -> Result<(u64, u64)> {
-    let table = dm::table_status(DATA_SNAPSHOT)?;
-    let [target] = table.as_slice() else { anyhow::bail!("unexpected primary Data snapshot table") };
-    let mut words = target.text.split_whitespace();
-    let (allocated, capacity) = words.next().and_then(|usage| usage.split_once('/'))
-        .with_context(|| format!("primary Data snapshot is unusable ({})", target.text))?;
-    let allocated = allocated.parse::<u64>()?;
-    let capacity = capacity.parse::<u64>()?;
-    let metadata = words.next().context("missing primary Data snapshot metadata size")?.parse::<u64>()?;
-    ensure!(metadata != 0 && metadata <= allocated && allocated <= capacity && words.next().is_none(),
-        "invalid primary Data snapshot usage");
-    Ok((allocated, metadata))
-}
-
-fn finish_data_merge(data: &Path, journal: &mut Journal) -> Result<()> {
-    let Some(expected) = journal.data_merge else { return Ok(()) };
-    let cow_bytes = journal.data_cow_bytes.unwrap_or(DATA_COW_DEFAULT);
-    with_cache(|directory| {
-        let cow = directory.join(DATA_COW);
-        let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(&cow)?;
-        ensure!(file.metadata()?.is_file() && file.metadata()?.len() == cow_bytes,
-            "primary Data snapshot backing has changed");
-        with_data_snapshot(data, &cow, cow_bytes, true, |path| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
-            loop {
-                let (allocated, metadata) = snapshot_usage()?;
-                if allocated == metadata {
-                    File::open(path)?.sync_all()?;
-                    return Ok(());
-                }
-                ensure!(std::time::Instant::now() < deadline, "primary Data snapshot merge is still pending");
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-        })?;
-        sync_image(&File::open(data)?, 0, skyward_block::size_bytes(data)?)?;
-        ensure!(probe::ext4_size(data, 0)? == Some(expected), "merged primary Data does not match the verified size");
-        run_fsck(data)?;
-        journal.data_merge = None;
-        journal.data_cow_bytes = None;
-        save(JOURNAL, journal)?;
-        fs::remove_file(cow)?;
-        File::open(directory)?.sync_all()?;
-        Ok(())
-    })
-}
-
-fn resize_ice(
-    data: &Path, journal: &mut Journal, old_limit: u64, new_limit: u64, report: &mut dyn FnMut(InstallEvent),
-) -> Result<()> {
-    let tail = journal.deployment.data_tail;
-    let expected = new_limit.checked_sub(tail).context("primary Data is too short")?;
-    let old_end = old_limit.checked_sub(tail).context("primary Data is too short")?;
-    let device_bytes = skyward_block::size_bytes(data)?;
-    ensure!(tail == ICE_TAIL && old_limit <= device_bytes && new_limit <= device_bytes && expected.is_multiple_of(4096),
-        "invalid legacy ICE resize boundaries");
-    ensure!(probe::ext4_size(data, 0)? == Some(old_end), "primary ICE Data size or tail changed");
-    let mut footer = vec![0; tail as usize];
-    File::open(data)?.read_exact_at(&mut footer, old_end)?;
-    with_cache(|directory| {
-        let cow = directory.join(DATA_COW);
-        match fs::remove_file(&cow) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        let available = mount::space(directory)?.available.saturating_sub(DATA_COW_RESERVE);
-        let cow_bytes = (available.min(DATA_COW_MAX) / (1 << 20)) * (1 << 20);
-        ensure!(cow_bytes >= DATA_COW_MIN,
-            "not enough free space in /cache for legacy ICE resize snapshot (need at least {} MiB)", DATA_COW_MIN >> 20);
-        let file = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&cow)?;
-        let allocated = unsafe { libc::posix_fallocate(file.as_raw_fd(), 0, cow_bytes as libc::off_t) };
-        ensure!(allocated == 0, "reserve primary Data snapshot in cache: {}", io::Error::from_raw_os_error(allocated));
-        let resized = with_data_snapshot(data, &cow, cow_bytes, false, |path| {
-            prepare_resize(path)?;
-            run_fsck(path)?;
-            let identity = super::ice_ext4::Filesystem::open(path)?.identity()?;
-            let result = tools::find("resize2fs")?.run(&[tools::path(path)?, format!("{}K", expected / 1024)])?;
-            ensure!(result.status == 0, "legacy ICE resize failed (exit {}): {}", result.status, result.said.trim());
-            report(InstallEvent::Output(result.said));
-            ensure!(probe::ext4_size(path, 0)? == Some(expected), "legacy ICE resize did not reach the planned boundary");
-            run_fsck(path)?;
-            ensure!(super::ice_ext4::Filesystem::open(path)?.identity()? == identity,
-                "resize changed legacy ICE file placement or encryption policies; no changes were committed");
-            let snapshot = OpenOptions::new().write(true).open(path)?;
-            snapshot.write_all_at(&footer, expected)?;
-            snapshot.sync_all()?;
-            snapshot_usage()?;
-            Ok(())
-        });
-        if let Err(error) = resized {
-            fs::remove_file(&cow)?;
-            return Err(error);
-        }
-        file.sync_all()?;
-        File::open(directory)?.sync_all()?;
-        journal.data_merge = Some(expected);
-        journal.data_cow_bytes = Some(cow_bytes);
-        save(JOURNAL, journal)?;
-        Ok(())
-    })?;
-    finish_data_merge(data, journal)?;
-    let mut readback = vec![0; footer.len()];
-    File::open(data)?.read_exact_at(&mut readback, expected)?;
-    ensure!(readback == footer, "primary ICE Data tail failed verification");
-    Ok(())
-}
-
-fn grow_primary(device: &Path) -> Result<()> {
-    let actual = probe::ext4_size(device, 0)?.context("userdata is not directly readable ext4")?;
-    let capacity = skyward_block::size_bytes(device)?;
-    ensure!(actual <= capacity, "userdata exceeds its recovered GPT partition");
-    if actual < capacity {
-        run_fsck(device)?;
-        prepare_resize(device)?;
-        let result = tools::find("resize2fs")?.run(&[tools::path(device)?])?;
-        ensure!(result.status == 0, "could not re-expand userdata (exit {}): {}", result.status, result.said.trim());
-        run_fsck(device)?;
-    }
-    Ok(())
-}
-
-fn release(cfg: &skyward_config::DeviceConfig) -> Result<()> {
-    ensure!(a_only() && cfg.raphael_image() && cfg.device.codename == "raphael", "multi-Android requires A-only Raphael");
-    ensure!(raphael_layout::battery_ready()?, "at least 40% battery is required");
-    if cfg.raphael_retrofit {
-        crate::retrofit::release_for_install()?;
-        if standalone::present("cust")? {
-            let cust = standalone::device("cust")?;
-            crate::raphael_unmount::release_physical("cust", devnum(&cust)?, None)?;
-        }
-    } else {
-        standalone::release_for_multi_android()?;
-    }
-    crate::raphael_unmount::release_data()?;
-    for name in ["metadata", "cache"] {
+fn legacy_layout_present() -> Result<bool> {
+    for name in ["bootimg_a", "bootimg_b", "system_a", "system_b", "userdata_a", "userdata_b", "metadata_a", "metadata_b", "skyward_txn"] {
         if standalone::present(name)? {
-            let device = standalone::device(name)?;
-            crate::raphael_unmount::release_physical(name, devnum(&device)?, None)?;
+            return Ok(true);
         }
     }
+    Ok(false)
+}
+
+pub(crate) fn check_pending() -> Result<()> {
+    ensure!(!pending(&bcb::read(&bcb::misc())?), "a multi-Android switch is pending; restart Recovery");
     Ok(())
+}
+
+pub(crate) fn check_main(access: MainAccess) -> Result<()> {
+    check_pending()?;
+    let active = load_manifest()?.filter(|deployment| deployment.secondary_count() != 0).map(|deployment| deployment.active);
+    access.check(active)
+}
+
+// ---- primary Data and the partition layout -------------------------------
+
+fn free_data() -> Result<u64> {
+    Ok(mount::space(Path::new("/data"))?.available)
+}
+
+fn check_data() -> Result<()> {
+    let visible = mount::visible(Path::new("/data"))?.context("Data is not open; unlock internal storage first")?;
+    ensure!(visible.root == Path::new("/") && !visible.read_only && matches!(visible.filesystem.as_str(), "ext4" | "f2fs"),
+        "multi-Android needs primary Data mounted writable as ext4 or f2fs");
+    let entries = fstab::read("/data")?;
+    ensure!(!entries.is_empty(), "the ROM's fstab does not describe /data");
+    ensure!(skyward_crypto::encryption::whole(&entries)?.is_none(), "multi-Android does not support metadata-encrypted Data");
+    ensure!(standalone::present("metadata")?, "multi-Android needs the metadata partition");
+    ensure!(!legacy_layout_present()?, "an older partition-group multi-Android layout is present; restore the stock partition table before using file-backed groups");
+    Ok(())
+}
+
+fn primary_sizes(firmware: &[String]) -> Result<BTreeMap<String, u64>> {
+    let mut sizes = BTreeMap::new();
+    for role in ["system", "vendor", "cust", "metadata"].into_iter().chain(firmware.iter().map(String::as_str)) {
+        if standalone::present(role)? {
+            let device = standalone::device(role)?;
+            sizes.insert(role.to_string(), skyward_block::size_bytes(&device)?);
+        }
+    }
+    for role in ["system", "vendor", "metadata"] {
+        ensure!(sizes.contains_key(role), "the primary layout has no {role} partition");
+    }
+    Ok(sizes)
+}
+
+fn present_firmware() -> Result<Vec<String>> {
+    let mut roles = Vec::new();
+    for role in FIRMWARE_ROLES {
+        if standalone::present(role)? {
+            roles.push(role.to_string());
+        }
+    }
+    Ok(roles)
+}
+
+fn group_folder(group: Group) -> PathBuf {
+    Path::new(FOLDER).join(group.letter().to_string())
+}
+
+fn remove_folder(path: &Path) -> Result<()> {
+    match fs::remove_dir_all(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("remove {}", path.display())),
+    }
+}
+
+// ---- boot partitions and images ------------------------------------------
+
+fn boot_partitions() -> Result<Vec<BootPartition>> {
+    BOOT_ROLES.iter().map(|name| {
+        let device = standalone::device(name).with_context(|| format!("the {name} partition is missing"))?;
+        let bytes = skyward_block::size_bytes(&device)?;
+        ensure!(bytes >= 256 && bytes.is_multiple_of(512), "the {name} partition has an invalid size");
+        Ok(BootPartition { name, bytes })
+    }).collect()
+}
+
+fn open_boot_partitions(write: bool) -> Result<Vec<File>> {
+    BOOT_ROLES.iter().map(|name| {
+        let device = standalone::device(name).with_context(|| format!("the {name} partition is missing"))?;
+        if write {
+            raphael_layout::claim(&device).with_context(|| format!("claim {name}"))
+        } else {
+            // by-name entries are symlinks to the partition node.
+            File::open(&device).with_context(|| format!("open {name}"))
+        }
+    }).collect()
 }
 
 fn digest(file: &File, offset: u64, length: u64) -> Result<Hash> {
     let mut hash = Sha256::new();
     let mut bytes = vec![0; CHUNK];
-    hash_extent(file, offset, length, &mut bytes, &mut hash)?;
-    Ok(hash.finalize().into())
-}
-
-fn hash_extent(file: &File, offset: u64, length: u64, bytes: &mut [u8], hash: &mut Sha256) -> Result<()> {
     let mut at = 0;
     while at < length {
         let count = (length - at).min(bytes.len() as u64) as usize;
@@ -474,16 +408,18 @@ fn hash_extent(file: &File, offset: u64, length: u64, bytes: &mut [u8], hash: &m
         hash.update(&bytes[..count]);
         at += count as u64;
     }
-    Ok(())
+    Ok(hash.finalize().into())
 }
 
 fn sync_image(file: &File, offset: u64, capacity: u64) -> Result<()> {
     file.sync_all()?;
     let status = unsafe { libc::posix_fadvise(file.as_raw_fd(), offset as libc::off_t, capacity as libc::off_t, libc::POSIX_FADV_DONTNEED) };
-    ensure!(status == 0, "drop cached pages before image readback: {}", std::io::Error::from_raw_os_error(status));
+    ensure!(status == 0, "drop cached pages before image readback: {}", io::Error::from_raw_os_error(status));
     Ok(())
 }
 
+/// Writes `bytes` of `source` at `offset`, pads the rest of `capacity` with
+/// zeros, and reads the whole range back.
 fn write_image(source: &mut dyn Read, bytes: u64, file: &File, offset: u64, capacity: u64) -> Result<Hash> {
     ensure!(bytes <= capacity, "image exceeds its physical partition");
     let mut hash = Sha256::new();
@@ -544,243 +480,290 @@ fn write_transfer(source: &mut dyn Read, ranges: &[(u64, u64)], file: &File, off
     }
     sync_image(file, offset, capacity)?;
     let mut readback = Sha256::new();
+    let mut bytes = vec![0; CHUNK];
     for &(start, end) in ranges.iter().chain(&gaps) {
-        hash_extent(file, offset + start, end - start, &mut buffer, &mut readback)?;
+        let mut at = 0;
+        while at < end - start {
+            let count = (end - start - at).min(bytes.len() as u64) as usize;
+            file.read_exact_at(&mut bytes[..count], offset + start + at)?;
+            readback.update(&bytes[..count]);
+            at += count as u64;
+        }
     }
     ensure!(readback.finalize() == hash.finalize(), "static OTA image failed readback verification");
     Ok(())
 }
 
-fn wipe_range(file: &File, start: u64, end: u64) -> Result<()> {
-    let length = end.checked_sub(start).context("invalid wipe range")?;
-    ensure!(length >= CHUNK as u64 * 2, "partition too short to initialize");
-    let range = [start, length];
-    ensure!(unsafe { libc::ioctl(file.as_raw_fd(), 0x1277, range.as_ptr()) } == 0,
-        "discard new partition: {}", std::io::Error::last_os_error());
+fn zero_range(file: &File, offset: u64, capacity: u64) -> Result<()> {
     let zeros = vec![0; CHUNK];
-    file.write_all_at(&zeros, start)?;
-    file.write_all_at(&zeros, end - CHUNK as u64)?;
-    file.sync_all()?;
+    let mut at = 0;
+    while at < capacity {
+        let count = (capacity - at).min(zeros.len() as u64) as usize;
+        file.write_all_at(&zeros[..count], offset + at)?;
+        at += count as u64;
+    }
+    sync_image(file, offset, capacity)
+}
+
+/// The first program that lays a secondary group's areas out, kept by the
+/// release packer in the recovery partition's padding.
+fn shim() -> Result<Vec<u8>> {
+    let device = standalone::device("recovery")?;
+    let size = skyward_block::size_bytes(&device)?;
+    ensure!(size >= SHIM_OFFSET + SHIM_HEAD, "the recovery partition is too small to hold the first program");
+    let file = File::open(&device).with_context(|| format!("open {}", device.display()))?;
+    let mut head = [0u8; SHIM_HEAD as usize];
+    file.read_exact_at(&mut head, SHIM_OFFSET).context("read the first program from the recovery partition")?;
+    ensure!(&head[..16] == SHIM_MAGIC, "this Recovery image carries no multi-Android first program; build it with the release packer");
+    let length = u64::from_le_bytes(head[16..24].try_into().expect("8 bytes"));
+    ensure!(length > 0 && length <= SHIM_LIMIT && SHIM_OFFSET + SHIM_HEAD + length <= size,
+        "the recovery partition's first program has an invalid length");
+    let mut bytes = vec![0u8; length as usize];
+    file.read_exact_at(&mut bytes, SHIM_OFFSET + SHIM_HEAD).context("read the first program from the recovery partition")?;
+    ensure!(Sha256::digest(&bytes)[..] == head[24..56], "the recovery partition's first program is damaged");
+    Ok(bytes)
+}
+
+fn store_boot_file(folder: &Path, role: &str, raw: &[u8]) -> Result<BootImage> {
+    let path = folder.join(format!("{role}.img.gz"));
+    let mut gz = Vec::new();
+    {
+        let mut encoder = GzEncoder::new(&mut gz, Compression::new(6));
+        encoder.write_all(raw)?;
+        encoder.finish()?;
+    }
+    replace_file(&path, &gz)?;
+    Ok(BootImage { raw_sha: Sha256::digest(raw).into(), gz_sha: Sha256::digest(&gz).into(), raw_len: raw.len() as u64 })
+}
+
+fn load_boot_gzip(folder: &Path, role: &str, image: &BootImage) -> Result<Vec<u8>> {
+    let path = folder.join(format!("{role}.img.gz"));
+    let gz = fs::read(&path).with_context(|| format!("read {}", path.display()))?;
+    ensure!(Sha256::digest(&gz)[..] == image.gz_sha, "{} is damaged", path.display());
+    Ok(gz)
+}
+
+fn load_boot_image(folder: &Path, role: &str, image: &BootImage) -> Result<Vec<u8>> {
+    let gz = load_boot_gzip(folder, role, image)?;
+    let mut raw = Vec::with_capacity(image.raw_len as usize);
+    GzDecoder::new(&gz[..]).read_to_end(&mut raw).with_context(|| format!("unpack {role} image"))?;
+    ensure!(raw.len() as u64 == image.raw_len && Sha256::digest(&raw)[..] == image.raw_sha, "the saved {role} image is damaged");
+    Ok(raw)
+}
+
+fn store_boot_set(folder: &Path, system: &mut System, raws: &[Vec<u8>]) -> Result<()> {
+    let mut saved = Vec::new();
+    for (role, raw) in BOOT_ROLES.iter().zip(raws) {
+        saved.push(store_boot_file(folder, role, raw).with_context(|| format!("save the group's {role} image"))?);
+    }
+    system.boot = Some(BootFiles { boot: saved[0].clone(), dtbo: saved[1].clone(), vbmeta: saved[2].clone() });
     Ok(())
 }
 
-fn checked_boot_header(name: &str, source: &mut dyn Read, bytes: u64, primary: &File) -> Result<Vec<u8>> {
-    let magic: &[u8] = match name {
-        "boot" | "init_boot" => b"ANDROID!",
-        "vendor_boot" => b"VNDRBOOT",
-        "dtbo" => &[0xd7, 0xb7, 0xab, 0x1e],
-        _ => b"AVB0",
-    };
-    ensure!(bytes >= 256, "truncated {name} image");
-    let mut header = vec![0; 256];
-    source.read_exact(&mut header)?;
-    ensure!(header.starts_with(magic), "unrecognized {name} image");
-    if name.starts_with("vbmeta") {
-        let mut original = [0; 256];
-        primary.read_exact_at(&mut original, 0)?;
-        ensure!(original.starts_with(magic), "unrecognized primary {name}");
-        for (system, image) in [("secondary ROM", header.as_slice()), ("primary system", original.as_slice())] {
-            let flags = u32::from_be_bytes(image[120..124].try_into()?);
-            ensure!(flags == 0, "{system} {name} has unsupported AVB flags ({flags:#x})");
-            ensure!(image[28..32] != [0; 4], "{system} {name} is unsigned");
-        }
-        ensure!(header[112..120] == original[112..120] && header[124..128] == original[124..128],
-            "{name} rollback index or location differs between ROMs");
+/// The images that start `group`: the primary's saved images as they are,
+/// or a secondary's own images with the first program and the group's
+/// layout put into them.
+fn read_boot_set(folder: &Path, files: &BootFiles) -> Result<[Vec<u8>; 3]> {
+    let mut raw: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for (index, role) in BOOT_ROLES.iter().enumerate() {
+        raw[index] = load_boot_image(folder, role, files.get(role).context("missing boot image record")?)
+            .with_context(|| format!("load the group's {role} image"))?;
     }
-    Ok(header)
+    Ok(raw)
 }
 
-fn apply_gpt(disks: &[Disk; 2], from: &[Gpt; 2], to: &[Gpt; 2]) -> Result<()> {
-    for index in [1, 0] {
-        to[index].write_from(&disks[index].open(true)?, &from[index])?;
+fn mirror_primary_boot(cache: &Path, data: &Path, files: &BootFiles) -> Result<()> {
+    let mirror = cache.join(PRIMARY_BOOT);
+    fs::create_dir_all(&mirror)?;
+    for role in BOOT_ROLES {
+        let image = files.get(role).context("missing primary boot image record")?;
+        let compressed = load_boot_gzip(data, role, image)?;
+        replace_file(&mirror.join(format!("{role}.img.gz")), &compressed)?;
     }
+    File::open(cache)?.sync_all()?;
     Ok(())
 }
 
-fn verify_rom(
-    retrofit: bool,
-    mut read: impl FnMut(usize, u64, &mut [u8]) -> Result<()>,
-    capacities: [u64; 3],
-) -> Result<()> {
-    if retrofit {
-        let metadata = skyward_lp::read_with(|offset, length| {
-            ensure!(offset.checked_add(length as u64).is_some_and(|last| last <= capacities[0]), "LP metadata is outside system");
-            let mut bytes = vec![0; length];
-            read(0, offset, &mut bytes)?;
-            Ok(bytes)
-        }, 0)?;
-        let names = skyward_lp::raphael::installed_backing_names(&metadata)?;
-        skyward_lp::raphael::validate_installed(&metadata, &capacities[..names.len()])?;
-    } else {
-        for (index, (name, limit)) in ROM_ROLES.into_iter().zip(capacities).take(2).enumerate() {
-            let mut header = [0; ROM_PREFIX];
-            read(index, 0, &mut header)?;
-            check_static_image(name, &header, limit)?;
-        }
+fn read_primary_boot_from_data(folder: &Path, files: &BootFiles) -> Result<[Vec<u8>; 3]> {
+    let data = Path::new("/data");
+    if mount::is_mount_point(data)? {
+        return read_boot_set(folder, files);
     }
-    Ok(())
-}
-
-fn check_static_image(name: &str, header: &[u8; ROM_PREFIX], limit: u64) -> Result<()> {
-    ensure!(!standalone::has_lp_geometry(io::Cursor::new(header))?, "static {name} contains LP geometry");
-    let filesystem = probe::android_filesystem(header[1024..4096].try_into()?)?;
-    ensure!(filesystem.is_some_and(|(filesystem, bytes)| standalone::allows_physical_filesystem(true, name, filesystem) && bytes <= limit),
-        "{name} has no supported static filesystem fitting its {limit}-byte image");
-    Ok(())
-}
-
-fn with_partition_slice<T>(name: &str, parent: &Path, range: (u64, u64), readonly: bool, action: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
-    let (start, end) = range;
-    ensure!(start < end && start.is_multiple_of(512) && end.is_multiple_of(512), "invalid secondary partition slice");
-    ensure!(end <= skyward_block::size_bytes(parent)?, "secondary partition slice exceeds its backing device");
-    let target = dm::Target::Linear { sectors: (end - start) / 512, device: devnum(parent)?, offset: start / 512 };
-    let path = dm::create(name, &[target], readonly)?;
-    let result = (|| {
-        ensure!(skyward_block::size_bytes(&path)? == end - start && dm::readonly(name)? == readonly,
-            "unexpected secondary partition slice geometry or permissions");
-        action(&path)
-    })();
-    let closed = dm::remove(name).with_context(|| format!("release secondary partition slice {name}"));
-    match (result, closed) {
-        (Ok(value), Ok(())) => Ok(value),
-        (Err(error), Err(cleanup)) => Err(error.context(format!("{cleanup:#}"))),
-        (Err(error), _) | (_, Err(error)) => Err(error),
+    let source = standalone::device("userdata")?;
+    let temporary = tempfile::Builder::new().prefix("skyward-primary-boot.").tempdir_in("/tmp")?;
+    let saved = temporary.path().join(folder.strip_prefix(data)?);
+    mount::mount_ro(&source, temporary.path()).context("open the filesystem containing the primary boot backup")?;
+    let images = read_boot_set(&saved, files);
+    let unmounted = mount::umount(temporary.path());
+    if unmounted.is_err() {
+        let _ = mount::umount_detach(temporary.path());
     }
+    let images = images?;
+    unmounted?;
+    Ok(images)
 }
 
-fn inspect_static_partition<T>(device: &Path, role: &str, action: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
-    let directory = tempfile::Builder::new().prefix("multi-android-rom-").tempdir_in(skyward_sys::RUN)?;
-    let root = directory.path();
-    let size = skyward_block::size_bytes(device)?;
-    let (filesystem, options) = standalone::physical_mount(true, role, File::open(device)?, size)?;
-    let options = options.iter().copied().chain(["noexec"]).map(String::from).collect::<Vec<_>>();
-    ensure!(options.iter().any(|option| option == "ro"), "multi-Android ROM inspection requires a read-only mount");
-    mount::mount(device, root, filesystem, &options)?;
-    let result = action(root);
-    if let Err(error) = mount::umount(root) {
-        let _ = directory.keep();
-        return Err(error);
-    }
-    result
-}
-
-fn has_recovery_restore_files(group: Group) -> Result<bool> {
-    let name = group.parked_name("system");
-    let device = standalone::device(&name)?;
-    if standalone::has_lp_geometry(File::open(&device)?)? {
-        return Ok(false);
-    }
-    inspect_static_partition(&device, "system", |root| {
-        Ok([root.to_owned(), root.join("system")].iter().any(|system| {
-            system.symlink_metadata().is_ok_and(|info| info.is_dir())
-                && system.join("bin").symlink_metadata().is_ok_and(|info| info.is_dir())
-                && system.join("bin/install-recovery.sh").symlink_metadata().is_ok_and(|info| info.is_file())
-                && system.join("recovery-from-boot.p").symlink_metadata().is_ok_and(|info| info.is_file())
-        }))
-    })
-}
-
-fn static_data_entry(vendor: &Path) -> Result<Option<fstab::Entry>> {
-    inspect_static_partition(vendor, "vendor", |root| {
-        let etc = root.join("etc");
-        if !etc.symlink_metadata().is_ok_and(|info| info.is_dir()) {
-            return Ok(None);
-        }
-        let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(etc.join("fstab.qcom")) {
-            Ok(file) => file,
-            Err(error) if error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
-            Err(error) => return Err(error.into()),
+fn prepared_boot(system: &System, group: Group, shim: &[u8], folder: &Path) -> Result<[Vec<u8>; 3]> {
+    let files = system.boot.as_ref().context("the group's boot images are missing")?;
+    if group == Group::A {
+        return match with_cache(|cache| read_boot_set(&cache.join(PRIMARY_BOOT), files)) {
+            Ok(raw) => Ok(raw),
+            Err(cache) => read_primary_boot_from_data(folder, files).with_context(|| format!(
+                "restore the primary boot images from Data (Cache copy unavailable: {cache:#})"
+            )),
         };
-        const LIMIT: u64 = 64 << 10;
-        let info = file.metadata()?;
-        ensure!(info.is_file() && info.len() <= LIMIT, "invalid secondary Vendor fstab");
-        let mut text = String::new();
-        file.take(LIMIT + 1).read_to_string(&mut text)?;
-        ensure!(text.len() as u64 <= LIMIT, "oversized secondary Vendor fstab");
-        let entries = fstab::entries(&text).into_iter().filter(|entry| {
-            entry.mount_point == "/data" && matches!(entry.device.as_str(),
-                "/dev/block/by-name/userdata" | "/dev/block/bootdevice/by-name/userdata")
-        }).collect::<Vec<_>>();
-        if entries.is_empty() || entries.iter().any(skyward_crypto::encryption::made_afresh) {
-            return Ok(None);
-        }
-        let [entry] = entries.as_slice() else { anyhow::bail!("ambiguous secondary Data fstab without formattable") };
-        ensure!(matches!(entry.filesystem.as_str(), "ext4" | "f2fs"), "unsupported secondary Data filesystem {}", entry.filesystem);
-        ensure!(!entry.extras.iter().any(|flag| matches!(flag.as_str(), "logical" | "slotselect" | "slotselect_other")),
-            "secondary Data does not describe a physical A-only partition");
-        Ok(Some(entry.clone()))
-    })
-}
-
-fn initialize_static_data(parent: &Path, vendor: (u64, u64), userdata: (u64, u64)) -> Result<()> {
-    let entry = with_partition_slice("skyward-multi-vendor", parent, vendor, true, static_data_entry)?;
-    let Some(entry) = entry else { return Ok(()) };
-    let entries = std::slice::from_ref(&entry);
-    let legacy_ice = skyward_crypto::encryption::legacy_qti_ice(entries) && entry.filesystem == "ext4";
-    ensure!(legacy_ice || skyward_crypto::encryption::plain_data(entries)?,
-        "secondary Data requires a ROM-managed encrypted format or legacy ICE ext4");
-    with_partition_slice("skyward-multi-data", parent, userdata, false, |device| {
-        if legacy_ice {
-            erase::RaphaelIceExt4::prepare(device)?.make()?;
-        } else {
-            erase::make_no_discard(device, &entry.filesystem, &entry.extras, false)?;
-        }
-        File::open(device)?.sync_all()?;
-        ensure!(probe::filesystem(device)?.as_deref() == Some(entry.filesystem.as_str()),
-            "formatted secondary Data did not read back as {}", entry.filesystem);
-        Ok(())
-    })
+    }
+    let raw = read_boot_set(folder, files)?;
+    let config = system.config(group)?;
+    prepare_boot([&raw[0], &raw[1], &raw[2]], shim, &config)
 }
 
 #[cfg(test)]
-#[test]
-#[ignore = "requires an Android Recovery and a scratch loop device holding an ext4 Vendor fixture"]
-fn initializes_legacy_ice_secondary_data_in_its_slice() -> Result<()> {
-    let parent = std::env::var_os("SKYWARD_MULTI_ANDROID_TEST_LOOP").context("set SKYWARD_MULTI_ANDROID_TEST_LOOP")?;
-    let parent = Path::new(&parent);
-    let (major, _) = devnum(parent)?;
-    ensure!(major == 7, "the test requires a scratch loop device");
-    let vendor_end = 32 << 20;
-    let data_start = 64 << 20;
-    let data_end = skyward_block::size_bytes(parent)? - (32 << 20);
-    let backing = File::open(parent)?;
-    let before = digest(&backing, 0, data_start)?;
-    let after = digest(&backing, data_end, 32 << 20)?;
-    initialize_static_data(parent, (0, vendor_end), (data_start, data_end))?;
-    sync_image(&backing, 0, data_end + (32 << 20))?;
-    let actual = probe::ext4_size(parent, data_start)?;
-    ensure!(actual == Some(data_end - data_start - (16 << 10)), "unexpected MIUI ext4 size {actual:?} in {}-byte slice", data_end - data_start);
-    ensure!(digest(&backing, 0, data_start)? == before && digest(&backing, data_end, 32 << 20)? == after,
-        "secondary formatter wrote outside its slice");
+mod boot_tests {
+    use super::*;
+
+    #[test]
+    fn primary_boot_can_be_restored_from_cache_without_data() -> Result<()> {
+        let data = tempfile::tempdir()?;
+        let cache = tempfile::tempdir()?;
+        let originals = [vec![1; 512], vec![2; 512], vec![3; 512]];
+        let files = BootFiles {
+            boot: store_boot_file(data.path(), "boot", &originals[0])?,
+            dtbo: store_boot_file(data.path(), "dtbo", &originals[1])?,
+            vbmeta: store_boot_file(data.path(), "vbmeta", &originals[2])?,
+        };
+        mirror_primary_boot(cache.path(), data.path(), &files)?;
+        data.close()?;
+        let mirror = cache.path().join(PRIMARY_BOOT);
+        assert_eq!(read_boot_set(&mirror, &files)?, originals);
+        fs::write(mirror.join("dtbo.img.gz"), b"invalid")?;
+        assert!(read_boot_set(&mirror, &files).is_err());
+        Ok(())
+    }
+}
+
+fn write_boot_partition(device: &File, raw: &[u8], capacity: u64) -> Result<Hash> {
+    ensure!(raw.len() as u64 <= capacity, "image of {} bytes exceeds its {capacity}-byte partition", raw.len());
+    let mut source = raw;
+    write_image(&mut source, raw.len() as u64, device, 0, capacity)
+}
+
+// ---- areas as block devices ----------------------------------------------
+
+/// Areas of one group mapped together as block devices for the work at hand.
+struct OpenAreas {
+    areas: Vec<(String, MappedArea)>,
+}
+
+impl OpenAreas {
+    fn open(areas: &BTreeMap<String, Area>, roles: &[&str], writable: bool) -> Result<Self> {
+        let mut open = Vec::new();
+        for role in roles {
+            let Some(area) = areas.get(*role) else { continue };
+            let name = format!("skyward-ma-{role}");
+            match area.map_range(&name, true, writable) {
+                Ok(mapped) => open.push((role.to_string(), mapped)),
+                Err(error) => {
+                    for (_, mapped) in open.drain(..).rev() {
+                        let _ = mapped.close();
+                    }
+                    return Err(error).with_context(|| format!("map the {role} area"));
+                }
+            }
+        }
+        Ok(Self { areas: open })
+    }
+
+    fn path(&self, role: &str) -> Result<&Path> {
+        self.areas.iter().find(|(name, _)| name == role).map(|(_, mapped)| mapped.path())
+            .with_context(|| format!("no mapped {role} area"))
+    }
+
+    /// The mapped device opened for writing.
+    fn file(&self, role: &str) -> Result<File> {
+        Ok(OpenOptions::new().read(true).write(true).open(self.path(role)?)?)
+    }
+
+    /// The mapped device opened for reading only, for read-only mappings.
+    fn read_file(&self, role: &str) -> Result<File> {
+        Ok(File::open(self.path(role)?)?)
+    }
+
+    fn close(mut self) -> Result<()> {
+        let mut failed = Vec::new();
+        for (role, mapped) in std::mem::take(&mut self.areas).into_iter().rev() {
+            if let Err(error) = mapped.close() {
+                failed.push(format!("{role}: {error:#}"));
+            }
+        }
+        ensure!(failed.is_empty(), "release mapped areas: {}", failed.join("; "));
+        Ok(())
+    }
+}
+
+impl Drop for OpenAreas {
+    fn drop(&mut self) {
+        for (_, mapped) in self.areas.drain(..).rev() {
+            let _ = mapped.close();
+        }
+    }
+}
+
+fn map_group(areas: &BTreeMap<String, Area>, writable: bool) -> Result<OpenAreas> {
+    let roles: Vec<&str> = areas.keys().map(String::as_str).collect();
+    OpenAreas::open(areas, &roles, writable)
+}
+
+/// Record where each area's blocks lie again after writing through a
+/// mapping, filling any holes a discard left.
+fn refresh_areas(areas: &mut BTreeMap<String, Area>) -> Result<()> {
+    for (role, area) in areas.iter_mut() {
+        area.refresh_extents().with_context(|| format!("record the {role} area's blocks after writing"))?;
+    }
     Ok(())
 }
+
+fn read_area_prefix(mapped: &OpenAreas, role: &str, bytes: u64) -> Result<Vec<u8>> {
+    let file = mapped.read_file(role)?;
+    let mut prefix = vec![0u8; bytes as usize];
+    file.read_exact_at(&mut prefix, 0)?;
+    Ok(prefix)
+}
+
+fn read_area_prefix_open(areas: &BTreeMap<String, Area>, role: &str, bytes: u64) -> Result<Vec<u8>> {
+    let mapped = OpenAreas::open(areas, &[role], false)?;
+    let result = read_area_prefix(&mapped, role, bytes);
+    let closed = mapped.close();
+    let value = result?;
+    closed?;
+    Ok(value)
+}
+
+fn format_metadata(mapped: &OpenAreas) -> Result<()> {
+    let tool = tools::find("mke2fs")?;
+    ensure!(tool.libraries.is_empty(), "mke2fs must be available in the recovery ramdisk");
+    erase::make_no_discard(mapped.path("metadata")?, "ext4", &[], false).context("prepare secondary metadata")?;
+    File::open(mapped.path("metadata")?)?.sync_all()?;
+    Ok(())
+}
+
+fn rom_capacities(system: &System) -> Result<[u64; 3]> {
+    let mut capacities = [0u64; 3];
+    for (index, role) in ROM_ROLES.into_iter().enumerate() {
+        if let Some(area) = system.areas.get(role) {
+            capacities[index] = area.size - HEADER;
+        }
+    }
+    Ok(capacities)
+}
+
+// ---- ROM packages --------------------------------------------------------
 
 fn package_file(path: &Path) -> Result<File> {
     let file = OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(path)
         .with_context(|| format!("open ROM package {}", path.display()))?;
     ensure!(file.metadata()?.is_file(), "the ROM package must be a regular file");
     Ok(file)
-}
-
-fn open_package(path: &Path) -> Result<MultiAndroidImages<File>> {
-    MultiAndroidImages::open(package_file(path)?)
-}
-
-fn stage_package(mut source: File) -> Result<File> {
-    let directory = Path::new("/tmp");
-    let size = source.metadata()?.len();
-    let memory = fs::read_to_string("/proc/meminfo")?;
-    let available = memory.lines().find_map(|line| line.strip_prefix("MemAvailable:"))
-        .and_then(|value| value.split_whitespace().next()).context("available recovery memory is unknown")?
-        .parse::<u64>()?.saturating_mul(1024);
-    let reserve = 256 << 20;
-    ensure!(size <= available.saturating_sub(reserve) && size <= mount::space(directory)?.available.saturating_sub(reserve),
-        "not enough recovery memory to stage this ROM from internal storage; move the ZIP to USB storage");
-    let mut staged = tempfile::tempfile_in(directory)?;
-    ensure!(io::copy(&mut Read::by_ref(&mut source).take(size), &mut staged)? == size
-        && source.read(&mut [0; 1])? == 0, "ROM ZIP size changed while staging");
-    staged.rewind()?;
-    Ok(staged)
 }
 
 fn inspect_rom(zip: &mut MultiAndroidImages<File>) -> Result<([u64; 2], bool)> {
@@ -823,7 +806,7 @@ fn write_rom_image(zip: &mut MultiAndroidImages<File>, name: &str, file: &File, 
         zip.with_transfer(name, capacity, |source, ranges| write_transfer(source, ranges, file, offset, capacity))?;
         sizes[index]
     } else if name == "cust" && zip.is_static_ota() && !zip.has_cust_image() {
-        return wipe_range(file, offset, offset + capacity).context("initialize secondary CUST");
+        return zero_range(file, offset, capacity).context("initialize secondary CUST");
     } else {
         zip.with_image(&format!("{name}.img"), capacity, |image, bytes| {
             write_image(image, bytes, file, offset, capacity)?;
@@ -839,271 +822,968 @@ fn write_rom_image(zip: &mut MultiAndroidImages<File>, name: &str, file: &File, 
     Ok(())
 }
 
-fn check_boot_images(zip: &mut MultiAndroidImages<File>, boot: &[BootPartition], primary: &[File]) -> Result<()> {
-    for (role, primary) in boot.iter().zip(primary) {
-        zip.with_image(&format!("{}.img", role.name), role.bytes, |image, bytes| {
-            checked_boot_header(role.name, image, bytes, primary).map(|_| ())
-        })?;
+/// Names ROM packages give each switched firmware image.
+fn firmware_images(role: &str) -> &'static [&'static str] {
+    match role {
+        "modem" => &["NON-HLOS.bin", "modem.img"],
+        "dsp" => &["dspso.bin", "dsp.img"],
+        "bluetooth" => &["BTFM.bin", "bluetooth.img"],
+        _ => &[],
     }
-    Ok(())
 }
 
-fn check_primary_fit(device: &Path, planned_bytes: u64, data_tail: u64) -> Result<()> {
-    let used = probe::ext4_used_bytes(device, 0)?.context("userdata has no directly readable ext4 filesystem")?;
-    let required = used.checked_add(data_tail)
-        .and_then(|bytes| bytes.checked_add(DATA_SHRINK_HEADROOM))
-        .context("primary Data capacity calculation overflow")?;
-    ensure!(planned_bytes >= required,
-        "primary Data needs at least {:.2} GiB for existing files and metadata headroom, but only {:.2} GiB would remain",
-        required as f64 / (1u64 << 30) as f64, planned_bytes as f64 / (1u64 << 30) as f64);
-    if data_tail == ICE_TAIL {
-        let max_ice_end = super::ice_ext4::Filesystem::open(device)?.max_encrypted_end_bytes()?;
-        let ice_required = max_ice_end.checked_add(data_tail)
-            .context("primary ICE Data capacity calculation overflow")?;
-        ensure!(planned_bytes >= ice_required,
-            "primary Data has legacy ICE encrypted files placed up to {:.2} GiB that cannot be relocated, so at least {:.2} GiB must remain (planned {:.2} GiB)",
-            max_ice_end as f64 / (1u64 << 30) as f64,
-            ice_required as f64 / (1u64 << 30) as f64,
-            planned_bytes as f64 / (1u64 << 30) as f64);
+/// Writes the ROM's own copy of a switched firmware partition, when it has
+/// one, padding to the partition size. Returns whether it wrote.
+fn write_firmware_image(zip: &mut MultiAndroidImages<File>, role: &str, file: &File, offset: u64, capacity: u64) -> Result<bool> {
+    for name in firmware_images(role) {
+        if zip.image_members(name).is_none() {
+            continue;
+        }
+        zip.with_image(name, capacity, |image, bytes| write_image(image, bytes, file, offset, capacity).map(|_| ()))
+            .with_context(|| format!("write {role} from {name}"))?;
+        return Ok(true);
     }
-    Ok(())
+    Ok(false)
 }
 
-fn check_min_resize_size(device: &Path, target_fs_bytes: u64) -> Result<()> {
-    let result = tools::find("resize2fs")?.run(&["-P".into(), tools::path(device)?])?;
-    if result.status != 0 {
-        return Ok(());
-    }
-    let Some(blocks) = result.said.lines().find_map(|line| {
-        line.rsplit_once(':').and_then(|(_, value)| value.trim().parse::<u64>().ok())
-    }) else {
-        return Ok(());
+/// Only an explicitly unlocked bootloader relaxes the AVB pairing rules.
+fn bootloader_unlocked() -> bool {
+    crate::recovery_protect::bootloader_unlocked() == Some(true)
+}
+
+fn checked_boot_header(name: &str, source: &mut dyn Read, bytes: u64, primary: &File, unlocked: bool) -> Result<(Vec<u8>, Vec<String>)> {
+    let magic: &[u8] = match name {
+        "boot" | "init_boot" => b"ANDROID!",
+        "vendor_boot" => b"VNDRBOOT",
+        "dtbo" => &[0xd7, 0xb7, 0xab, 0x1e],
+        _ => b"AVB0",
     };
-    let min_bytes = blocks.checked_mul(4096).context("minimum ext4 size overflow")?;
-    ensure!(min_bytes <= target_fs_bytes,
-        "primary Data requires at least {:.2} GiB to shrink safely, but only {:.2} GiB is planned",
-        min_bytes as f64 / (1u64 << 30) as f64, target_fs_bytes as f64 / (1u64 << 30) as f64);
+    ensure!(bytes >= 256, "truncated {name} image");
+    let mut header = vec![0; 256];
+    source.read_exact(&mut header)?;
+    ensure!(header.starts_with(magic), "unrecognized {name} image");
+    let mut notes = Vec::new();
+    if name.starts_with("vbmeta") {
+        let mut original = [0; 256];
+        primary.read_exact_at(&mut original, 0)?;
+        notes = crate::raphael_gpt::multi_android::vbmeta_pair(name, &header, &original, unlocked)?;
+    }
+    Ok((header, notes))
+}
+
+fn check_boot_images(zip: &mut MultiAndroidImages<File>, boot: &[BootPartition], primary: &[File]) -> Result<Vec<String>> {
+    let unlocked = bootloader_unlocked();
+    let mut notes = Vec::new();
+    for (role, primary) in boot.iter().zip(primary) {
+        notes.extend(zip.with_image(&format!("{}.img", role.name), role.bytes, |image, bytes| {
+            checked_boot_header(role.name, image, bytes, primary, unlocked).map(|(_, notes)| notes)
+        })?);
+    }
+    Ok(notes)
+}
+
+fn verify_rom(
+    retrofit: bool,
+    mut read: impl FnMut(usize, u64, &mut [u8]) -> Result<()>,
+    capacities: [u64; 3],
+) -> Result<()> {
+    if retrofit {
+        let metadata = skyward_lp::read_with(|offset, length| {
+            ensure!(offset.checked_add(length as u64).is_some_and(|last| last <= capacities[0]), "LP metadata is outside system");
+            let mut bytes = vec![0; length];
+            read(0, offset, &mut bytes)?;
+            Ok(bytes)
+        }, 0)?;
+        let names = skyward_lp::raphael::installed_backing_names(&metadata)?;
+        skyward_lp::raphael::validate_installed(&metadata, &capacities[..names.len()])?;
+    } else {
+        for (index, (name, limit)) in ROM_ROLES.into_iter().zip(capacities).take(2).enumerate() {
+            let mut header = [0; ROM_PREFIX];
+            read(index, 0, &mut header)?;
+            check_static_image(name, &header, limit)?;
+        }
+    }
     Ok(())
 }
 
-pub(super) fn preflight(path: &Path, secondary_gib: u64) -> Result<skyward_ui::app::MultiAndroidCapacity> {
-    let data = standalone::device("userdata").and_then(|device| Ok((check_data(&device)?, device))).context("Primary Data");
-    let package = preflight_package(path, secondary_gib);
-    match (package, data) {
-        (Ok(capacity), Ok((tail, device))) => {
-            check_primary_fit(&device, capacity.primary_after, tail).context("Primary Data")?;
-            Ok(capacity)
+fn check_static_image(name: &str, header: &[u8; ROM_PREFIX], limit: u64) -> Result<()> {
+    ensure!(!standalone::has_lp_geometry(io::Cursor::new(header))?, "static {name} contains LP geometry");
+    let filesystem = probe::android_filesystem(header[1024..4096].try_into()?)?;
+    ensure!(filesystem.is_some_and(|(filesystem, bytes)| standalone::allows_physical_filesystem(true, name, filesystem) && bytes <= limit),
+        "{name} has no supported static filesystem fitting its {limit}-byte image");
+    Ok(())
+}
+
+/// A ROM ZIP as multi-Android installs it: complete partition images it
+/// writes itself, or an installer it runs against the target group.
+enum Rom {
+    Images { zip: MultiAndroidImages<File>, sizes: [u64; 2], retrofit: bool },
+    Script,
+}
+
+fn open_rom(path: &Path) -> Result<Rom> {
+    let images = MultiAndroidImages::open(package_file(path)?).and_then(|mut zip| {
+        let (sizes, retrofit) = inspect_rom(&mut zip).context("ROM system/vendor images")?;
+        Ok(Rom::Images { zip, sizes, retrofit })
+    });
+    match images {
+        Ok(rom) => Ok(rom),
+        Err(images) if skyward_install::isolated::has_installer(package_file(path)?)? => {
+            skyward_install::package::check_multi_android_script(package_file(path)?)
+                .with_context(|| format!("the ZIP has no complete partition images ({images:#}) and its installer cannot run in a secondary group"))?;
+            Ok(Rom::Script)
+        }
+        Err(images) => Err(images),
+    }
+}
+
+impl Rom {
+    fn layout_rom(&self) -> Option<([u64; 2], bool)> {
+        match self {
+            Self::Images { sizes, retrofit, .. } => Some((*sizes, *retrofit)),
+            Self::Script => None,
+        }
+    }
+}
+
+// ---- installers ----------------------------------------------------------
+
+/// Device-mapper nodes made for one installer run, removed when dropped.
+#[derive(Default)]
+struct Slices(Vec<String>);
+
+impl Slices {
+    fn linear(&mut self, name: String, parent: &Path, range: (u64, u64), readonly: bool) -> Result<PathBuf> {
+        let (start, end) = range;
+        ensure!(start < end && start.is_multiple_of(512) && end.is_multiple_of(512), "invalid installer slice {name}");
+        ensure!(end <= skyward_block::size_bytes(parent)?, "installer slice {name} exceeds its backing device");
+        let target = dm::Target::Linear { sectors: (end - start) / 512, device: skyward_block::devnum(parent)?, offset: start / 512 };
+        let path = dm::create(&name, &[target], readonly)?;
+        self.0.push(name.clone());
+        ensure!(skyward_block::size_bytes(&path)? == end - start && dm::readonly(&name)? == readonly,
+            "unexpected installer slice geometry or permissions for {name}");
+        Ok(path)
+    }
+
+    fn close(mut self) -> Result<()> {
+        let mut failed = Vec::new();
+        for name in self.0.drain(..).rev() {
+            if let Err(error) = dm::remove(&name) {
+                failed.push(format!("{name}: {error:#}"));
+            }
+        }
+        ensure!(failed.is_empty(), "release installer slices: {}", failed.join("; "));
+        Ok(())
+    }
+}
+
+impl Drop for Slices {
+    fn drop(&mut self) {
+        for name in self.0.drain(..).rev() {
+            let _ = dm::remove(&name);
+        }
+    }
+}
+
+/// Shared partitions offered to an installer: firmware it may update is
+/// captured in RAM snapshots, device state stays read-only. Partitions of
+/// multi-Android groups and of the target view are left out. Busy ones are
+/// skipped and named.
+fn shared_partitions(slices: &mut Slices, capture: &mut super::firmware::Capture,
+    writable: &[skyward_install::isolated::Node], report: &mut dyn FnMut(InstallEvent))
+    -> Result<Vec<skyward_install::isolated::Node>>
+{
+    use super::firmware::{Access, access};
+    let mut nodes = Vec::new();
+    let mut skipped = Vec::new();
+    let mut names = fs::read_dir(skyward_block::BY_NAME)?.filter_map(|entry| entry.ok()?.file_name().into_string().ok()).collect::<Vec<_>>();
+    names.sort();
+    for (index, name) in names.into_iter().enumerate() {
+        let managed = crate::raphael_gpt::multi_android::reserved_name(&name)
+            || crate::raphael_gpt::multi_android::live_roles().chain(crate::raphael_gpt::multi_android::optional_boot()).any(|role| role == name)
+            || writable.iter().any(|node| node.name == name);
+        if managed || !name.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-') {
+            continue;
+        }
+        let device = standalone::device(&name)?;
+        let bytes = skyward_block::size_bytes(&device)?;
+        if bytes < 512 || !bytes.is_multiple_of(512) {
+            continue;
+        }
+        let made = match access(&name) {
+            Access::Capture => {
+                // The modem partition is mounted read-only as firmware; a
+                // snapshot reads through the mount, which is fine.
+                capture.add(index, &name, &device)
+            }
+            Access::ReadOnly => slices.linear(format!("skyward-ma-ro{index}"), &device, (0, bytes), true),
+        };
+        match made {
+            Ok(path) => nodes.push(skyward_install::isolated::Node { name, device: path }),
+            Err(_) => skipped.push(name),
+        }
+    }
+    if !skipped.is_empty() {
+        report(InstallEvent::Output(format!("Not exposed to the installer while in use: {}", skipped.join(", "))));
+    }
+    let captured = capture.parts.iter().map(|part| part.name.as_str()).collect::<Vec<_>>();
+    if !captured.is_empty() {
+        report(InstallEvent::Output(format!("Firmware writes are held in RAM for review: {}", captured.join(", "))));
+        // A typical full ROM rewrites about 300 MiB of firmware.
+        let headroom = capture.headroom()?;
+        ensure!(headroom >= 384 << 20,
+            "Recovery has only {} MiB of free memory to hold firmware the installer may write; free RAM or install from USB",
+            headroom >> 20);
+    }
+    Ok(nodes)
+}
+
+/// Runs the ZIP's installer against `writable`, with shared firmware
+/// captured and the rest read-only. Returns the firmware it changed.
+fn run_installer(package: &Path, mut writable: Vec<skyward_install::isolated::Node>, mut slices: Slices,
+    report: &mut dyn FnMut(InstallEvent)) -> Result<Option<super::firmware::Manifest>>
+{
+    super::firmware::discard()?;
+    let mut capture = super::firmware::Capture::default();
+    let shared = shared_partitions(&mut slices, &mut capture, &writable, report)?;
+    report(InstallEvent::Output(format!("Running the ZIP installer against {} with {} shared partitions",
+        writable.iter().map(|node| node.name.as_str()).collect::<Vec<_>>().join(", "), shared.len())));
+    writable.extend(shared);
+    let code = skyward_install::isolated::run(package, &writable, &mut |line| report(InstallEvent::Output(line)));
+    drop(writable);
+    let closed = slices.close();
+    let code = code?;
+    closed?;
+    if code != 0 {
+        capture.close()?;
+        anyhow::bail!("the ZIP installer failed (exit {code}); see the output above");
+    }
+    capture.finish(&mut |line| report(InstallEvent::Output(line)))
+}
+
+/// Boot images an installer works on, as loop devices over files in the
+/// group's folder; removed when the work is done.
+struct BootWork {
+    paths: Vec<PathBuf>,
+    attached: Vec<(String, PathBuf)>,
+}
+
+impl BootWork {
+    fn create(folder: &Path, boot: &[BootPartition], seed: impl Fn(usize, &str, &File) -> Result<()>) -> Result<Self> {
+        let mut work = Self { paths: Vec::new(), attached: Vec::new() };
+        for (index, part) in boot.iter().enumerate() {
+            let path = folder.join(format!("{}.work", part.name));
+            let file = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path)
+                .with_context(|| format!("prepare {} for the installer", part.name))?;
+            let seeded = file.set_len(part.bytes).map_err(anyhow::Error::from)
+                .and_then(|()| seed(index, part.name, &file))
+                .and_then(|()| Ok(file.sync_all()?));
+            if let Err(error) = seeded {
+                let _ = fs::remove_file(&path);
+                work.remove_files()?;
+                return Err(error);
+            }
+            work.paths.push(path.clone());
+            match skyward_block::loopdev::attach_rw(&path, 0, part.bytes) {
+                Ok(device) => work.attached.push((part.name.to_string(), device)),
+                Err(error) => {
+                    let _ = fs::remove_file(&path);
+                    work.remove_files()?;
+                    return Err(error).with_context(|| format!("attach {} work image", part.name));
+                }
+            }
+        }
+        Ok(work)
+    }
+
+    fn nodes(&self) -> Vec<skyward_install::isolated::Node> {
+        self.attached.iter().map(|(role, device)| skyward_install::isolated::Node { name: role.clone(), device: device.clone() }).collect()
+    }
+
+    fn detach(&mut self) -> Result<()> {
+        let mut failed = Vec::new();
+        for (role, device) in self.attached.drain(..).rev() {
+            if let Err(error) = skyward_block::loopdev::detach(&device) {
+                failed.push(format!("{role}: {error:#}"));
+            }
+        }
+        ensure!(failed.is_empty(), "release the installer's boot images: {}", failed.join("; "));
+        Ok(())
+    }
+
+    fn raw(&self, index: usize, bytes: u64) -> Result<Vec<u8>> {
+        let path = self.paths.get(index).context("missing boot work image")?;
+        let file = File::open(path)?;
+        ensure!(file.metadata()?.len() == bytes, "{} has changed size", path.display());
+        let mut raw = vec![0u8; bytes as usize];
+        file.read_exact_at(&mut raw, 0)?;
+        Ok(raw)
+    }
+
+    fn remove_files(&self) -> Result<()> {
+        for path in &self.paths {
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).with_context(|| format!("remove {}", path.display())),
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for BootWork {
+    fn drop(&mut self) {
+        for (_, device) in self.attached.drain(..) {
+            let _ = skyward_block::loopdev::detach(&device);
+        }
+    }
+}
+
+fn check_work_boot(work: &BootWork, boot: &[BootPartition], primary_boot: &[File], report: &mut dyn FnMut(InstallEvent)) -> Result<Vec<Vec<u8>>> {
+    let unlocked = bootloader_unlocked();
+    let mut raws = Vec::new();
+    for (index, part) in boot.iter().enumerate() {
+        let raw = work.raw(index, part.bytes)?;
+        let mut cursor = io::Cursor::new(&raw[..]);
+        let (_, notes) = checked_boot_header(part.name, &mut cursor, part.bytes, &primary_boot[index], unlocked)
+            .with_context(|| format!("{} written by the installer", part.name))?;
+        for note in notes {
+            report(InstallEvent::Output(note));
+        }
+        let mut primary = vec![0u8; part.bytes as usize];
+        primary_boot[index].read_exact_at(&mut primary, 0)?;
+        if raw == primary {
+            report(InstallEvent::Output(format!("The installer left {} unchanged; the group uses the primary system's image", part.name)));
+        }
+        raws.push(raw);
+    }
+    Ok(raws)
+}
+
+// ---- inspecting what a group holds ---------------------------------------
+
+fn inspect_static_partition<T>(device: &Path, role: &str, action: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    let directory = tempfile::Builder::new().prefix("multi-android-rom-").tempdir_in(skyward_sys::RUN)?;
+    let root = directory.path();
+    let size = skyward_block::size_bytes(device)?;
+    let (filesystem, options) = standalone::physical_mount(true, role, File::open(device)?, size)?;
+    let options = options.iter().copied().chain(["noexec"]).map(String::from).collect::<Vec<_>>();
+    ensure!(options.iter().any(|option| option == "ro"), "multi-Android ROM inspection requires a read-only mount");
+    mount::mount(device, root, filesystem, &options)?;
+    let result = action(root);
+    if let Err(error) = mount::umount(root) {
+        let _ = directory.keep();
+        return Err(error);
+    }
+    result
+}
+
+fn has_recovery_restore_files(system: &System) -> Result<bool> {
+    let mapped = OpenAreas::open(&system.areas, &["system"], false)?;
+    let device = mapped.path("system")?.to_path_buf();
+    let found = (|| -> Result<bool> {
+        if standalone::has_lp_geometry(File::open(&device)?)? {
+            return Ok(false);
+        }
+        inspect_static_partition(&device, "system", |root| {
+            Ok([root.to_owned(), root.join("system")].iter().any(|system| {
+                system.symlink_metadata().is_ok_and(|info| info.is_dir())
+                    && system.join("bin").symlink_metadata().is_ok_and(|info| info.is_dir())
+                    && system.join("bin/install-recovery.sh").symlink_metadata().is_ok_and(|info| info.is_file())
+                    && system.join("recovery-from-boot.p").symlink_metadata().is_ok_and(|info| info.is_file())
+            }))
+        })
+    })();
+    let closed = mapped.close();
+    let found = found?;
+    closed?;
+    Ok(found)
+}
+
+fn static_data_entry(vendor: &Path) -> Result<Option<fstab::Entry>> {
+    inspect_static_partition(vendor, "vendor", |root| {
+        let etc = root.join("etc");
+        if !etc.symlink_metadata().is_ok_and(|info| info.is_dir()) {
+            return Ok(None);
+        }
+        let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(etc.join("fstab.qcom")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(libc::ELOOP) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        const LIMIT: u64 = 64 << 10;
+        let info = file.metadata()?;
+        ensure!(info.is_file() && info.len() <= LIMIT, "invalid secondary Vendor fstab");
+        let mut text = String::new();
+        file.take(LIMIT + 1).read_to_string(&mut text)?;
+        ensure!(text.len() as u64 <= LIMIT, "oversized secondary Vendor fstab");
+        let entries = fstab::entries(&text).into_iter().filter(|entry| {
+            entry.mount_point == "/data" && matches!(entry.device.as_str(),
+                "/dev/block/by-name/userdata" | "/dev/block/bootdevice/by-name/userdata")
+        }).collect::<Vec<_>>();
+        if entries.is_empty() || entries.iter().any(skyward_crypto::encryption::made_afresh) {
+            return Ok(None);
+        }
+        let [entry] = entries.as_slice() else { anyhow::bail!("ambiguous secondary Data fstab without formattable") };
+        ensure!(matches!(entry.filesystem.as_str(), "ext4" | "f2fs"), "unsupported secondary Data filesystem {}", entry.filesystem);
+        ensure!(!entry.extras.iter().any(|flag| matches!(flag.as_str(), "logical" | "slotselect" | "slotselect_other")),
+            "secondary Data does not describe a physical A-only partition");
+        Ok(Some(entry.clone()))
+    })
+}
+
+fn vendor_data_entry(areas: &BTreeMap<String, Area>) -> Result<Option<fstab::Entry>> {
+    let vendor = OpenAreas::open(areas, &["vendor"], false)?;
+    let result = static_data_entry(vendor.path("vendor")?);
+    let closed = vendor.close();
+    let entry = result?;
+    closed?;
+    Ok(entry)
+}
+
+fn initialize_static_data(areas: &BTreeMap<String, Area>) -> Result<()> {
+    let Some(entry) = vendor_data_entry(areas)? else { return Ok(()) };
+    let entries = std::slice::from_ref(&entry);
+    let legacy_ice = skyward_crypto::encryption::legacy_qti_ice(entries) && entry.filesystem == "ext4";
+    ensure!(legacy_ice || skyward_crypto::encryption::plain_data(entries)?,
+        "secondary Data requires a ROM-managed encrypted format or legacy ICE ext4");
+    let userdata = OpenAreas::open(areas, &["userdata"], true)?;
+    let device = userdata.path("userdata")?.to_path_buf();
+    let outcome = (|| -> Result<()> {
+        if legacy_ice {
+            erase::RaphaelIceExt4::prepare(&device)?.make()?;
+        } else {
+            erase::make_no_discard(&device, &entry.filesystem, &entry.extras, false)?;
+        }
+        File::open(&device)?.sync_all()?;
+        ensure!(probe::filesystem(&device)?.as_deref() == Some(entry.filesystem.as_str()),
+            "formatted secondary Data did not read back as {}", entry.filesystem);
+        Ok(())
+    })();
+    let closed = userdata.close();
+    outcome?;
+    closed?;
+    Ok(())
+}
+
+/// Prepares secondary Data after a ZIP installer ran. The installer may
+/// have set up the filesystem the ROM expects. Otherwise Data is made the
+/// way formatting it from Recovery would make it.
+fn initialize_script_data(areas: &BTreeMap<String, Area>) -> Result<()> {
+    let entry = vendor_data_entry(areas)?;
+    let userdata = OpenAreas::open(areas, &["userdata"], true)?;
+    let device = userdata.path("userdata")?.to_path_buf();
+    let outcome = (|| -> Result<()> {
+        let present = probe::filesystem(&device)?;
+        match &entry {
+            // The ROM formats Data on first boot, or its fstab is not where
+            // the check looks: keep the ext4 prepared before the installer.
+            None => ensure!(present.is_some(), "secondary Data has no filesystem after the installer"),
+            Some(entry) => {
+                let entries = std::slice::from_ref(entry);
+                if skyward_crypto::encryption::legacy_qti_ice(entries) && entry.filesystem == "ext4" {
+                    erase::RaphaelIceExt4::prepare(&device)?.make()?;
+                } else if present.as_deref() != Some(entry.filesystem.as_str()) {
+                    // Keep a matching filesystem: installers such as Flyme
+                    // enable ext4 encryption on the Data they were given.
+                    erase::make_no_discard(&device, &entry.filesystem, &entry.extras, false)?;
+                }
+                ensure!(probe::filesystem(&device)?.as_deref() == Some(entry.filesystem.as_str()),
+                    "secondary Data did not read back as {}", entry.filesystem);
+            }
+        }
+        File::open(&device)?.sync_all()?;
+        Ok(())
+    })();
+    let closed = userdata.close();
+    outcome?;
+    closed?;
+    Ok(())
+}
+
+fn group_is_retrofit(system: &System) -> Result<bool> {
+    let prefix = read_area_prefix_open(&system.areas, "system", ROM_PREFIX as u64)?;
+    standalone::has_lp_geometry(io::Cursor::new(prefix))
+}
+
+fn verify_group_rom(system: &System, retrofit: bool) -> Result<()> {
+    let mut roles = vec!["system", "vendor"];
+    if system.areas.contains_key("cust") {
+        roles.push("cust");
+    }
+    let mapped = OpenAreas::open(&system.areas, &roles, false)?;
+    let capacities = rom_capacities(system)?;
+    let result = verify_rom(retrofit, |index, offset, bytes| {
+        let file = mapped.read_file(roles[index])?;
+        file.read_exact_at(bytes, offset)?;
+        Ok(())
+    }, capacities);
+    let closed = mapped.close();
+    result?;
+    closed?;
+    Ok(())
+}
+
+// ---- planning ------------------------------------------------------------
+
+struct InstallPlan {
+    rom: Rom,
+    target: Group,
+    layout: Layout,
+    boot: Vec<BootPartition>,
+    primary_boot: Vec<File>,
+    notes: Vec<String>,
+}
+
+fn next_target(deployment: Option<&Deployment>) -> Result<Group> {
+    match deployment {
+        Some(deployment) => deployment.next_group().context("all multi-Android group letters are in use"),
+        None => Group::try_from(1).map_err(anyhow::Error::msg),
+    }
+}
+
+fn group_firmware(deployment: Option<&Deployment>) -> Result<Vec<String>> {
+    match deployment {
+        Some(deployment) if deployment.secondary_count() > 0 => Ok(deployment.firmware.clone()),
+        _ => present_firmware(),
+    }
+}
+
+fn plan_install(package: &Path, secondary_gib: u64, chosen: [Option<u64>; 2]) -> Result<(Option<Deployment>, InstallPlan)> {
+    ensure!(load_journal()?.is_none(), "a multi-Android switch is pending; restart Recovery");
+    let deployment = load_manifest()?;
+    let target = next_target(deployment.as_ref())?;
+    let boot = boot_partitions()?;
+    let primary_boot = open_boot_partitions(false)?;
+    let firmware = group_firmware(deployment.as_ref())?;
+    let primary = primary_sizes(&firmware)?;
+    let mut rom = open_rom(package).context("ROM package")?;
+    let layout = plan_layout(target, firmware.clone(), rom.layout_rom(), chosen, secondary_gib, &primary).context("Group layout")?;
+    if let Some(deployment) = &deployment {
+        ensure!(deployment.firmware == layout.firmware, "installed groups disagree on their firmware roles");
+    }
+    let mut notes = Vec::new();
+    match &mut rom {
+        Rom::Images { zip, .. } => {
+            if let Some(&capacity) = layout.capacities.get("cust") {
+                check_cust(zip, capacity).context("ROM cust image")?;
+            } else if zip.has_cust_image() {
+                anyhow::bail!("the ROM has a cust image, but the primary layout has no cust partition");
+            }
+            notes.extend(check_boot_images(zip, &boot, &primary_boot).context("Boot images")?);
+        }
+        Rom::Script => notes.push(SCRIPT_NOTE.into()),
+    }
+    Ok((deployment, InstallPlan { rom, target, layout, boot, primary_boot, notes }))
+}
+
+fn check_space(layout: &Layout) -> Result<u64> {
+    let free = free_data()?;
+    let needed = layout.total_bytes.checked_add(DATA_RESERVE).context("multi-Android layout size overflow")?;
+    ensure!(free >= needed,
+        "primary Data has {:.2} GiB free, and the new group needs {:.2} GiB with {:.2} GiB kept free",
+        gib(free), gib(layout.total_bytes), gib(DATA_RESERVE));
+    Ok(free)
+}
+
+pub(super) fn preflight(path: &Path, secondary_gib: u64, chosen: [Option<u64>; 2]) -> Result<skyward_ui::app::MultiAndroidCapacity> {
+    let data = check_data().context("Primary Data");
+    let planned = plan_install(path, secondary_gib, chosen);
+    match (planned, data) {
+        (Ok((_, plan)), Ok(())) => {
+            let free = check_space(&plan.layout)?;
+            Ok(skyward_ui::app::MultiAndroidCapacity {
+                primary_free_before: free,
+                primary_free_after: free - plan.layout.total_bytes,
+                group_bytes: plan.layout.total_bytes,
+                slot: plan.target.into(),
+                system_bytes: plan.layout.capacities["system"],
+                vendor_bytes: plan.layout.capacities["vendor"],
+                script: matches!(plan.rom, Rom::Script),
+                notes: plan.notes,
+            })
         }
         (Err(package), Err(data)) => anyhow::bail!("{package:#}\n{data:#}"),
         (Err(error), _) | (_, Err(error)) => Err(error),
     }
 }
 
-fn preflight_package(path: &Path, secondary_gib: u64) -> Result<skyward_ui::app::MultiAndroidCapacity> {
-    let mut zip = open_package(path).context("ROM package")?;
-    let (sizes, _) = inspect_rom(&mut zip).context("ROM system/vendor images")?;
-    let (disks, stock, plan, _) = multi_android_layout(secondary_gib, Some(sizes)).context("Partition layout")?;
-    let (start, end) = plan.provisioned[0].range(&plan.target.parked_name("cust"))?;
-    check_cust(&mut zip, end - start).context("ROM cust image")?;
-    let boot = boot_partitions(&stock)?;
-    let primary = open_boot_images(&disks, &stock, &boot, false)?;
-    check_boot_images(&mut zip, &boot, &primary).context("Boot images")?;
-    let (start, end) = stock[0].range("userdata")?;
-    verify_unchanged(&disks, &stock)?;
-    Ok(skyward_ui::app::MultiAndroidCapacity {
-        primary_before: end - start,
-        primary_after: plan.primary_data_bytes,
-        transaction_bytes: plan.transaction_bytes,
-        slot: plan.target.into(),
-    })
+/// What installing a ZIP that runs its own installer would lay out, for
+/// the `multi-android-plan` command.
+pub(crate) fn plan(secondary_gib: u64) -> Result<serde_json::Value> {
+    check_data().context("Primary Data")?;
+    ensure!(load_journal()?.is_none(), "a multi-Android switch is pending; restart Recovery");
+    let deployment = load_manifest()?;
+    let target = next_target(deployment.as_ref())?;
+    let firmware = group_firmware(deployment.as_ref())?;
+    let primary = primary_sizes(&firmware)?;
+    let layout = plan_layout(target, firmware, None, [None, None], secondary_gib, &primary)?;
+    let free = free_data()?;
+    let roles = layout.capacities.iter()
+        .map(|(role, &bytes)| (role.clone(), serde_json::json!({ "bytes": bytes, "area_bytes": bytes + HEADER })))
+        .collect::<BTreeMap<_, _>>();
+    Ok(serde_json::json!({
+        "layout": "raphael-file-backed",
+        "read_only": true,
+        "target": target.letter().to_string(),
+        "primary_data_free_before_bytes": free,
+        "primary_data_free_after_bytes": free.saturating_sub(layout.total_bytes),
+        "group_bytes": layout.total_bytes,
+        "roles": roles,
+        "firmware": layout.firmware,
+    }))
+}
+
+// ---- writing a new group -------------------------------------------------
+
+fn read_zip_boot(zip: &mut MultiAndroidImages<File>, boot: &[BootPartition], primary_boot: &[File], report: &mut dyn FnMut(InstallEvent)) -> Result<Vec<Vec<u8>>> {
+    use skyward_ui::app::MultiAndroidProgress::Image;
+    let unlocked = bootloader_unlocked();
+    let total = ROM_ROLES.len() + BOOT_ROLES.len();
+    let mut raws = Vec::new();
+    for (index, role) in BOOT_ROLES.iter().enumerate() {
+        report(InstallEvent::Progress(Image { name: role, index: ROM_ROLES.len() + index, total }));
+        let bytes = boot[index].bytes;
+        let raw = zip.with_image(&format!("{role}.img"), bytes, |image, bytes| {
+            let (header, _) = checked_boot_header(role, image, bytes, &primary_boot[index], unlocked)?;
+            let mut raw = Vec::with_capacity(bytes as usize);
+            raw.extend_from_slice(&header);
+            image.read_to_end(&mut raw)?;
+            ensure!(raw.len() as u64 == bytes, "truncated {role} image");
+            Ok(raw)
+        })?;
+        raws.push(raw);
+    }
+    Ok(raws)
+}
+
+fn fill_new_group(
+    rom: &mut Rom, system: &mut System, layout: &Layout, folder: &Path, package: &Path,
+    boot: &[BootPartition], primary_boot: &[File], report: &mut dyn FnMut(InstallEvent),
+) -> Result<()> {
+    use skyward_ui::app::MultiAndroidProgress::{Image, Stage};
+    use InstallEvent::{Output, Progress};
+    let total = ROM_ROLES.len() + BOOT_ROLES.len();
+    match rom {
+        Rom::Images { zip, retrofit, .. } => {
+            let mapped = map_group(&system.areas, true)?;
+            let outcome = (|| -> Result<()> {
+                for (index, role) in ROM_ROLES.into_iter().enumerate() {
+                    let Some(area) = system.areas.get(role) else { continue };
+                    let capacity = area.size - HEADER;
+                    report(Progress(Image { name: role, index, total }));
+                    let file = mapped.file(role)?;
+                    if role == "cust" && zip.is_static_ota() && !zip.has_cust_image() {
+                        zero_range(&file, 0, capacity).context("initialize secondary CUST")?;
+                    } else {
+                        write_rom_image(zip, role, &file, 0, capacity).with_context(|| format!("write {role}"))?;
+                    }
+                }
+                let capacities = rom_capacities(system)?;
+                verify_rom(*retrofit, |index, offset, bytes| {
+                    let file = mapped.read_file(ROM_ROLES[index])?;
+                    file.read_exact_at(bytes, offset)?;
+                    Ok(())
+                }, capacities)?;
+                // The group starts from the primary's firmware. A ROM image
+                // may then replace it, in this group only.
+                for role in &layout.firmware {
+                    let area = system.areas.get(role).context("missing firmware area")?;
+                    let capacity = area.size - HEADER;
+                    let source = standalone::device(role)?;
+                    let bytes = skyward_block::size_bytes(&source)?;
+                    ensure!(bytes == capacity, "{role} copy does not match the primary's size");
+                    let file = mapped.file(role)?;
+                    write_image(&mut File::open(&source)?.take(bytes), bytes, &file, 0, capacity)
+                        .with_context(|| format!("copy {role} into the new group"))?;
+                    report(Output(format!("Copied {role} into the new group")));
+                }
+                for role in &layout.firmware {
+                    let area = system.areas.get(role).context("missing firmware area")?;
+                    let capacity = area.size - HEADER;
+                    let file = mapped.file(role)?;
+                    if write_firmware_image(zip, role, &file, 0, capacity)? {
+                        report(Output(format!("Wrote the ROM's {role} into the new group")));
+                    }
+                }
+                let raws = read_zip_boot(zip, boot, primary_boot, report)?;
+                let prefix = read_area_prefix(&mapped, "system", ROM_PREFIX as u64)?;
+                let (fstab, legacy_sar, system_filesystem) = boot_layout(&raws[0], &prefix).context("read the ROM's first-stage fstab")?;
+                system.legacy_sar = legacy_sar;
+                system.system_filesystem = system_filesystem;
+                system.fstab = fstab;
+                store_boot_set(folder, system, &raws)?;
+                // Metadata holds the ROM's encryption metadata; formatting
+                // it gives the empty ext4 the ROM expects.
+                format_metadata(&mapped)?;
+                Ok(())
+            })();
+            let closed = mapped.close();
+            outcome?;
+            closed?;
+            refresh_areas(&mut system.areas)?;
+            if !*retrofit {
+                report(Output("Initializing secondary Data for the target ROM".into()));
+                initialize_static_data(&system.areas).context("Initialize secondary Data")?;
+                refresh_areas(&mut system.areas)?;
+            }
+        }
+        Rom::Script => {
+            // A fresh ext4 lets installers that inspect /data, such as ones
+            // that check for an existing install, see an empty Data.
+            let mapped = map_group(&system.areas, true)?;
+            let prepared = (|| -> Result<()> {
+                erase::make_no_discard(mapped.path("userdata")?, "ext4", &[], false).context("prepare secondary Data for the installer")?;
+                Ok(())
+            })();
+            let closed = mapped.close();
+            prepared?;
+            closed?;
+            refresh_areas(&mut system.areas)?;
+            // The installer sees the target's boot images seeded from the
+            // primary system, so a script that patches rather than replaces
+            // them still works.
+            let mut work = BootWork::create(folder, boot, |index, _role, file| {
+                let bytes = boot[index].bytes;
+                let mut source = primary_boot[index].try_clone()?;
+                source.seek(io::SeekFrom::Start(0))?;
+                write_image(&mut source.take(bytes), bytes, file, 0, bytes)
+                    .with_context(|| format!("seed {} for the installer", boot[index].name))?;
+                Ok(())
+            })?;
+            let mapped = map_group(&system.areas, true)?;
+            let outcome = (|| -> Result<()> {
+                let mut nodes = Vec::new();
+                for role in system.areas.keys() {
+                    nodes.push(skyward_install::isolated::Node { name: role.clone(), device: mapped.path(role)?.to_path_buf() });
+                }
+                nodes.extend(work.nodes());
+                report(Progress(Stage(2)));
+                let firmware_changes = run_installer(package, nodes, Slices::default(), report)?;
+                report_firmware(firmware_changes, report);
+                Ok(())
+            })();
+            let closed = mapped.close();
+            let detached = work.detach();
+            outcome?;
+            closed?;
+            detached?;
+            refresh_areas(&mut system.areas)?;
+            let retrofit = group_is_retrofit(system)?;
+            verify_group_rom(system, retrofit).context("check what the installer wrote")?;
+            let raws = check_work_boot(&work, boot, primary_boot, report)?;
+            work.remove_files()?;
+            let prefix = read_area_prefix_open(&system.areas, "system", ROM_PREFIX as u64)?;
+            let (fstab, legacy_sar, system_filesystem) = boot_layout(&raws[0], &prefix).context("read the ROM's first-stage fstab")?;
+            system.legacy_sar = legacy_sar;
+            system.system_filesystem = system_filesystem;
+            system.fstab = fstab;
+            store_boot_set(folder, system, &raws)?;
+            if !retrofit {
+                report(Output("Initializing secondary Data for the target ROM".into()));
+                initialize_script_data(&system.areas).context("Initialize secondary Data")?;
+                refresh_areas(&mut system.areas)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn install(
     cfg: &skyward_config::DeviceConfig,
     package: &Path,
-    from_data: bool,
+    _from_data: bool,
     secondary_gib: u64,
     options: skyward_ui::app::MultiAndroidOptions,
     report: &mut dyn FnMut(InstallEvent),
 ) -> Result<()> {
-    use skyward_ui::app::MultiAndroidProgress::{Image, Stage};
+    use skyward_ui::app::MultiAndroidProgress::Stage;
     use InstallEvent::{Output, Progress};
     report(Progress(Stage(0)));
-    let mut zip = open_package(package)?;
-    let (sizes, retrofit) = inspect_rom(&mut zip)?;
-    let (disks, live, plan, _) = multi_android_layout(secondary_gib, Some(sizes))?;
-    let boot = boot_partitions(&live)?;
-    let data = standalone::device("userdata")?;
-    let data_tail = check_data(&data).context("Primary Data")?;
-    check_primary_fit(&data, plan.primary_data_bytes, data_tail).context("Primary Data")?;
-    let previous = primary_deployment(&disks, &live)?;
-    let first = previous.is_none();
-    let (data_start, data_end) = live[0].range("userdata")?;
-    let capacity = |name: &str| -> Result<(u64, u64)> {
-        let (start, end) = plan.provisioned[0].range(name)?;
-        ensure!(start >= data_start + plan.primary_data_bytes && end <= data_end, "new partition {name} is outside the freed Data tail");
-        Ok((start - data_start, end - data_start))
-    };
+    ensure!(multi_android_supported(cfg), "multi-Android requires A-only Raphael");
+    let label = checked_label(&options.label)?;
+    check_data().context("Primary Data")?;
+    let (deployment, mut plan) = plan_install(package, secondary_gib, options.backing)?;
+    check_space(&plan.layout)?;
+    for note in &plan.notes {
+        report(Output(note.clone()));
+    }
+    let mut deployment = deployment.unwrap_or_else(|| Deployment::new(random_id()));
     let target = plan.target;
-    let target_capacity = |role| capacity(&target.parked_name(role));
-    let target_bank = capacity(&target.bank())?.0;
-    let primary_bank = first.then(|| capacity(&Group::A.bank()).map(|range| range.0)).transpose()?;
-    let mut metadata_image = tempfile::NamedTempFile::new_in(skyward_sys::RUN)?;
-    let (metadata_start, metadata_end) = target_capacity("metadata")?;
-    let metadata_size = metadata_end - metadata_start;
-    ensure!(metadata_size <= 64 << 20, "unexpectedly large metadata partition");
-    let format = tools::find("mke2fs")?;
-    ensure!(format.libraries.is_empty(), "mke2fs must be available in the recovery ramdisk");
-    metadata_image.as_file().set_len(metadata_size)?;
-    let result = format.run(&["-F".into(), "-t".into(), "ext4".into(), tools::path(metadata_image.path())?])?;
-    ensure!(result.status == 0, "could not prepare secondary metadata: {}", result.said.trim());
-    report(Output(result.said));
-    let (start, end) = target_capacity("cust")?;
-    check_cust(&mut zip, end - start)?;
-    let primary = open_boot_images(&disks, &live, &boot, false)?;
-    if let Some(previous) = &previous {
-        ensure!(previous.data_tail == data_tail, "primary Data encryption changed after creating the groups");
-        let hashes = previous.hashes(Group::A)?;
-        ensure!(current_boot(&primary, &boot, hashes)?, "active boot images changed outside multi-Android");
-        verify_bank(&open_bank(&disks, &live, Group::A)?, &boot, hashes)?;
+    let folder = group_folder(target);
+    if folder.exists() {
+        // A failed install leaves only files this page made; the manifest
+        // has no group here.
+        remove_folder(&folder).context("clear the leftover files of an earlier install")?;
     }
-    check_boot_images(&mut zip, &boot, &primary)?;
-    if from_data {
-        report(Output("Staging the ROM before unmounting primary Data".into()));
-        drop(zip);
-        zip = MultiAndroidImages::open(stage_package(package_file(package)?)?)?;
-        ensure!(inspect_rom(&mut zip)? == (sizes, retrofit), "ROM layout changed while staging");
-        check_cust(&mut zip, end - start)?;
-        check_boot_images(&mut zip, &boot, &primary)?;
-    }
-    release(cfg)?;
-    report(Progress(skyward_ui::app::MultiAndroidProgress::CheckData));
-    let target_fs_bytes = plan.primary_data_bytes.checked_sub(data_tail).context("primary Data is too short")?;
-    check_min_resize_size(&data, target_fs_bytes).context("Check primary Data minimum size before resizing")?;
+    fs::create_dir_all(&folder).with_context(|| format!("make {}", folder.display()))?;
     report(Progress(Stage(1)));
-    verify_unchanged(&disks, &live)?;
-    let mut deployment = previous.unwrap_or_else(|| Deployment {
-        stock: saved(&live), primary: saved(&live), systems: BTreeMap::from([(Group::A, System::default())]), data_tail,
-    });
-    deployment.primary = saved(&plan.provisioned);
-    ensure!(deployment.systems.insert(target, System { label: checked_label(&options.label)?, hashes: None }).is_none(),
-        "target group already exists");
-    let mut journal = Journal {
-        change: Change::Install { target, activate: options.activate },
-        from: saved(&live),
-        to: saved(&plan.provisioned),
-        reclaimed: false,
-        data_merge: None,
-        data_cow_bytes: None,
-        deployment,
-    };
-    let initial_ext4 = probe::ext4_size(&data, 0)?;
-    arm(&journal)?;
-    let resize = if data_tail == 0 {
-        shrink(&data, plan.primary_data_bytes, report)
-    } else {
-        let size = skyward_block::size_bytes(&data)?;
-        resize_ice(&data, &mut journal, size, plan.primary_data_bytes, report)
-    };
-    if let Err(error) = resize {
-        if journal.data_merge.is_none() && probe::ext4_size(&data, 0).ok().flatten() == initial_ext4 {
-            let _ = disarm();
+    let mut system = System::new(random_id(), label);
+    for (role, &capacity) in &plan.layout.capacities {
+        let path = folder.join(format!("{role}.img"));
+        let mut quiet = |_done: u64, _total: u64| {};
+        let area = area::create(&path, HEADER + capacity, &mut quiet)
+            .with_context(|| format!("create the {role} area on primary Data"))?;
+        system.areas.insert(role.clone(), area);
+    }
+    report(Progress(Stage(2)));
+    let filled = fill_new_group(&mut plan.rom, &mut system, &plan.layout, &folder, package, &plan.boot, &plan.primary_boot, report);
+    if let Err(error) = filled {
+        for area in system.areas.values() {
+            let _ = area.remove();
         }
+        let _ = remove_folder(&folder);
         return Err(error);
     }
-    let data_path = data;
-    let data = raphael_layout::claim(&data_path)?;
-    verify_unchanged(&disks, &live)?;
-    report(Progress(Stage(2)));
-    for name in ["userdata", "metadata"] {
-        let (start, end) = target_capacity(name)?;
-        wipe_range(&data, start, end)?;
+    system.ready = true;
+    deployment.systems.insert(target, system);
+    if deployment.firmware.is_empty() {
+        deployment.firmware = plan.layout.firmware.clone();
     }
-    write_image(&mut metadata_image, metadata_size, &data, metadata_start, metadata_size)?;
-    let total = ROM_ROLES.len() + boot.len();
-    for (index, name) in ROM_ROLES.into_iter().enumerate() {
-        report(Progress(Image { name, index, total }));
-        let (start, end) = target_capacity(name)?;
-        write_rom_image(&mut zip, name, &data, start, end - start).with_context(|| format!("write {name}"))?;
-    }
-    let ranges = [target_capacity("system")?, target_capacity("vendor")?, target_capacity("cust")?];
-    verify_rom(retrofit, |index, offset, bytes| data.read_exact_at(bytes, ranges[index].0 + offset).map_err(Into::into),
-        ranges.map(|(start, end)| end - start))?;
-    let mut primary_hashes = Vec::new();
-    let mut hashes = Vec::new();
-    for (index, (role, mut primary)) in boot.iter().zip(primary).enumerate() {
-        report(Progress(Image { name: role.name, index: ROM_ROLES.len() + index, total }));
-        if let Some(offset) = primary_bank {
-            primary_hashes.push(write_image(&mut primary, role.bytes, &data, offset + role.relative, role.bytes)?);
+    if let Err(error) = save_manifest(&deployment) {
+        if let Some(system) = deployment.systems.remove(&target) {
+            for area in system.areas.values() {
+                let _ = area.remove();
+            }
         }
-        hashes.push(zip.with_image(&format!("{}.img", role.name), role.bytes, |source, bytes| {
-            let header = checked_boot_header(role.name, source, bytes, &primary)?;
-            write_image(&mut header.as_slice().chain(source), bytes, &data, target_bank + role.relative, role.bytes)
-        })?);
+        let _ = remove_folder(&folder);
+        return Err(error);
     }
-    drop(data);
-    if !retrofit {
-        report(Output("Initializing secondary Data for the target ROM".into()));
-        initialize_static_data(&data_path, target_capacity("vendor")?, target_capacity("userdata")?).context("Initialize secondary Data")?;
+    if options.activate {
+        report(Progress(Stage(3)));
+        switch_to(&mut deployment, target, report)?;
+    } else {
+        report(Progress(Stage(4)));
     }
-    if first {
-        journal.deployment.systems.get_mut(&Group::A).unwrap().hashes = Some(primary_hashes);
+    Ok(())
+}
+
+// ---- switching -----------------------------------------------------------
+
+fn switch_to(deployment: &mut Deployment, target: Group, report: &mut dyn FnMut(InstallEvent)) -> Result<()> {
+    use skyward_ui::app::MultiAndroidProgress::Stage;
+    use InstallEvent::{Output, Progress};
+    let from = deployment.active;
+    ensure!(target != from, "that system already starts");
+    let system = deployment.systems.get(&target).context("missing multi-Android group record")?;
+    ensure!(system.ready, "the system is not completely installed");
+    ensure!(load_journal()?.is_none(), "a multi-Android switch is pending; restart Recovery");
+    let shim = if target == Group::A {
+        Vec::new()
+    } else {
+        for (role, area) in &system.areas {
+            area.verify().with_context(|| format!("verify group {} {role}", target.letter()))?;
+        }
+        shim()?
+    };
+    let boot = boot_partitions()?;
+    let current = open_boot_partitions(false)?;
+    let current_hashes: Vec<Hash> = current.iter().zip(&boot).map(|(file, part)| digest(file, 0, part.bytes)).collect::<Result<_>>()?;
+    check_live_boot(from, deployment.boot_hashes.as_deref(), &current_hashes)?;
+    let mut next = deployment.clone();
+    // Leaving the primary: keep the boot images it starts from as they are
+    // now, re-saving them only when they changed.
+    if from == Group::A {
+        let folder = group_folder(Group::A);
+        let stored = next.systems.get(&Group::A).and_then(|system| system.boot.as_ref()).cloned();
+        let unchanged = match &stored {
+            Some(files) => {
+                let mut same = true;
+                for (index, role) in BOOT_ROLES.iter().enumerate() {
+                    if let Some(image) = files.get(role) {
+                        same &= image.raw_len == boot[index].bytes && image.raw_sha == current_hashes[index];
+                    } else {
+                        same = false;
+                    }
+                }
+                same
+            }
+            None => false,
+        };
+        if !unchanged {
+            fs::create_dir_all(&folder).with_context(|| format!("make {}", folder.display()))?;
+            let mut saved = Vec::new();
+            for (index, role) in BOOT_ROLES.iter().enumerate() {
+                let mut raw = vec![0u8; boot[index].bytes as usize];
+                current[index].read_exact_at(&mut raw, 0)?;
+                saved.push(store_boot_file(&folder, role, &raw).with_context(|| format!("save the primary's {role} image"))?);
+            }
+            let primary = next.systems.get_mut(&Group::A).context("missing primary record")?;
+            primary.boot = Some(BootFiles { boot: saved[0].clone(), dtbo: saved[1].clone(), vbmeta: saved[2].clone() });
+        }
+        let files = next.systems.get(&Group::A).and_then(|primary| primary.boot.as_ref()).context("the primary boot images are missing")?;
+        with_cache(|cache| mirror_primary_boot(cache, &folder, files)).context("save the primary boot images to Cache before leaving the primary system")?;
     }
-    journal.deployment.systems.get_mut(&target).unwrap().hashes = Some(hashes);
-    save(JOURNAL, &journal)?;
+    let images = prepared_boot(next.systems.get(&target).context("missing group record")?, target, &shim, &group_folder(target))?;
+    let to_hashes: Vec<Hash> = images.iter().zip(&boot).map(|(raw, part)| partition_hash(raw, part.bytes)).collect::<Result<_>>()?;
+    next.active = target;
+    next.boot_hashes = Some(to_hashes.clone());
+    let journal = Journal { change: Change::Activate { from, to: target }, to_boot: to_hashes.clone(), deployment: next.clone() };
+    with_cache(|directory| {
+        for (index, raw) in images.iter().enumerate() {
+            replace_file(&directory.join(journal_image(index)), raw)?;
+        }
+        write_framed(&directory.join(JOURNAL), &serde_json::to_vec(&journal)?)
+    }).context("stage the switch in cache")?;
+    arm()?;
     report(Progress(Stage(3)));
-    verify_unchanged(&disks, &live)?;
-    apply_gpt(&disks, &live, &plan.provisioned)?;
+    let devices = open_boot_partitions(true)?;
+    let written = (|| -> Result<()> {
+        for (index, raw) in images.iter().enumerate() {
+            let hash = write_boot_partition(&devices[index], raw, boot[index].bytes)?;
+            ensure!(hash == to_hashes[index], "written {} image differs from what was prepared", boot[index].name);
+            report(Output(format!("Wrote the {} image for group {}", boot[index].name, target.letter())));
+        }
+        Ok(())
+    })();
+    if let Err(error) = written {
+        return Err(error.context("the switch journal stays in cache; restart Recovery to finish the switch"));
+    }
+    save_manifest(&next)?;
+    *deployment = next;
+    disarm()?;
     report(Progress(Stage(4)));
     Ok(())
 }
 
-fn verified_groups(disks: &[Disk; 2], current: &[Gpt; 2], active: Group) -> Result<Vec<skyward_ui::app::MultiAndroidGroup>> {
-    multi_android::groups(current, active, |lun, name| disks[lun].verify(&current[lun], name))
-}
-
-fn primary_deployment(disks: &[Disk; 2], current: &[Gpt; 2]) -> Result<Option<Deployment>> {
-    let Some(deployment) = load::<Deployment>(DEPLOYMENT)? else {
-        ensure!(!layout_present()?, "multi-Android installation requires a clean GPT or its saved group record");
-        ensure!(verified_groups(disks, current, Group::A)?.is_empty(), "multi-Android installation record is missing");
-        return Ok(None);
-    };
-    let layout = deployment.layout(disks)?;
-    ensure!(same(current, &layout.primary), "activate the primary system before changing group allocation");
-    verified_groups(disks, current, Group::A)?;
-    Ok(Some(deployment))
-}
-
-pub(super) fn ensure_primary(disks: &[Disk; 2], current: &[Gpt; 2]) -> Result<()> {
-    primary_deployment(disks, current).map(|_| ())
-}
-
-pub(super) fn installed_groups(disks: &[Disk; 2], current: &[Gpt; 2]) -> Result<Vec<skyward_ui::app::MultiAndroidGroup>> {
-    let Some(deployment) = load::<Deployment>(DEPLOYMENT)? else {
-        ensure!(!layout_present()?, "multi-Android installation record is missing");
-        let groups = verified_groups(disks, current, Group::A)?;
-        ensure!(groups.is_empty(), "multi-Android installation record is missing");
-        return Ok(groups);
-    };
-    let layout = deployment.layout(disks)?;
-    let active = deployment.active(&layout, current)?;
-    let mut groups = verified_groups(disks, current, active)?;
-    for group in &mut groups {
-        let slot = Group::try_from(group.slot).map_err(anyhow::Error::msg)?;
-        let system = &deployment.systems[&slot];
-        group.label = system.label.clone();
-        group.ready = system.hashes.is_some();
-        if group.ready && !group.active {
-            match has_recovery_restore_files(slot) {
-                Ok(found) => group.may_restore_recovery = found,
-                Err(error) => {
-                    let _ = skyward_sys::kmsg(&format!("Multi-Android: could not inspect ROM recovery restore files: {error:#}"));
-                }
+/// Finishes a switch that a restart interrupted, at Recovery start. Returns
+/// whether Recovery restarts again.
+pub(crate) fn resume() -> Result<bool> {
+    let Some(journal) = load_journal()? else { return Ok(false) };
+    let Change::Activate { from, to } = journal.change;
+    let boot = boot_partitions()?;
+    ensure!(journal.to_boot.len() == boot.len(), "invalid multi-Android switch journal");
+    let devices = open_boot_partitions(true)?;
+    let images = with_cache(|directory| {
+        let mut images = Vec::new();
+        for index in 0..boot.len() {
+            match fs::read(directory.join(journal_image(index))) {
+                Ok(bytes) => images.push(Some(bytes)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => images.push(None),
+                Err(error) => return Err(error.into()),
             }
         }
+        Ok(images)
+    })?;
+    for (index, (device, part)) in devices.iter().zip(&boot).enumerate() {
+        let expected = journal.to_boot[index];
+        if digest(device, 0, part.bytes)? == expected {
+            continue;
+        }
+        let raw = images[index].as_ref()
+            .with_context(|| format!("the staged {} image is missing; cannot finish the switch", part.name))?;
+        ensure!(partition_hash(raw, part.bytes)? == expected, "the staged {} image does not match the switch journal", part.name);
+        write_boot_partition(device, raw, part.bytes)?;
+        skyward_sys::kmsg(&format!("multi-Android: rewrote the {} image to finish a switch", part.name))?;
     }
-    Ok(groups)
+    save_manifest(&journal.deployment)?;
+    disarm()?;
+    skyward_sys::kmsg(&format!("multi-Android: finished switching from group {} to group {}", from.letter(), to.letter()))?;
+    Ok(false)
 }
+
+// ---- managing groups -----------------------------------------------------
 
 fn checked_label(label: &str) -> Result<String> {
     let label = label.trim();
@@ -1111,96 +1791,45 @@ fn checked_label(label: &str) -> Result<String> {
     Ok(label.to_owned())
 }
 
-fn find_group(disks: &[Disk; 2], current: &[Gpt; 2], active: Group, id: [u8; 16]) -> Result<Group> {
-    let group = verified_groups(disks, current, active)?.into_iter().find(|group| group.id == id)
-        .context("multi-Android group changed")?;
-    Group::try_from(group.slot).map_err(anyhow::Error::msg)
+pub(crate) fn installed_groups() -> Result<Vec<skyward_ui::app::MultiAndroidGroup>> {
+    let Some(deployment) = load_manifest()? else { return Ok(Vec::new()) };
+    let mut groups = Vec::new();
+    for (group, system) in &deployment.systems {
+        let primary = *group == Group::A;
+        let data_bytes = if primary {
+            standalone::device("userdata").and_then(|device| skyward_block::size_bytes(&device)).unwrap_or(0)
+        } else {
+            system.areas.get("userdata").map(|area| area.size - HEADER).unwrap_or(0)
+        };
+        let mut may_restore_recovery = false;
+        if !primary && system.ready && *group != deployment.active {
+            match has_recovery_restore_files(system) {
+                Ok(found) => may_restore_recovery = found,
+                Err(error) => {
+                    let _ = skyward_sys::kmsg(&format!("Multi-Android: could not inspect ROM recovery restore files: {error:#}"));
+                }
+            }
+        }
+        groups.push(skyward_ui::app::MultiAndroidGroup {
+            id: system.id,
+            slot: (*group).into(),
+            label: system.label.clone(),
+            active: *group == deployment.active,
+            primary,
+            ready: primary || system.ready,
+            may_restore_recovery,
+            data_bytes,
+        });
+    }
+    Ok(groups)
 }
 
 pub(crate) fn rename(id: [u8; 16], label: &str) -> Result<()> {
-    let disks = disks()?;
-    let current = tables(&disks)?;
-    let mut deployment = load::<Deployment>(DEPLOYMENT)?.context("multi-Android installation record is missing")?;
-    let layout = deployment.layout(&disks)?;
-    let active = deployment.active(&layout, &current)?;
-    let target = find_group(&disks, &current, active, id)?;
-    deployment.systems.get_mut(&target).context("missing group record")?.label = checked_label(label)?;
-    verify_unchanged(&disks, &current)?;
-    save(DEPLOYMENT, &deployment)
-}
-
-fn open_bank(disks: &[Disk; 2], current: &[Gpt; 2], group: Group) -> Result<File> {
-    let name = group.bank();
-    disks[0].verify(&current[0], &name)?;
-    Ok(File::open(standalone::device(&name)?)?)
-}
-
-fn open_boot_images(disks: &[Disk; 2], tables: &[Gpt; 2], boot: &[BootPartition], write: bool) -> Result<Vec<File>> {
-    boot.iter().map(|role| {
-        disks[role.lun].verify(&tables[role.lun], role.name)?;
-        let path = standalone::device(role.name)?;
-        if write { raphael_layout::claim(&path) } else { Ok(File::open(path)?) }
-    }).collect()
-}
-
-fn verify_bank(bank: &File, boot: &[BootPartition], hashes: &[Hash]) -> Result<()> {
-    ensure!(boot.len() == hashes.len(), "invalid boot snapshot count");
-    for (role, hash) in boot.iter().zip(hashes) {
-        ensure!(digest(bank, role.relative, role.bytes)? == *hash, "saved {} image failed verification", role.name);
-    }
-    Ok(())
-}
-
-fn current_boot(files: &[File], boot: &[BootPartition], hashes: &[Hash]) -> Result<bool> {
-    ensure!(files.len() == boot.len() && boot.len() == hashes.len(), "invalid boot image count");
-    for ((role, file), hash) in boot.iter().zip(files).zip(hashes) {
-        if digest(file, 0, role.bytes)? != *hash {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-fn restore_boot(bank: &File, files: &[File], boot: &[BootPartition], hashes: &[Hash]) -> Result<()> {
-    use std::io::SeekFrom;
-    for ((role, device), expected) in boot.iter().zip(files).zip(hashes) {
-        let mut bank = bank.try_clone()?;
-        bank.seek(SeekFrom::Start(role.relative))?;
-        let hash = write_image(&mut bank.take(role.bytes), role.bytes, device, 0, role.bytes)?;
-        ensure!(hash == *expected, "restored {} image differs from its snapshot", role.name);
-    }
-    Ok(())
-}
-
-fn activate(
-    disks: &[Disk; 2], live: &[Gpt; 2], deployment: Deployment, from: Group, target: Group,
-    recovering_install: bool, mut progress: impl FnMut(skyward_ui::app::MultiAndroidProgress),
-) -> Result<()> {
-    use skyward_ui::app::MultiAndroidProgress::Stage;
-    let layout = deployment.layout(disks)?;
-    ensure!(deployment.active(&layout, live)? == from && target != from, "invalid activation transition");
-    let next = multi_android::activate(&layout.primary, target)?;
-    let files = open_boot_images(disks, live, &layout.boot, true)?;
-    ensure!(current_boot(&files, &layout.boot, deployment.hashes(from)?)?, "active boot images changed outside multi-Android");
-    verify_bank(&open_bank(disks, live, from)?, &layout.boot, deployment.hashes(from)?)?;
-    let bank = open_bank(disks, live, target)?;
-    verify_bank(&bank, &layout.boot, deployment.hashes(target)?)?;
-    verify_unchanged(disks, live)?;
-    let journal = Journal {
-        change: Change::Activate { from, to: target }, from: saved(live), to: saved(&next),
-        deployment, reclaimed: false, data_merge: None, data_cow_bytes: None,
-    };
-    if recovering_install {
-        save(JOURNAL, &journal)?;
-    } else {
-        arm(&journal)?;
-    }
-    progress(Stage(2));
-    restore_boot(&bank, &files, &layout.boot, journal.deployment.hashes(target)?)?;
-    progress(Stage(3));
-    apply_gpt(disks, live, &next)?;
-    progress(Stage(4));
-    Ok(())
+    let label = checked_label(label)?;
+    let mut deployment = load_manifest()?.context("multi-Android is not set up")?;
+    let target = deployment.group_of(id).context("multi-Android group changed")?;
+    deployment.systems.get_mut(&target).context("missing group record")?.label = label;
+    save_manifest(&deployment)
 }
 
 pub(crate) fn manage(
@@ -1211,29 +1840,48 @@ pub(crate) fn manage(
 ) -> Result<()> {
     use skyward_ui::app::MultiAndroidProgress::Stage;
     progress(Stage(0));
-    let disks = disks()?;
-    let live = tables(&disks)?;
-    let deployment = load::<Deployment>(DEPLOYMENT)?.context("multi-Android installation record is missing")?;
-    let layout = deployment.layout(&disks)?;
-    let active = deployment.active(&layout, &live)?;
-    let target = find_group(&disks, &live, active, id)?;
-    ensure!(target != active, "select an inactive system");
-    ensure!(!delete || active == Group::A, "activate the primary system before deleting a group");
-    release(cfg)?;
-    if !delete {
-        return activate(&disks, &live, deployment, active, target, false, progress);
+    ensure!(multi_android_supported(cfg), "multi-Android requires A-only Raphael");
+    ensure!(load_journal()?.is_none(), "a multi-Android switch is pending; restart Recovery");
+    let mut deployment = load_manifest()?.context("multi-Android is not set up")?;
+    let target = deployment.group_of(id).context("multi-Android group changed")?;
+    ensure!(target != deployment.active, "select an inactive system");
+    if delete || target != Group::A {
+        check_data()?;
+    } else {
+        ensure!(!legacy_layout_present()?, "an older partition-group multi-Android layout is present");
     }
-    let files = open_boot_images(&disks, &live, &layout.boot, false)?;
-    ensure!(current_boot(&files, &layout.boot, deployment.hashes(active)?)?, "active boot images changed outside multi-Android");
-    let (next, _) = multi_android::delete_group(&layout.stock, &layout.primary, target)?;
-    verify_unchanged(&disks, &live)?;
-    let journal = Journal {
-        change: Change::Delete { target }, from: saved(&live), to: saved(&next), deployment,
-        reclaimed: false, data_merge: None, data_cow_bytes: None,
-    };
-    arm(&journal)?;
-    progress(Stage(3));
-    apply_gpt(&disks, &live, &next)?;
+    let system = deployment.systems.get(&target).context("missing multi-Android group record")?;
+    ensure!(system.ready, "the system is not completely installed");
+    if !delete {
+        let mut report = |event: InstallEvent| {
+            if let InstallEvent::Progress(stage) = event {
+                progress(stage);
+            }
+        };
+        return switch_to(&mut deployment, target, &mut report);
+    }
+    ensure!(target != Group::A, "the primary system cannot be deleted");
+    let system = deployment.systems.remove(&target).expect("checked above");
+    let outcome = (|| -> Result<()> {
+        for (role, area) in &system.areas {
+            area.remove().with_context(|| format!("delete the {role} area"))?;
+        }
+        remove_folder(&group_folder(target))?;
+        if deployment.secondary_count() == 0 {
+            remove_manifest()?;
+            remove_folder(&group_folder(Group::A))?;
+            remove_folder(Path::new(FOLDER))?;
+        } else {
+            save_manifest(&deployment)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = outcome {
+        // Put the record back so the group can still be seen and deleted.
+        deployment.systems.insert(target, system);
+        let _ = save_manifest(&deployment);
+        return Err(error);
+    }
     progress(Stage(4));
     Ok(())
 }
@@ -1243,183 +1891,151 @@ pub(crate) fn update(
     options: skyward_ui::app::MultiAndroidOptions, report: &mut dyn FnMut(InstallEvent),
 ) -> Result<()> {
     use skyward_ui::app::MultiAndroidProgress::{Image, Stage};
-    use InstallEvent::Progress;
+    use InstallEvent::{Output, Progress};
     report(Progress(Stage(0)));
-    ensure!(super::multi_android_supported(cfg), "multi-Android requires A-only Raphael");
+    ensure!(multi_android_supported(cfg), "multi-Android requires A-only Raphael");
     let label = checked_label(&options.label)?;
-    let mut zip = open_package(package)?;
-    let (sizes, retrofit) = inspect_rom(&mut zip)?;
-    let disks = disks()?;
-    let live = tables(&disks)?;
-    let mut deployment = load::<Deployment>(DEPLOYMENT)?.context("missing installation record")?;
-    let layout = deployment.layout(&disks)?;
-    let active = deployment.active(&layout, &live)?;
-    let target = find_group(&disks, &live, active, id)?;
-    ensure!(target != active && target != Group::A, "select an inactive secondary system");
-    let boot = open_boot_images(&disks, &live, &layout.boot, false)?;
-    let hashes = deployment.hashes(active)?;
-    ensure!(current_boot(&boot, &layout.boot, hashes)?, "active boot images changed outside multi-Android");
-    verify_bank(&open_bank(&disks, &live, active)?, &layout.boot, hashes)?;
-    check_boot_images(&mut zip, &layout.boot, &boot)?;
-    let mut backings = Vec::new();
-    for (index, name) in ROM_ROLES.into_iter().enumerate() {
-        let parked = target.parked_name(name);
-        let (start, end) = live[0].range(&parked)?;
-        let bytes = end - start;
-        if let Some(&required) = sizes.get(index) {
-            ensure!(required <= bytes, "target {name} needs {required} bytes but has {bytes}; recreate the group to change its partition sizes");
-            ensure!(!retrofit || required == bytes, "retrofit {name} must match its complete {bytes}-byte backing");
-        } else {
-            check_cust(&mut zip, bytes)?;
+    check_data()?;
+    ensure!(load_journal()?.is_none(), "a multi-Android switch is pending; restart Recovery");
+    let mut deployment = load_manifest()?.context("multi-Android is not set up")?;
+    let target = deployment.group_of(id).context("multi-Android group changed")?;
+    ensure!(target != deployment.active && target != Group::A, "select an inactive secondary system");
+    let boot = boot_partitions()?;
+    let primary_boot = open_boot_partitions(false)?;
+    let mut rom = open_rom(package)?;
+    {
+        let system = deployment.systems.get(&target).context("missing group record")?;
+        if let Rom::Images { zip, sizes, retrofit } = &mut rom {
+            for note in check_boot_images(zip, &boot, &primary_boot).context("Boot images")? {
+                report(Output(note));
+            }
+            for (index, name) in ROM_ROLES.into_iter().enumerate() {
+                let Some(area) = system.areas.get(name) else {
+                    if name == "cust" && zip.has_cust_image() {
+                        anyhow::bail!("the target group has no cust area for the ROM's cust image; recreate the group");
+                    }
+                    continue;
+                };
+                let bytes = area.size - HEADER;
+                if let Some(&required) = sizes.get(index) {
+                    ensure!(required <= bytes, "target {name} needs {required} bytes but has {bytes}; recreate the group to change its partition sizes");
+                    ensure!(!*retrofit || required == bytes, "retrofit {name} must match its complete {bytes}-byte backing");
+                } else {
+                    check_cust(zip, bytes).context("ROM cust image")?;
+                }
+            }
         }
-        disks[0].verify(&live[0], &parked)?;
-        let device = standalone::device(&parked)?;
-        for point in mount::points_of(devnum(&device)?)? {
-            crate::raphael_unmount::unmount(&point)?;
+    }
+    let firmware = deployment.firmware.clone();
+    // The group is not usable while its content is being replaced.
+    deployment.systems.get_mut(&target).context("missing group record")?.ready = false;
+    save_manifest(&deployment)?;
+    let folder = group_folder(target);
+    let total = ROM_ROLES.len() + BOOT_ROLES.len();
+    let replaced = (|| -> Result<System> {
+        let mut system = deployment.systems.get(&target).context("missing group record")?.clone();
+        match &mut rom {
+            Rom::Images { zip, retrofit, .. } => {
+                let mapped = map_group(&system.areas, true)?;
+                let outcome = (|| -> Result<()> {
+                    for (index, role) in ROM_ROLES.into_iter().enumerate() {
+                        let Some(area) = system.areas.get(role) else { continue };
+                        let capacity = area.size - HEADER;
+                        report(Progress(Image { name: role, index, total }));
+                        let file = mapped.file(role)?;
+                        if role == "cust" && zip.is_static_ota() && !zip.has_cust_image() {
+                            zero_range(&file, 0, capacity).context("initialize secondary CUST")?;
+                        } else {
+                            write_rom_image(zip, role, &file, 0, capacity).with_context(|| format!("write {role}"))?;
+                        }
+                    }
+                    let capacities = rom_capacities(&system)?;
+                    verify_rom(*retrofit, |index, offset, bytes| {
+                        let file = mapped.read_file(ROM_ROLES[index])?;
+                        file.read_exact_at(bytes, offset)?;
+                        Ok(())
+                    }, capacities)?;
+                    for role in &firmware {
+                        let Some(area) = system.areas.get(role) else { continue };
+                        let capacity = area.size - HEADER;
+                        let file = mapped.file(role)?;
+                        if write_firmware_image(zip, role, &file, 0, capacity)? {
+                            report(Output(format!("Wrote the ROM's {role} into the group")));
+                        }
+                    }
+                    let raws = read_zip_boot(zip, &boot, &primary_boot, report)?;
+                    let prefix = read_area_prefix(&mapped, "system", ROM_PREFIX as u64)?;
+                    let (fstab, legacy_sar, system_filesystem) = boot_layout(&raws[0], &prefix).context("read the ROM's first-stage fstab")?;
+                    system.legacy_sar = legacy_sar;
+                    system.system_filesystem = system_filesystem;
+                    system.fstab = fstab;
+                    store_boot_set(&folder, &mut system, &raws)?;
+                    Ok(())
+                })();
+                let closed = mapped.close();
+                outcome?;
+                closed?;
+                refresh_areas(&mut system.areas)?;
+            }
+            Rom::Script => {
+                // An update keeps the group's own Data. The installer sees
+                // it as userdata like a fresh install does.
+                let files = system.boot.clone().context("the group's boot images are missing")?;
+                let mapped = map_group(&system.areas, true)?;
+                let mut work = BootWork::create(&folder, &boot, |index, role, file| {
+                    let image = files.get(role).context("missing boot image record")?;
+                    let raw = load_boot_image(&folder, role, image)?;
+                    write_image(&mut raw.as_slice(), raw.len() as u64, file, 0, boot[index].bytes)
+                        .with_context(|| format!("prepare {} for the installer", boot[index].name))?;
+                    Ok(())
+                })?;
+                let outcome = (|| -> Result<()> {
+                    let mut nodes = Vec::new();
+                    for role in system.areas.keys() {
+                        nodes.push(skyward_install::isolated::Node { name: role.clone(), device: mapped.path(role)?.to_path_buf() });
+                    }
+                    nodes.extend(work.nodes());
+                    report(Progress(Stage(2)));
+                    let firmware_changes = run_installer(package, nodes, Slices::default(), report)?;
+                    report_firmware(firmware_changes, report);
+                    Ok(())
+                })();
+                let closed = mapped.close();
+                let detached = work.detach();
+                outcome?;
+                closed?;
+                detached?;
+                refresh_areas(&mut system.areas)?;
+                let retrofit = group_is_retrofit(&system)?;
+                verify_group_rom(&system, retrofit).context("check what the installer wrote")?;
+                let raws = check_work_boot(&work, &boot, &primary_boot, report)?;
+                work.remove_files()?;
+                let prefix = read_area_prefix_open(&system.areas, "system", ROM_PREFIX as u64)?;
+                let (fstab, legacy_sar, system_filesystem) = boot_layout(&raws[0], &prefix).context("read the ROM's first-stage fstab")?;
+                system.legacy_sar = legacy_sar;
+                system.system_filesystem = system_filesystem;
+                system.fstab = fstab;
+                store_boot_set(&folder, &mut system, &raws)?;
+            }
         }
-        let file = raphael_layout::claim(&device)?;
-        backings.push((file, bytes));
-    }
-    disks[0].verify(&live[0], &target.bank())?;
-    let bank_device = standalone::device(&target.bank())?;
-    for point in mount::points_of(devnum(&bank_device)?)? {
-        crate::raphael_unmount::unmount(&point)?;
-    }
-    let bank = raphael_layout::claim(&bank_device)?;
-    verify_unchanged(&disks, &live)?;
-    deployment.systems.get_mut(&target).unwrap().hashes = None;
-    save(DEPLOYMENT, &deployment)?;
-    let total = ROM_ROLES.len() + layout.boot.len();
-    for (index, (name, (file, limit))) in ROM_ROLES.into_iter().zip(&backings).enumerate() {
-        report(Progress(Image { name, index, total }));
-        write_rom_image(&mut zip, name, file, 0, *limit).with_context(|| format!("write {name}"))?;
-    }
-    verify_rom(retrofit, |index, offset, bytes| backings[index].0.read_exact_at(bytes, offset).map_err(Into::into),
-        [backings[0].1, backings[1].1, backings[2].1])?;
-    let mut hashes = Vec::new();
-    for (index, (role, current)) in layout.boot.iter().zip(&boot).enumerate() {
-        report(Progress(Image { name: role.name, index: ROM_ROLES.len() + index, total }));
-        hashes.push(zip.with_image(&format!("{}.img", role.name), role.bytes, |image, bytes| {
-            let header = checked_boot_header(role.name, image, bytes, current)?;
-            write_image(&mut header.as_slice().chain(image), bytes, &bank, role.relative, role.bytes)
-        })?);
-    }
-    verify_unchanged(&disks, &live)?;
-    let system = deployment.systems.get_mut(&target).unwrap();
-    system.label = label;
-    system.hashes = Some(hashes);
-    save(DEPLOYMENT, &deployment)?;
+        system.label = label;
+        system.ready = true;
+        Ok(system)
+    })();
+    let system = match replaced {
+        Ok(system) => system,
+        Err(error) => {
+            // The group stays marked not ready; it can be updated again or deleted.
+            let _ = save_manifest(&deployment);
+            return Err(error);
+        }
+    };
+    deployment.systems.insert(target, system);
+    save_manifest(&deployment)?;
     if options.activate {
-        drop((zip, backings, bank, boot));
-        release(cfg)?;
-        activate(&disks, &live, deployment, active, target, false, |stage| report(Progress(stage)))
-            .context("ROM installed; could not set it as the boot system")?;
+        switch_to(&mut deployment, target, report).context("ROM installed; could not set it as the boot system")?;
     } else {
         report(Progress(Stage(4)));
     }
     Ok(())
-}
-
-pub(crate) fn resume() -> Result<bool> {
-    let disks = disks()?;
-    let mut journal = load::<Journal>(JOURNAL)?.context("pending multi-Android journal is missing")?;
-    let layout = journal.deployment.layout(&disks)?;
-    let from = read_saved(&disks, &journal.from)?;
-    let to = read_saved(&disks, &journal.to)?;
-    let change = journal.change;
-    let files = [disks[0].open(false)?, disks[1].open(false)?];
-    let state = transaction_state([&files[0], &files[1]], &from, &to)?;
-    if journal.data_merge.is_some() {
-        let table = match (change, &state) {
-            (Change::Install { .. }, TransactionState::Original) => &from,
-            (Change::Delete { .. }, TransactionState::Target) => &to,
-            _ => anyhow::bail!("primary Data snapshot does not belong to this GPT state"),
-        };
-        wait_for_kernel(|| disks[0].verify(&table[0], "userdata"))?;
-        finish_data_merge(&standalone::device("userdata")?, &mut journal)?;
-    }
-    if let Change::Activate { from: source, to: target } = change {
-        if state == TransactionState::Target {
-            wait_for_kernel(|| verified_groups(&disks, &to, target).map(|_| ()))?;
-            let boot = open_boot_images(&disks, &to, &layout.boot, false)?;
-            if current_boot(&boot, &layout.boot, journal.deployment.hashes(target)?)? {
-                return Ok(false);
-            }
-        }
-        let bank = open_bank(&disks, &from, source)?;
-        let hashes = journal.deployment.hashes(source)?;
-        verify_bank(&bank, &layout.boot, hashes)?;
-        let boot = open_boot_images(&disks, &from, &layout.boot, true)?;
-        restore_boot(&bank, &boot, &layout.boot, hashes)?;
-    }
-    if state == TransactionState::Interrupted || (state == TransactionState::Target && matches!(change, Change::Activate { .. })) {
-        apply_gpt(&disks, &to, &from)?;
-        skyward_sys::power(Power::Recovery)?;
-        return Ok(true);
-    }
-    match (change, state) {
-        (Change::Install { target, activate: after_install }, TransactionState::Target) => {
-            wait_for_kernel(|| verified_groups(&disks, &to, Group::A).map(|_| ()))?;
-            for group in [Group::A, target] {
-                let bank = open_bank(&disks, &to, group)?;
-                verify_bank(&bank, &layout.boot, journal.deployment.hashes(group)?)?;
-            }
-            let files = open_boot_images(&disks, &to, &layout.boot, false)?;
-            ensure!(current_boot(&files, &layout.boot, journal.deployment.hashes(Group::A)?)?, "primary boot images no longer match their snapshots");
-            drop(files);
-            save(DEPLOYMENT, &journal.deployment)?;
-            if after_install {
-                activate(&disks, &to, journal.deployment, Group::A, target, true, |_| ())?;
-                skyward_sys::power(Power::Recovery)?;
-                return Ok(true);
-            }
-        }
-        (Change::Install { .. }, TransactionState::Original) => {
-            wait_for_kernel(|| disks[0].verify(&from[0], "userdata"))?;
-            recover_primary(&standalone::device("userdata")?, &mut journal, to[0].range("userdata")?, from[0].range("userdata")?)?;
-        }
-        (Change::Delete { target }, TransactionState::Target) => {
-            let (expected, removed) = multi_android::delete_group(&layout.stock, &layout.primary, target)?;
-            ensure!(same(&to, &expected), "invalid deletion target GPT");
-            wait_for_kernel(|| disks[0].verify(&to[0], "userdata"))?;
-            let data = standalone::device("userdata")?;
-            let old = from[0].range("userdata")?;
-            let new = to[0].range("userdata")?;
-            if !journal.reclaimed {
-                ensure!(probe::ext4_size(&data, 0)?.is_some_and(|size| size <= old.1 - old.0), "primary Data changed during group deletion");
-                let disk = disks[0].open(true)?;
-                for (start, end) in removed {
-                    wipe_range(&disk, start, end)?;
-                }
-                journal.reclaimed = true;
-                save(JOURNAL, &journal)?;
-            }
-            if old != new {
-                recover_primary(&data, &mut journal, old, new)?;
-            }
-            journal.deployment.systems.remove(&target);
-            if journal.deployment.systems.len() == 1 {
-                remove(DEPLOYMENT)?;
-            } else {
-                journal.deployment.primary = saved(&to);
-                save(DEPLOYMENT, &journal.deployment)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(false)
-}
-
-fn recover_primary(data: &Path, journal: &mut Journal, shortened: (u64, u64), original: (u64, u64)) -> Result<()> {
-    let tail = journal.deployment.data_tail;
-    if tail == 0 {
-        return grow_primary(data);
-    }
-    ensure!(shortened.0 == original.0 && shortened.1 < original.1, "invalid primary Data recovery boundaries");
-    let capacity = original.1 - original.0;
-    let actual = probe::ext4_size(data, 0)?.context("primary ICE Data has no readable ext4")?;
-    if Some(actual) == capacity.checked_sub(tail) {
-        return Ok(());
-    }
-    resize_ice(data, journal, shortened.1 - shortened.0, capacity, &mut |_| {})
 }

@@ -2,11 +2,19 @@ use crate::avb;
 use anyhow::{ensure, Context, Result};
 use sha2::{Digest, Sha256};
 use skyward_bootimg::{BootImage, Ramdisk};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Write};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 const SIZE: usize = 64 << 20;
+/// Where the first program of secondary systems sits in the recovery
+/// partition's free padding, past the boot image and its AVB metadata;
+/// recovery reads it from there (`raphael::resize::multi_system`).
+pub(super) const SYSTEM_INIT_OFFSET: u64 = 0x0340_0000;
+const SYSTEM_INIT_MAGIC: &[u8; 16] = b"SKYWARD-SHIM-V1\0";
+const SYSTEM_INIT_HEAD: u64 = 16 + 8 + 32;
+const SYSTEM_INIT_LIMIT: u64 = 32 << 20;
 const TEST154: &str = "4bf9079c29a2c3284d5e6d9a4a7c94e7f0635aa5859f176930e62b6dd2abfdcd";
 const DISPLAY: &str = "Skyward for Raphael 0.5.2.raphael.test154 (ramdisk 1)";
 const VALIDATED_TEST154: &str = "57c723b049168af1d49eafaf127e085f781c2b151c3e65b4d37fe7d74ad1e576";
@@ -56,7 +64,7 @@ pub(super) fn pack_base(reference: &Path, artifacts: &Path, out: &Path) -> Resul
     write_image(&reference, &image, out, None)
 }
 
-pub(super) fn pack_release(reference: &Path, sepolicy: &Path, binary: &Path, jail: &Path, tinyplay: Option<&Path>, toybox_dd: &Path, version: &str, build_number: std::num::NonZeroU64,
+pub(super) fn pack_release(reference: &Path, sepolicy: &Path, binary: &Path, jail: &Path, tinyplay: Option<&Path>, toybox_dd: &Path, system_init: Option<&Path>, version: &str, build_number: std::num::NonZeroU64,
     test_gpu_firmware: Option<&Path>, test_rom_boot: Option<&Path>, out: &Path) -> Result<()> {
     ensure!(!version.is_empty() && version.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'.'),
         "invalid Raphael release version");
@@ -122,8 +130,39 @@ pub(super) fn pack_release(reference: &Path, sepolicy: &Path, binary: &Path, jai
     }
     image.ramdisk = rd.encode_lzma_compact()?;
     write_image(&reference, &image, out, build_properties)?;
+    if let Some(system_init) = system_init {
+        let bytes = fs::read(system_init).with_context(|| format!("read the built multi-system init {}", system_init.display()))?;
+        embed_system_init(out, &bytes)?;
+    }
     let packed = Ramdisk::decode(&BootImage::read_recovery(out)?.ramdisk)?;
     verify_entries(&rd, &packed)
+}
+
+/// Keeps the static first program of secondary systems in the recovery
+/// partition's zero padding, outside the boot image and its AVB metadata.
+fn embed_system_init(out: &Path, shim: &[u8]) -> Result<()> {
+    ensure!(is_arm64_elf(shim), "expected a static ARM64 multi-system init");
+    ensure!(shim.len() as u64 <= SYSTEM_INIT_LIMIT, "the multi-system init is too large");
+    let mut file = OpenOptions::new().read(true).write(true).open(out).with_context(|| format!("open {}", out.display()))?;
+    ensure!(file.metadata()?.len() == SIZE as u64, "expected a complete 64 MiB recovery image");
+    let footer_at = SIZE as u64 - 64;
+    let mut footer = [0u8; 64];
+    file.read_exact_at(&mut footer, footer_at)?;
+    ensure!(&footer[..4] == b"AVBf", "the packed image has no AVB footer");
+    let vbmeta_offset = u64::from_be_bytes(footer[20..28].try_into().expect("8 bytes"));
+    let vbmeta_size = u64::from_be_bytes(footer[28..36].try_into().expect("8 bytes"));
+    let used = vbmeta_offset.checked_add(vbmeta_size).context("AVB metadata overflow")?.next_multiple_of(4096);
+    ensure!(SYSTEM_INIT_OFFSET >= used, "the boot image ends at {used}, past where the multi-system init is kept");
+    ensure!(SYSTEM_INIT_OFFSET + SYSTEM_INIT_HEAD + shim.len() as u64 <= footer_at, "the multi-system init does not fit the recovery partition");
+    file.write_all_at(SYSTEM_INIT_MAGIC, SYSTEM_INIT_OFFSET)?;
+    file.write_all_at(&(shim.len() as u64).to_le_bytes(), SYSTEM_INIT_OFFSET + 16)?;
+    file.write_all_at(&Sha256::digest(shim), SYSTEM_INIT_OFFSET + 24)?;
+    file.write_all_at(shim, SYSTEM_INIT_OFFSET + SYSTEM_INIT_HEAD)?;
+    file.sync_all()?;
+    let mut check = vec![0u8; shim.len()];
+    file.read_exact_at(&mut check, SYSTEM_INIT_OFFSET + SYSTEM_INIT_HEAD)?;
+    ensure!(check == shim, "the embedded multi-system init did not read back");
+    Ok(())
 }
 
 fn guard_legacy_qsee_triggers(init: &str) -> String {

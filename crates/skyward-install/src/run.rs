@@ -39,18 +39,18 @@ pub type Detach = Box<dyn Fn() -> Result<()> + Send>;
 
 /// Where a zip's install script is put to run, as Android's recovery puts
 /// it, and the version of the interface the script is told it runs under.
-const BINARY: &str = "/tmp/update-binary";
-const API_VERSION: &str = "3";
+pub(crate) const BINARY: &str = "/tmp/update-binary";
+pub(crate) const API_VERSION: &str = "3";
 const RETRY: &str = "retry";
 
 /// Scripts written for other recoveries start with the shell they find
 /// here, and look for programs where those recoveries keep them.
-const SBIN_SHELL: &str = "/sbin/sh";
+pub(crate) const SBIN_SHELL: &str = "/sbin/sh";
 const BIN_SHELL: &str = "/bin/sh";
-const SHELL: &str = "/system/bin/sh";
-const WIDE_SHELL: &str = "/system/bin/bash";
+pub(crate) const SHELL: &str = "/system/bin/sh";
+pub(crate) const WIDE_SHELL: &str = "/system/bin/bash";
 const RECOVERY_BIN: &str = "/system/bin/recovery";
-const SCRIPT_PATH: &str = "/sbin:/system/bin:/system/xbin:/vendor/bin:/bin";
+pub(crate) const SCRIPT_PATH: &str = "/sbin:/system/bin:/system/xbin:/vendor/bin:/bin";
 /// Built-in commands exposed in `/sbin` so TWRP/OrangeFox scripts find them
 /// ahead of stock recovery tools regardless of sealed ramdisk symlinks.
 const SBIN_BUILTINS: [&str; 7] = ["7za", "7z", "zstd", "unzstd", "zstdcat", "unzip", "twrp"];
@@ -660,7 +660,7 @@ fn battery() -> Result<Option<Refusal>> {
 
 /// Hand each line of `from` to `each` without its line ending, until the
 /// writer closes it.
-fn lines(from: impl Read, mut each: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
+pub(crate) fn lines(from: impl Read, mut each: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
     let mut reader = BufReader::new(from);
     let mut line = Vec::new();
     loop {
@@ -960,6 +960,9 @@ fn run_script<R: Read + io::Seek>(ctx: &mut Context, hints: Result<(bool, Retrof
     let dynamic = hints.as_ref().is_ok_and(|(dynamic, _)| *dynamic);
     let cust_pool = matches!(&hints, Ok((_, RetrofitScript::CustPool(_))));
     let gpt = gpt || matches!(&hints, Ok((_, RetrofitScript::LegacyCustResize)));
+    if let Some(check) = ctx.options.check_raphael_script {
+        check(gpt)?;
+    }
     let external = external_script_source(ctx.origin, ctx.source_path.as_deref());
     if gpt {
         ensure!(interactive_gpt && !matches!(ctx.origin, Origin::Asked { .. })
@@ -1105,7 +1108,7 @@ fn prepare_static_script(options: &Options, script: &RetrofitScript, source: Opt
 /// Put the zip's install script where it runs from, for anyone to run.
 /// If it is a `#!` shell script whose shebang line has a Windows CRLF ending,
 /// strip the trailing `\r` so Linux `execve` does not fail with `ENOENT`.
-fn extract_script<R: Read + io::Seek>(zip: &mut zip::ZipArchive<R>, inspect_block_ota: bool) -> Result<bool> {
+pub(crate) fn extract_script<R: Read + io::Seek>(zip: &mut zip::ZipArchive<R>, inspect_block_ota: bool) -> Result<bool> {
     let block_ota = inspect_block_ota && package::uses_block_ota(zip);
     let mut script = zip.by_name(package::UPDATE_BINARY).context("open the install script")?;
     let tmp = Path::new("/tmp");
@@ -1148,7 +1151,7 @@ fn ensure_symlink(target: &str, link: &Path) -> Result<()> {
 
 /// Give scripts written for TWRP / OrangeFox the shells and built-in tools
 /// they expect in `/sbin` and `/bin`.
-fn shell_at_sbin() -> Result<()> {
+pub(crate) fn shell_at_sbin() -> Result<()> {
     ensure_symlink(SHELL, Path::new(SBIN_SHELL))?;
     if let Err(error) = ensure_symlink(SHELL, Path::new(BIN_SHELL)) {
         let _ = kmsg(&format!("install: could not link {BIN_SHELL}: {error:#}"));
@@ -1432,7 +1435,7 @@ fn failed(e: anyhow::Error) -> Outcome {
 }
 
 /// A pipe, both ends closed on exec.
-fn pipe() -> Result<(OwnedFd, OwnedFd)> {
+pub(crate) fn pipe() -> Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0; 2];
     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return Err(io::Error::last_os_error()).context("make a pipe");

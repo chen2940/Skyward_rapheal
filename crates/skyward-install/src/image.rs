@@ -128,6 +128,37 @@ struct Run {
     source: Source,
 }
 
+fn read_sparse_chunk(
+    file: &mut impl Read, header: &FileHeader, index: u32, from: u64, available: u64,
+) -> Result<(ChunkType, u64, u64)> {
+    let mut raw = [0; CHUNK_HEADER_BYTES_LEN];
+    file.read_exact(&mut raw).with_context(|| format!("read the header of chunk {index} at {from}"))?;
+    let chunk = ChunkHeader::from_bytes(&raw).with_context(|| format!("read the header of chunk {index} at {from}"))?;
+    let data = u64::from(chunk.total_size).checked_sub(raw.len() as u64)
+        .with_context(|| format!("chunk {index} says it is shorter than its header"))?;
+    ensure!(u64::from(chunk.total_size) <= available, "chunk {index} extends past the sparse image");
+    let length = chunk.out_size(header);
+    let output = match chunk.chunk_type {
+        ChunkType::Raw => {
+            ensure!(data == length, "chunk {index} brings {data} bytes for {length} of the image");
+            length
+        }
+        ChunkType::Fill => {
+            ensure!(data == 4, "chunk {index} fills with {data} bytes, and a fill takes 4");
+            length
+        }
+        ChunkType::DontCare => {
+            ensure!(data == 0, "chunk {index} brings {data} bytes for what it leaves as it is");
+            length
+        }
+        ChunkType::Crc32 => {
+            ensure!(data == 4, "chunk {index} is a checksum of {data} bytes, and one takes 4");
+            0
+        }
+    };
+    Ok((chunk.chunk_type, data, output))
+}
+
 /// What an image file puts into its partition, and where. A file in
 /// Android's sparse format says so chunk by chunk, and leaves what need
 /// not be written out; any other file goes in as it is.
@@ -176,49 +207,32 @@ impl Layout {
         let size = header.total_size();
         let (mut at, mut from) = (0u64, start.len() as u64);
         let mut runs = Vec::new();
-        for k in 0..header.chunks {
-            let mut raw = [0u8; CHUNK_HEADER_BYTES_LEN];
-            file.read_exact(&mut raw).with_context(|| format!("read the header of chunk {k} at {from}"))?;
-            let chunk = ChunkHeader::from_bytes(&raw).with_context(|| format!("read the header of chunk {k} at {from}"))?;
-            let data = u64::from(chunk.total_size)
-                .checked_sub(raw.len() as u64)
-                .with_context(|| format!("chunk {k} says it is shorter than its header"))?;
-            from += raw.len() as u64;
-            ensure!(from + data <= len, "chunk {k} runs to byte {}, past the {len} the file holds", from + data);
-            let out = match chunk.chunk_type {
+        for index in 0..header.chunks {
+            let (kind, data, output) = read_sparse_chunk(file, &header, index, from, len - from)?;
+            from += CHUNK_HEADER_BYTES_LEN as u64;
+            match kind {
                 ChunkType::Raw => {
-                    let out = chunk.out_size(&header);
-                    ensure!(data == out, "chunk {k} brings {data} bytes for {out} of the image");
-                    runs.push(Run { at, len: out, source: Source::File(from) });
-                    out
+                    runs.push(Run { at, len: output, source: Source::File(from) });
                 }
                 ChunkType::Fill => {
-                    ensure!(data == 4, "chunk {k} fills with {data} bytes, and a fill takes 4");
-                    let mut pattern = [0u8; 4];
-                    file.read_exact(&mut pattern).with_context(|| format!("read what chunk {k} fills with"))?;
-                    runs.push(Run { at, len: chunk.out_size(&header), source: Source::Fill(pattern) });
-                    chunk.out_size(&header)
+                    let mut pattern = [0; 4];
+                    file.read_exact(&mut pattern).with_context(|| format!("read what chunk {index} fills with"))?;
+                    runs.push(Run { at, len: output, source: Source::Fill(pattern) });
                 }
-                ChunkType::DontCare => {
-                    ensure!(data == 0, "chunk {k} brings {data} bytes for what it leaves as it is");
-                    chunk.out_size(&header)
-                }
-                // A checksum of what came before it, which takes no room in
-                // the image.
-                ChunkType::Crc32 => {
-                    ensure!(data == 4, "chunk {k} is a checksum of {data} bytes, and one takes 4");
-                    0
-                }
-            };
-            at = at.checked_add(out).with_context(|| format!("chunk {k} takes the image past what a partition holds"))?;
+                ChunkType::DontCare | ChunkType::Crc32 => {}
+            }
+            at = at.checked_add(output).with_context(|| format!("chunk {index} takes the image past what a partition holds"))?;
             from += data;
-            file.seek(SeekFrom::Start(from)).with_context(|| format!("seek past chunk {k}"))?;
+            file.seek(SeekFrom::Start(from)).with_context(|| format!("seek past chunk {index}"))?;
         }
         ensure!(at == size, "the chunks make up {at} bytes of an image of {size}");
         runs.retain(|run| run.len != 0);
         Ok(Layout { size, sparse: true, runs })
     }
 }
+
+#[cfg(any(target_os = "android", test))]
+pub(crate) mod sparse_stream;
 
 /// An image as its partition reads once the image is in it, where what
 /// the image leaves unwritten reads as zeros.
